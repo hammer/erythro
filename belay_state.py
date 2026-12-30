@@ -53,9 +53,16 @@ def evaluation(options, mesh, mp, model):
         data_config=data,
         max_seq_len=model.max_seq_len,
         mesh=mesh,
-        eval_cfg=train.GrugEvalConfig(eval_batch_size=options.batch, compute_bpb=True),
+        # The release evaluates one sequence per GPU. The reference mask
+        # needs two rows on a single CPU device.
+        eval_cfg=train.GrugEvalConfig(
+            eval_batch_size=max(2, mesh.size), compute_bpb=True, dropless_eval=True
+        ),
         mp=mp,
     )
     if evaluator is None:
         raise ValueError("no validation caches found")
+    missing = components.keys() - evaluator.dataset.tag_to_index.keys()
+    if missing:
+        raise ValueError(f"missing validation splits: {sorted(missing)}")
     return evaluator

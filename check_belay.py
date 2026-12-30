@@ -1,4 +1,6 @@
-"""Exercise local cache loading, paired restart and validation on one CPU device."""
+"""Build synthetic Levanter caches or check a tiny paired restart and evaluation."""
+
+import argparse
 
 import json
 import subprocess
@@ -14,8 +16,8 @@ from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
 
-def build_fixture(root):
-    vocab = {str(i): i for i in range(32)}
+def build_fixture(root, vocab_size=32, length=16):
+    vocab = {str(i): i for i in range(vocab_size)}
     tok = Tokenizer(models.WordLevel(vocab, unk_token="2"))
     wrapper = PreTrainedTokenizerFast(
         tokenizer_object=tok, unk_token="2", bos_token="1", eos_token="0", pad_token="3"
@@ -26,16 +28,13 @@ def build_fixture(root):
     )
     metadata = CacheMetadata(preprocessor_metadata=processor.metadata)
     rng = np.random.default_rng(31)
-    for path, rows in (("train", 2048), ("a/validation", 4), ("b/validation", 8)):
+    for path, rows in (("train", 2048), ("a/validation", 8), ("b/validation", 16)):
         with SerialCacheWriter(
             str(root / path), processor.output_exemplar, metadata=metadata
         ) as writer:
-            writer.write_batch(
-                [
-                    dict(input_ids=rng.integers(0, 32, size=16, dtype=np.int32))
-                    for _ in range(rows)
-                ]
-            )
+            tokens = rng.integers(0, vocab_size, size=(rows, length), dtype=np.int32)
+            tokens[:, length // 2] = 0
+            writer.write_batch([dict(input_ids=row) for row in tokens])
 
 
 def run(root, steps, save, *extra):
@@ -66,6 +65,18 @@ def run(root, steps, save, *extra):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--write-d512-fixture",
+        type=Path,
+        metavar="DIR",
+        help="write a short synthetic cache for full-scale testing to a new directory and exit",
+    )
+    root = parser.parse_args().write_d512_fixture
+    if root is not None:
+        root.mkdir(parents=True)
+        build_fixture(root, vocab_size=16384, length=4096)
+        return
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         build_fixture(root)

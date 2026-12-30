@@ -398,6 +398,7 @@ def benchmark(options, mesh):
     )
     peak_total = peak_device * mesh.size if peak_device else None
     report(training_flops_per_sequence=flops, theoretical_flops_per_second=peak_total)
+    evaluator = evaluation(options, mesh, mp, m) if options.eval_cache else None
     weights = unpack(state)
     recipe = dict(
         config=config,
@@ -509,8 +510,7 @@ def benchmark(options, mesh):
     final = {blood.inputs[t].name: results[s] for t, s in slots}
     if options.save:
         save_pair(options.save, recipe, arrays, final)
-    if options.eval_cache:
-        evaluator = evaluation(options, mesh, mp, m)
+    if evaluator is not None:
         reference = tree.unflatten(arrays).params
         recovered = as_grug_model(reference, final)
         for name, model in (("jax", reference), ("erythro", recovered)):
