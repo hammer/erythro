@@ -26,6 +26,7 @@ class Port:
     name: str
     shape: list[int]
     dtype: str
+    axes: list[str]
 
     def check(self, value: jax.Array | np.ndarray) -> None:
         if tuple(self.shape) != value.shape or value.dtype != np.dtype(
@@ -73,6 +74,8 @@ def emit(name: str, *args: str) -> bytes:
 def compile_artifact(artifact: bytes, strict: bool = False) -> Executable:
     """Cache by the entire typed module and precision policy, including the named ABI."""
     spec = json.loads(artifact)
+    if spec["mesh"]:
+        raise ValueError("use the partitioned runner for a mesh artifact")
     device = jax.devices("cpu")[0]
     options = xla_client.CompileOptions()
     if strict:

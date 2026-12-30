@@ -26,6 +26,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
     provide { Trace.Local } {
         let artifact = if name == "scan" {
             Llama {}.update().scan(26)
+        } else if name == "mesh-embedding" {
+            embedding_probe().partition(embedding_mesh())
+        } else if name == "mesh-llama" {
+            let p = Llama {}.loss_and_grad()
+            p.partition(llama_mesh(p))
         } else if name == "custom" {
             let config = std.json.decode<Llama>(std.sys.Env.arg(1) ?? "{}")?
             config.loss_and_grad().lower()

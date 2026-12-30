@@ -1,0 +1,82 @@
+namespace erythro
+
+/// A two-axis Shardy mesh. Empty dimension names denote replication.
+pub struct Mesh {
+    data: u64
+    model: u64
+    inputs: Map<str, Vec<str>>
+    outputs: Map<str, Vec<str>>
+}
+
+priv fn annotate(mut port: Port, layout: Map<str, Vec<str>>, mesh: Mesh) -> str {
+    let .Some(names) = layout.lookup(port.name) else { return "" }
+    assert names.len() == port.shape.len()
+    let axes: Vec<str> = []
+    let used: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let key = names[i]
+        if key == "" {
+            axes.push("{}")
+        } else {
+            assert used.insert(key.clone())
+            assert key == "data" || key == "model"
+            let n = if key == "data" { mesh.data } else { mesh.model }
+            assert port.shape[i] % n == 0
+            axes.push("{\"$key\"}")
+        }
+    }
+    port.axes = names.clone()
+    " {sdy.sharding = #sdy.sharding<@mesh, [${std.text.join(axes, ", ")}]>}"
+}
+
+pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
+    assert mesh.data > 0 && mesh.model > 0
+    let body = function(p, "public @main", .Some(mesh.clone()))
+    assert mesh.inputs.len() == body.inputs.len() && mesh.outputs.len() == body.outputs.len()
+    let n = mesh.data * mesh.model
+    let s = "module attributes {mhlo.num_partitions = $n : i32, mhlo.num_replicas = 1 : i32} {\n"
+    s.push("  sdy.mesh @mesh = <[\"data\"=${mesh.data}, \"model\"=${mesh.model}]>\n")
+    s.push(body.mlir)
+    s.push("}\n")
+    body.mlir = s
+    body.mesh = [mesh.data, mesh.model]
+    body
+}
+
+priv fn embedding_mesh() -> Mesh {
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    inputs.insert("tokens", ["data", ""])
+    inputs.insert("table", ["model", "data"])
+    inputs.insert("cot", ["data", "", ""])
+    outputs.insert("output", ["data", "", ""])
+    outputs.insert("grad", ["model", "data"])
+    Mesh { data: 2, model: 2, inputs, outputs }
+}
+
+/// NativeLlamaSharding uses the data axis for FSDP storage, and model for heads.
+priv fn llama_mesh(p: Program) -> Mesh {
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    for eq in p.equations {
+        if eq.op is .Input(name) {
+            if name is "tokens" | "segments" | "weights" {
+                inputs.insert(name.clone(), ["data", ""])
+                continue
+            }
+            let layout: Vec<str> = if eq.shape.len() == 1 {
+                ["data"]
+            } else if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
+                ["data", "model"]
+            } else {
+                ["model", "data"]
+            }
+            inputs.insert(name.clone(), layout.clone())
+            outputs.insert("grad/$name", layout.clone())
+        }
+    }
+    outputs.insert("logits", ["data", "", "model"])
+    outputs.insert("loss", [])
+    outputs.insert("mask", ["data", ""])
+    Mesh { data: 2, model: 2, inputs, outputs }
+}

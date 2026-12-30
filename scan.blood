@@ -31,7 +31,7 @@ priv fn components(name: str, count: u64, start: u64) -> str {
 /// Transform the update with grad before calling this terminal lowering.
 pub fn Program.scan(p: Program, steps: u64) -> Artifact {
     assert steps > 0 && steps <= 2147483647
-    let body = function(p, "private @step")
+    let body = function(p, "private @step", .None)
     let slots: Map<str, u64> = Map.new()
     let result_types: Vec<str> = []
     let state: Vec<str> = []
