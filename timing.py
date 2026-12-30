@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from jaxlib import xla_client
 
 from comparisons import cpu_mesh
 from decoder import batch, build, objective, state
@@ -79,7 +80,10 @@ def benchmark(order: str) -> None:
     executables = {}
     for key in order.split(","):
         start = time.perf_counter_ns()
-        executables[key] = device.client.compile_and_load(mlir[key], [device])
+        options = xla_client.CompileOptions()
+        options.executable_build_options.use_spmd_partitioning = True
+        options.executable_build_options.use_shardy_partitioner = True
+        executables[key] = device.client.compile_and_load(mlir[key], [device], options)
         durations[key + "_compile_ms"] = (time.perf_counter_ns() - start) / 1e6
 
     def run(key):
