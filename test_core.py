@@ -44,6 +44,24 @@ class TransformTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(actual["grad"], expected)
 
+    def test_confident_loss_is_invariant_to_a_common_offset(self):
+        fn = jit("margin")
+        for c in (0, 1024, 65536):
+            got = fn(
+                dict(
+                    x=np.ones((1, 1), np.float32),
+                    w=np.array([[c, c - 12]], np.float32),
+                    ids=np.array([0], np.int32),
+                    weight=np.ones(1, np.float32),
+                )
+            )
+            np.testing.assert_allclose(
+                got["loss"], np.log1p(np.exp(-12)), atol=1e-7, rtol=0
+            )
+            np.testing.assert_allclose(
+                got["dx"][0, 0], -12 / (np.exp(12) + 1), atol=1e-9, rtol=0
+            )
+
     def test_disabled_batches_leave_adam_state_intact(self):
         fn = jit("scan")
         rng = np.random.default_rng(10)

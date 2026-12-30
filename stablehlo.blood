@@ -64,6 +64,15 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             "${opname(op)} %v${x.id} : $suffix"
         }
         .Zip(op, x, y) => binary(op, x, y, types[x.id], types[y.id], result, p.equations[x.id])
+        .Normalize(x, z) => {
+            let ty = types[z.id]
+            let dims = axes(eq.shape.len() - 1)
+            let s = "%one$id = stablehlo.constant dense<1.0> : $ty\n    "
+            s.push("%inv$id = stablehlo.divide %one$id, %v${z.id} : $ty\n    ")
+            s.push("%scale$id = stablehlo.broadcast_in_dim %inv$id, dims = $dims : ($ty) -> $result\n    ")
+            s.push("%v$id = stablehlo.multiply %v${x.id}, %scale$id : $result")
+            return s
+        }
         .Contract(x, y, left, right) => contract_text(left, right, x, y, "(${types[x.id]}, ${types[y.id]}) -> $result")
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"

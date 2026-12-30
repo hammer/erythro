@@ -11,7 +11,9 @@ pub fn Tensor.softmax(x: Tensor) -> Tensor needs { Trace } {
     let centered = x.sub(x.max(k).stop().along(x, k))
     let numer = centered.exp()
     let denom = numer.cast(.F32).sum(k).cast(x.dtype())
-    numer.div(denom.along(numer, k))
+    // A finite row has a centered exponential equal to one. Its denominator
+    // is safe to invert once, unlike an arbitrary divisor close to zero.
+    bind(.Normalize(numer, denom), numer.shape(), numer.dtype())
 }
 
 /// Output-first weights, with a single contraction over all token positions.
@@ -99,7 +101,9 @@ pub fn packed_weights(weights: Tensor, segments: Tensor) -> Tensor needs { Trace
 /// Subtract the largest logit before taking the difference with the target.
 pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor) -> Tensor needs { Trace } {
     let k = logits.last()
-    let centered = logits.sub(logits.max(k).stop().along(logits, k))
+    // Differentiate the centering term so the rounded gradient sums to zero
+    // for the two-class high-margin probe, even when p(target) rounds to one.
+    let centered = logits.sub(logits.max(k).along(logits, k))
     let target = iota(logits.shape(), k).equal(labels.along(logits, k))
     let score = target.choose(centered, centered.fill(0.0)).sum(k)
     let loss = centered.exp().sum(k).log().sub(score)

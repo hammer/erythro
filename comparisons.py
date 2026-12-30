@@ -61,10 +61,12 @@ class Errors:
         for key, ref in expected.items():
             self.add(f"{label}/{key}", got[key], ref)
 
-    def report(self, name: str) -> None:
+    def report(self, name: str, *, diagnostic: bool = False) -> None:
         record = dataclasses.asdict(self)
         record["mean_abs"] = record.pop("total_abs") / self.elements
         print(json.dumps({"test": name, **record}), flush=True)
+        if not diagnostic and self.outside:
+            raise AssertionError(f"{name}: {self.outside} outside tolerance, worst {self.worst}")
 
 
 def embedding() -> None:
@@ -130,7 +132,7 @@ def attention() -> None:
             for key in ref:
                 err = Errors()
                 err.add(key, result[key], ref[key])
-                err.report(f"{name}/{kind}/{key}")
+                err.report(f"{name}/{kind}/{key}", diagnostic=kind == "repeat-kv")
 
 
 def snowball() -> None:

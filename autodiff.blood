@@ -58,6 +58,16 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, pair.0)
             accumulate(mut grads, z, pair.1)
         }
+        .Normalize(x, z) => {
+            // Scale before reducing. Rounding the unscaled row sum first
+            // can change the BF16 score gradients at the cast boundary.
+            let k = x.last()
+            let one = z.fill(1.0)
+            let dx = g.mul(one.div(z).along(g, k))
+            let dz = g.mul(one.div(z.mul(z)).along(g, k)).mul(x).sum(k).neg()
+            accumulate(mut grads, x, dx)
+            accumulate(mut grads, z, dz)
+        }
         .Contract(x, z, a, b) => {
             let left = a.free(x.rank())
             let right = b.free(z.rank())

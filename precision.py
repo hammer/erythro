@@ -37,7 +37,7 @@ def check(strict: bool, start: int, count: int) -> int:
         for key, ref in zip(fields, (y, *gradients), strict=True):
             metrics[key].add(str(seed), got[key], ref)
     for key, err in metrics.items():
-        err.report(f"attention-bf16/{'strict' if strict else 'default'}/{key}")
+        err.report(f"attention-bf16/{'strict' if strict else 'default'}/{key}", diagnostic=True)
     return sum(err.different for err in metrics.values())
 
 
@@ -46,6 +46,8 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, default=31)
     parser.add_argument("--count", type=int, default=16)
     args = parser.parse_args()
+    if args.count < 1:
+        parser.error("count must be positive")
     with jax.default_matmul_precision("highest"):
         misses = [check(strict, args.start, args.count) for strict in (True, False)]
     print(f"Unequal elements under strict and default precision: {misses}")
