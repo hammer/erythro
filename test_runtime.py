@@ -6,7 +6,10 @@ import unittest
 import jax
 import numpy as np
 
-from host import Runtime, emit, jit
+from jax._src.interpreters import mlir
+from jaxlib.mlir import ir
+
+from host import Runtime, bytecode, emit, jit, load_module
 
 
 def sample(fn):
@@ -28,6 +31,19 @@ def sample(fn):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_bytecode_loop_executes_the_same_update(self):
+        spec = json.loads(emit("train", '{"scan_layers":true}'))
+        with mlir.make_ir_context():
+            binary = bytecode(ir.Module.parse(spec["mlir"]))
+        text = load_module(spec, Runtime())
+        packed = load_module(spec | {"mlir": binary}, Runtime())
+        feed = sample(text)
+        feed["step"] = np.asarray(7, np.float32)
+        expected = text(feed)
+        result = packed(feed)
+        for name, value in expected.items():
+            np.testing.assert_array_equal(result[name], value, err_msg=name)
+
     def test_aliases_follow_names_across_reordered_outputs(self):
         runtime = Runtime(device_ids=(jax.local_devices()[-1].id,))
         baseline = jit("train", "{}", strict=True, runtime=runtime)

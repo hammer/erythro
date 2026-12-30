@@ -1,5 +1,6 @@
 """Execute trusted Erythro artifacts. Only buffers and client discovery use JAX."""
 
+import io
 import json
 import subprocess
 from collections.abc import Mapping
@@ -115,7 +116,18 @@ def compile_artifact(
     artifact: bytes, strict: bool = False, runtime: Runtime = Runtime()
 ) -> Executable:
     """Cache by the typed module, physical placement, and compiler options."""
-    spec = json.loads(artifact)
+    return load_module(json.loads(artifact), runtime, strict)
+
+
+def bytecode(module) -> bytes:
+    """Encode a parsed MLIR module for the local XLA client."""
+    out = io.BytesIO()
+    module.operation.write_bytecode(out)
+    return out.getvalue()
+
+
+def load_module(spec, runtime: Runtime, strict: bool = False) -> Executable:
+    """Compile uncached StableHLO text or MLIR bytecode with its named ports."""
     dims = tuple(axis["size"] for axis in spec["mesh"])
     names = tuple(axis["name"] for axis in spec["mesh"])
     devices = runtime.devices(int(np.prod(dims)))
