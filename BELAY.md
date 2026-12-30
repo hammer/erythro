@@ -39,9 +39,11 @@ The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11
 uv pip install --python .venv/bin/python -r belay-requirements.txt \
   'jax[cuda13]==0.11.1' 'flash-attn-4[cu13]==4.0.0b28' \
   'nvidia-cutlass-dsl[cu13]==4.6.2' 'quack-kernels==0.6.4' 'apache-tvm-ffi==0.1.14'
-export JAX_PLATFORMS=cuda
+export JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=true XLA_CLIENT_MEM_FRACTION=0.90
 ```
+
+List CUDA first and keep CPU available. [The validation loader](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/lib/levanter/src/levanter/data/text/datasets.py#L117-L131) explicitly places its host arrays on a CPU device. The synthetic timing runs work with just `cuda`.
 
 Use a dedicated machine. The driver uses every visible local GPU in a single process. The preallocation setting allowed the paired run to fit on 80 GB H100s. Confirm the first JSON record names eight GPUs, BF16, width 512, six layers, four query heads, two KV heads and vocabulary 16,384. One H100 with `--batch 16` is useful for debugging the per-device shape. It changes global batch size and removes the distributed collectives.
 
@@ -90,7 +92,7 @@ run_belay --fresh --first jax --replay --head-backward compute --profile trace-b
 Build a local random fixture with its own toy tokenizer to exercise the 16,384-entry vocabulary and full length. The generated data is intended for short runs only. Each validation root contains a `validation` subdirectory. A checkpoint stores both states in one new NPZ file. Resume requires the same recipe, seed and cache paths. `--steps` counts additional updates up to 720 total. Keep checkpoints and traces private. Paths can identify local datasets.
 
 ```sh
-.venv/bin/python check_belay.py --write-d512-fixture toy-cache
+JAX_PLATFORMS=cpu .venv/bin/python check_belay.py --write-d512-fixture toy-cache
 run_fixture() {
     run_belay --tokenizer "$PWD/toy-cache/tokenizer" --train-cache "$PWD/toy-cache/train" \
       --eval-cache "toy/a=$PWD/toy-cache/a" --eval-cache "toy/b=$PWD/toy-cache/b" "$@"
