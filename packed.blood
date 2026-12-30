@@ -1,0 +1,46 @@
+namespace erythro
+
+/// A first-order call boundary. The host links both functions from Grug
+/// before compilation, keeping the specialized kernels in the same module.
+priv fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+    assert q.rank() == 4 && k.rank() == 4 && k.shape() == v.shape()
+    assert q.dtype() == k.dtype() && k.dtype() == v.dtype() && q.is_float()
+    let s = q.shape()
+    let t = k.shape()
+    assert s[0] == t[0] && s[1] == t[1] && s[2] % t[2] == 0 && s[3] == t[3]
+    assert segments.shape() == [s[0], s[1]] && segments.dtype() == .I32
+    bind(.Packed(q, k, v, segments), s, q.dtype())
+}
+
+priv fn packed_declarations(p: Program, types: Vec<str>) -> str {
+    for eq in p.equations {
+        if eq.op is .Packed(q, k, v, seg) {
+            let args = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
+            let params = "$args, ${types[seg.id]}"
+            return "  func.func private @packed($params) -> ${types[q.id]}\n  func.func private @packed_vjp($params, ${types[q.id]}) -> ($args)\n"
+        }
+    }
+    ""
+}
+
+priv fn packed_probe(c: Training) -> Artifact needs { Trace } {
+    let m = c.model
+    assert m.width % m.heads == 0 && c.microbatches == 1
+    assert c.compute is "bf16" | "fp32"
+    let d: DType = if c.compute is "bf16" { .BF16 } else { .F32 }
+    let q = input("q", [m.batch, m.length, m.heads, m.width / m.heads], d)
+    let k = input("k", [m.batch, m.length, m.kv_heads, m.width / m.heads], d)
+    let v = input("v", k.shape(), d)
+    let seg = input("segments", [m.batch, m.length], .I32)
+    let cot = input("cot", q.shape(), d)
+    let y = if c.linked_attention {
+        packed_attention(q, k, v, seg)
+    } else {
+        attention(q, align_heads(k, m.heads), align_heads(v, m.heads), causal_mask(seg, 0), .F32)
+    }
+    let g = vjp(y, cot, [q, k, v])
+    let p = freeze([y.named("y"), g[0].named("dq"), g[1].named("dk"), g[2].named("dv")])
+    p.precision = c.precision.clone()
+    if c.axes.is_empty() { return p.lower() }
+    p.partition(training_layout(c, p))
+}

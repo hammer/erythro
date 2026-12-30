@@ -18,7 +18,15 @@ pub struct Llama {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
-priv enum Recipe { Llama, Vanilla(Tensor, DType, bool) }
+priv struct Vanilla {
+    mult: Tensor
+    backward: DType
+    scan: bool
+    linked: bool
+}
+
+@derive(Copy)
+priv enum Recipe { Llama, Vanilla(Vanilla) }
 
 priv struct Parameters {
     recipe: Recipe
@@ -77,10 +85,14 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             let rk = rotary(k, pos, 10000.0).cast(bank.scores)
             attention(rq, rk, v, allowed, bank.scores)
         }
-        .Vanilla(mult, _, _) => {
-            let rq = grug_rotary(q, pos).mul(mult.cast(q.dtype()).expand(q.shape(), []))
-            let rk = align_heads(grug_rotary(k, pos), c.heads)
-            attention(rq, rk, align_heads(v, c.heads), allowed, .F32)
+        .Vanilla(config) => {
+            let rq = grug_rotary(q, pos).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
+            let rk = grug_rotary(k, pos)
+            if config.linked {
+                packed_attention(rq, rk, v, allowed)
+            } else {
+                attention(rq, align_heads(rk, c.heads), align_heads(v, c.heads), allowed, .F32)
+            }
         }
     }
     let residual = x.add(linear(ctx.reshape(x.shape()), wo))
@@ -107,7 +119,9 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     let segments = input("segments", shape, .I32)
     let scores = input("weights", shape, .F32)
     let weights = if recipe is .Llama { packed_weights(scores, segments) } else { scores }
-    let allowed = causal_mask(segments, 0)
+    let linked = match recipe { .Vanilla(config) => config.linked, .Llama => false }
+    let scan = match recipe { .Vanilla(config) => config.scan, .Llama => false }
+    let allowed = if linked { segments } else { causal_mask(segments, 0) }
     let pos = iota(shape, 1)
     let compute: DType = if precision is .Full { .F32 } else { .BF16 }
     let scores: DType = if precision is .Mixed { .BF16 } else { .F32 }
@@ -122,7 +136,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         bank.norm(hidden, gain)
     }
     let forward: Option<LayerForward> = .None
-    if recipe is .Vanilla(_, _, true) {
+    if scan {
         let start = bank.values.len()
         bank.depth = c.layers
         let carry = bind(.LoopValue, x.shape(), x.dtype())
@@ -142,7 +156,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     // The fast Grug loss transposes BF16 operands with an FP32 result.
     let backward: DType = match recipe {
         .Llama => .F32
-        .Vanilla(_, dt, _) => dt
+        .Vanilla(config) => config.backward
     }
     let loss_logits = contract_to(final, head, left, right, .F32, backward)
     let logits = loss_logits.cast(compute)
@@ -206,7 +220,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     }
     let norm = total.sqrt()
     let keep = norm.lt(scalar(a.clip))
-    if run.bank.recipe is .Vanilla(_, _, _) {
+    if run.bank.recipe is .Vanilla(_) {
         out.push(rate.named("lr"))
         if a.clip > 0.0 { out.push(norm.named("grad_norm")) }
     }
@@ -252,8 +266,8 @@ pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
     with_loss(train(c, precision, .Llama, 0.0), llama_optimizer())
 }
 
-pub fn Llama.vanilla(c: Llama, precision: Precision, mult: Tensor, z_loss: f32, a: Adam, count: u64, backward: DType, scan: bool) -> Program needs { Trace } {
-    let run = train(c, precision, .Vanilla(mult, backward, scan), z_loss)
+priv fn vanilla_step(c: Llama, precision: Precision, config: Vanilla, z_loss: f32, a: Adam, count: u64) -> Program needs { Trace } {
+    let run = train(c, precision, .Vanilla(config), z_loss)
     let end = Trace.len()
     let p = with_loss(run, a)
     if count > 1 {

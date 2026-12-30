@@ -51,7 +51,7 @@ priv fn shifted_axes(dims: Vec<u64>) -> Vec<u64> {
 }
 
 @derive(Copy, Show)
-pub enum MapError { IndexedRows }
+pub enum MapError { IndexedRows, PackedAttention }
 
 /// Add one leading mapped dimension to every argument and result.
 /// All constants become splats. A dot contracts the same two trailing matrices.
@@ -68,6 +68,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .Sum(x, dims) => .Sum(x, shifted_axes(dims))
             .Max(x, k) => .Max(x, k + 1)
             .Gather(_, _) | .Scatter(_, _) => fail .IndexedRows
+            .Packed(_, _, _, _) | .PackedGrad(_, _, _, _, _) | .Sibling(_, _) => fail .PackedAttention
             .LoopValue | .Pick(_, _) | .Put(_, _) | .Sigmoid(_) | .Normalize(_, _) | .Input(_) | .Fill(_) | .Apply(_, _) | .Zip(_, _, _) | .Choose(_, _, _) | .Reshape(_) => eq.op.clone()
         }
         tape.push(Equation { op, shape: prepend(size, eq.shape), dtype: eq.dtype })

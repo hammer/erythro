@@ -15,6 +15,9 @@ pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 pub enum Primitive {
     Input(str)
     LoopValue
+    Packed(Tensor, Tensor, Tensor, Tensor)
+    PackedGrad(Tensor, Tensor, Tensor, Tensor, Tensor)
+    Sibling(Tensor, u64)
     Fill(f32)
     Iota(u64)
     Apply(Unary, Tensor)

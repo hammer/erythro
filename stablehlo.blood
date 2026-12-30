@@ -57,6 +57,16 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let result = types[id]
     let body = match eq.op {
         .Input(_) | .LoopValue => return ""
+        .Packed(q, k, v, seg) => {
+            return "%v$id = func.call @packed(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
+        }
+        .PackedGrad(q, k, v, seg, g) => {
+            let signature = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
+            let s = "%partial$id:3 = func.call @packed_vjp(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}, %v${g.id}) : ($signature, ${types[seg.id]}, ${types[g.id]}) -> ($signature)\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
+        .Sibling(first, slot) => return "%v$id = stablehlo.reshape %partial${first.id}#$slot : ($result) -> $result"
         .Fill(a) => "constant dense<0x${std.text.fmt_hex_u64_upper(a.to_bits().to_u64(), 8)}> : $result"
         .Iota(k) => "iota dim = $k : $result"
         .Apply(op, x) => {
@@ -188,7 +198,8 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
     let results = std.text.join(returns, ", ")
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
-    let mlir = "  func.func $signature_name($signature) -> ($results) {\n"
+    let declarations = packed_declarations(p, types)
+    let mlir = "${declarations}  func.func $signature_name($signature) -> ($results) {\n"
     let start: u64 = 0
     if p.accumulation is .Some(fold) {
         accumulate_batches(mut mlir, p, fold, types, slices)

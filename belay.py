@@ -28,7 +28,8 @@ from levanter.schedule import BatchSchedule
 
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
-from host import Executable, Runtime, compile_artifact, emit
+from host import Executable, Runtime, compile_artifact, emit, load_module
+from packed import link_attention
 
 STEPS = 720
 BATCH = 128
@@ -278,14 +279,22 @@ def compare(reference, actual, baseline=None):
     return result
 
 
-def compile_erythro(config, runtime):
+def compile_erythro(config, runtime, mesh, backend):
     start = perf_counter()
     blob = emit("train", json.dumps(config))
-    lowered = perf_counter()
-    blood = compile_artifact(blob, runtime=runtime)
+    emitted = perf_counter()
+    if config.get("linked_attention"):
+        spec = link_attention(json.loads(blob), config, backend, mesh)
+        lowered = perf_counter()
+        blood = load_module(spec, runtime)
+    else:
+        lowered = emitted
+        blood = compile_artifact(blob, runtime=runtime)
     end = perf_counter()
     report(
         impl="erythro",
+        emit=emitted - start,
+        link=lowered - emitted,
         lower=lowered - start,
         compile=end - lowered,
         memory=footprint(blood.compiled.get_compiled_memory_stats()),
@@ -391,6 +400,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         microbatches=options.microbatches,
         optimizer=dict(lr=peak),
     )
+    if options.link_attention:
+        config["linked_attention"] = True
     if options.scan_layers:
         config["scan_layers"] = True
     if options.runtime_scale:
@@ -421,11 +432,12 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         runtime_scale=options.runtime_scale,
         reused=reuse is not None,
         scan_layers=options.scan_layers,
+        link_attention=options.link_attention,
     )
 
     report(**experiment)
     if options.compile_only:
-        compile_erythro(config, runtime)
+        compile_erythro(config, runtime, mesh, options.attention)
         return
     if options.batch // options.microbatches == 1:
         raise ValueError(
@@ -509,7 +521,9 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                     options.runtime_scale,
                 )
             else:
-                blood, compile_time[name] = compile_erythro(config, runtime)
+                blood, compile_time[name] = compile_erythro(
+                    config, runtime, mesh, options.attention
+                )
     else:
         compiled, blood = reuse.native, reuse.blood
         compile_time = dict.fromkeys(order, 0.0)
@@ -518,8 +532,9 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         probes[options.head_backward] = blood
     if options.replay == "heads":
         other = "compute" if options.head_backward == "fp32" else "fp32"
-        blob = emit("train", json.dumps(config | {"head_backward": other}))
-        probes[other] = compile_artifact(blob, runtime=runtime)
+        probes[other], _ = compile_erythro(
+            config | {"head_backward": other}, runtime, mesh, options.attention
+        )
     ports = {p.name: i for i, p in enumerate(blood.inputs)}
     slots = [
         (ports[p.name], i) for i, p in enumerate(blood.outputs) if p.name in weights
@@ -712,6 +727,11 @@ def parse_args(argv=None):
         action="store_true",
         help="stack Erythro weights and loop through the layers in both directions",
     )
+    parser.add_argument(
+        "--link-attention",
+        action="store_true",
+        help="link Grug's selected attention and pullback into Erythro",
+    )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -763,6 +783,14 @@ def parse_args(argv=None):
         parser.error("runtime scales require a training run")
     if options.replay == "heads" and options.compute != "bf16":
         parser.error("both head precisions require BF16 compute")
+    if (
+        options.link_attention
+        and options.attention == "gpu_fa4_cute"
+        and (
+            options.compute != "bf16" or options.tiny or jax.default_backend() != "gpu"
+        )
+    ):
+        parser.error("linked FA4 requires BF16, a GPU and the full head dimension")
     if jax.process_count() != 1:
         parser.error("the paired benchmark needs a single process")
     return options
