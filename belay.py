@@ -1,0 +1,398 @@
+"""Compare Blood with the donated Grug train step from marin_belay_v1_recipe."""
+
+import argparse
+import dataclasses
+import json
+from time import perf_counter
+
+import jax
+import jax.numpy as jnp
+import jmp
+import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec as P
+
+from experiments.grug.fast_track import launch, train
+from levanter.data.text.examples import GrugLmExample, causal_example_on_host
+from levanter.grug.attention import AttentionMask
+from levanter.grug.sharding import compact_grug_mesh
+from levanter.optim.config import AdamConfig
+
+from host import Runtime, compile_artifact, emit
+
+STEPS = 720
+BATCH = 128
+
+
+def vanilla():
+    """Construct the dense model before shrinking dimensions for tests."""
+    base = launch._h100_ladder_model(launch._h100_ladder_rung("d512"), dense=True)
+    return dataclasses.replace(
+        base,
+        global_every=1,
+        sconv=False,
+        sublayer_gated_norm=False,
+        embed_gated_norm=False,
+        final_gated_norm=False,
+        rope_global_layers=True,
+        rope_full_head=True,
+        attn_xsa=False,
+        attn_output_gate=False,
+        qk_mult=1.0,
+        num_kv_heads=2,
+        local_kv_heads=2,
+        global_kv_heads=2,
+    )
+
+
+def named(model):
+    """Convert input-first stacked dense Grug matrices to output-first weights."""
+    result = {
+        "model.embed_tokens.weight": model.token_embed,
+        "model.embed_norm.weight": model.embed_norm.weight,
+        "lm_head.weight": model.output_proj.T,
+        "model.norm.weight": model.final_norm.weight,
+    }
+    layers = model.stacked_blocks.stacked
+    for i in range(layers.rms_attn.weight.shape[0]):
+        path = f"model.layers.{i}"
+        result[f"{path}.input_layernorm.weight"] = layers.rms_attn.weight[i]
+        result[f"{path}.post_attention_layernorm.weight"] = layers.rms_mlp.weight[i]
+        for key in ("q", "k", "v", "o"):
+            result[f"{path}.self_attn.{key}_proj.weight"] = getattr(
+                layers.attn, "w_" + key
+            )[i].T
+        for key in ("gate", "up", "down"):
+            result[f"{path}.mlp.{key}_proj.weight"] = getattr(layers.mlp, "w_" + key)[
+                i
+            ].T
+    return result
+
+
+def unpack(state):
+    """Copy via host to give each donated implementation independent storage."""
+    state = jax.device_get(state)
+    opt = state.opt_state.inner_state[1]
+    result = named(state.params)
+    for name, bank in [("mu", opt.mu), ("nu", opt.nu)]:
+        result.update({f"{name}/{k}": v for k, v in named(bank).items()})
+    result["step"] = np.asarray(state.step, np.float32)
+    return result
+
+
+def example(tokens, eos):
+    rows = [causal_example_on_host(row, eos_id=eos) for row in tokens]
+    return {
+        "tokens": tokens,
+        "weights": np.stack([row.loss_weight for row in rows]),
+        "segments": np.stack([row.attn_mask.segment_ids[0] for row in rows]),
+    }
+
+
+def batch_on_mesh(batch, mesh):
+    layout = NamedSharding(mesh, P(("replica_dcn", "data", "expert"), None))
+    arrays = jax.device_put(batch, layout)
+    return GrugLmExample(
+        tokens=arrays["tokens"],
+        loss_weight=arrays["weights"],
+        attn_mask=AttentionMask.causal().with_segment_ids(arrays["segments"]),
+    )
+
+
+def report(**fields):
+    print(json.dumps(fields, sort_keys=True), flush=True)
+
+
+def footprint(stats):
+    totals = {
+        k: int(getattr(stats, k + "_size_in_bytes"))
+        for k in ("argument", "output", "alias", "temp")
+    }
+    totals["bytes"] = (
+        totals["argument"] + totals["output"] - totals["alias"] + totals["temp"]
+    )
+    return totals
+
+
+def compare(reference, actual):
+    result = {}
+    if reference.keys() != actual.keys():
+        raise ValueError(reference.keys() ^ actual.keys())
+    for group in ("params", "mu", "nu"):
+        sq = ref = worst = 0.0
+        where = ""
+        for key, expected in reference.items():
+            if (
+                key == "step"
+                or key.startswith(("mu/", "nu/"))
+                and not key.startswith(group + "/")
+            ):
+                continue
+            if group != "params" and not key.startswith(group + "/"):
+                continue
+            observed = actual[key]
+            if observed.shape != expected.shape or observed.dtype != expected.dtype:
+                raise ValueError(f"shape or dtype mismatch at {key}")
+            diff = observed - expected
+            high = float(np.max(np.abs(diff)))
+            if not np.isfinite(high):
+                raise ArithmeticError(key)
+            if high > worst:
+                worst, where = high, key
+            sq += float(np.sum(diff * diff, dtype=np.float64))
+            ref += float(np.sum(expected * expected, dtype=np.float64))
+        result[group] = dict(
+            max_abs=worst, leaf=where, relative_l2=(sq / max(ref, 1e-30)) ** 0.5
+        )
+    np.testing.assert_array_equal(reference["step"], actual["step"])
+    return result
+
+
+def compile_erythro(config, runtime):
+    start = perf_counter()
+    blob = emit("train", json.dumps(config))
+    lowered = perf_counter()
+    blood = compile_artifact(blob, runtime=runtime)
+    end = perf_counter()
+    report(
+        impl="erythro",
+        lower=lowered - start,
+        compile=end - lowered,
+        memory=footprint(blood.compiled.get_compiled_memory_stats()),
+    )
+    return blood, end - start
+
+
+def compile_grug(optimizer, mp, microbatches, tree, arrays, first):
+    start = perf_counter()
+    native = train._flat_train_step(
+        train._make_train_step(
+            optimizer,
+            mp,
+            z_loss_weight=1e-4,
+            grad_accum_microbatches=microbatches,
+        ),
+        tree,
+    )
+    ref = native.lower(arrays, first)
+    lowered = perf_counter()
+    compiled = ref.compile()
+    end = perf_counter()
+    report(
+        impl="jax",
+        lower=lowered - start,
+        compile=end - lowered,
+        memory=footprint(compiled.memory_analysis()),
+    )
+
+    return compiled, end - start
+
+
+def benchmark(options, mesh):
+    base = vanilla()
+    peak = launch.adamw_learning_rate(
+        train._compute_match_flops(model_config=base) * BATCH * STEPS
+    )
+    m = dataclasses.replace(
+        base, gpu_attention=options.attention, qk_mult=options.qk_mult
+    )
+    if options.tiny:
+        m = dataclasses.replace(
+            m,
+            hidden_dim=16,
+            head_dim=4,
+            intermediate_dim=48,
+            num_layers=2,
+            vocab_size=32,
+            initializer_std=0.125,
+        )
+    m = dataclasses.replace(m, max_seq_len=options.length)
+    shape = dict(
+        batch=options.batch,
+        length=m.max_seq_len,
+        vocab=m.vocab_size,
+        width=m.hidden_dim,
+        hidden=m.intermediate_dim,
+        layers=m.num_layers,
+        heads=m.num_heads,
+        kv_heads=m.num_kv_heads,
+    )
+    if options.microbatches < 1 or options.batch % (mesh.size * options.microbatches):
+        raise ValueError("batch must be divisible by devices × microbatches")
+    config = dict(
+        model=shape,
+        compute=options.compute,
+        donate=True,
+        microbatches=options.microbatches,
+        qk_mult=options.qk_mult,
+        optimizer=dict(lr=peak),
+    )
+    if mesh.size > 1:
+        config.update(
+            axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
+        )
+    runtime = Runtime(backend=jax.default_backend())
+    report(
+        model=shape,
+        jax=jax.__version__,
+        devices=mesh.size,
+        microbatches=options.microbatches,
+        chip=jax.devices()[0].device_kind,
+        compute=options.compute,
+        attention=m.gpu_attention if runtime.backend == "gpu" else "reference",
+        peak=peak,
+        qk_mult=options.qk_mult,
+    )
+
+    if options.compile_only:
+        compile_erythro(config, runtime)
+        return
+    if options.batch // options.microbatches == 1:
+        raise ValueError(
+            "The pinned Grug segment mask needs at least two examples per microbatch."
+        )
+    start = perf_counter()
+    dtype = jnp.float32 if options.compute == "fp32" else jnp.bfloat16
+    mp = jmp.Policy(jnp.float32, dtype, dtype)
+    optimizer = AdamConfig(learning_rate=peak).build(STEPS)
+    key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
+    state = jax.jit(
+        lambda k: train.initial_state(m, optimizer=optimizer, mp=mp, key=k)
+    )(key)
+    arrays, tree = jax.tree.flatten(state)
+    jax.block_until_ready(arrays)
+    report(init=perf_counter() - start)
+    weights = unpack(state)
+    rng = np.random.default_rng(options.seed + 1)
+    batches = []
+    for _ in range(4):
+        tokens = rng.integers(
+            1, m.vocab_size, size=(options.batch, m.max_seq_len), dtype=np.int32
+        )
+        tokens[:, 1] = tokens[:, 0]
+        tokens[:, m.max_seq_len // 2] = 0
+        batches.append(example(tokens, 0))
+    placed = [batch_on_mesh(b, mesh) for b in batches]
+    if options.microbatches > 1:
+        batches = [
+            {
+                k: v.reshape(options.microbatches, -1, m.max_seq_len)
+                for k, v in b.items()
+            }
+            for b in batches
+        ]
+    order = ("jax", "erythro") if options.first == "jax" else ("erythro", "jax")
+    compile_time = {}
+    for name in order:
+        if name == "jax":
+            compiled, compile_time[name] = compile_grug(
+                optimizer, mp, options.microbatches, tree, arrays, placed[0]
+            )
+        else:
+            blood, compile_time[name] = compile_erythro(config, runtime)
+    ports = {p.name: i for i, p in enumerate(blood.inputs)}
+    slots = [
+        (ports[p.name], i) for i, p in enumerate(blood.outputs) if p.name in weights
+    ]
+    out = {p.name: i for i, p in enumerate(blood.outputs)}
+    args = blood.place({k: v.copy() for k, v in weights.items()} | batches[0])
+    bufs = [
+        [
+            (ports[k], jax.device_put(v, blood.input_layouts[ports[k]]))
+            for k, v in b.items()
+        ]
+        for b in batches
+    ]
+    jax.block_until_ready((args, bufs, placed))
+    del weights, state
+    durations = {"jax": [], "erythro": []}
+    for i in range(options.steps):
+        b = i % len(batches)
+        for name in order if i % 2 == 0 else reversed(order):
+            start = perf_counter()
+            if name == "jax":
+                arrays, metrics, _ = compiled(arrays, placed[b])
+                jax.block_until_ready((arrays, metrics))
+            else:
+                for slot, buf in bufs[b]:
+                    args[slot] = buf
+                results = blood.execute(args)
+                for slot, src in slots:
+                    args[slot] = results[src]
+                jax.block_until_ready(results)
+            durations[name].append(perf_counter() - start)
+        if i in (0, 1, 7, options.steps - 1):
+            ref_state = tree.unflatten(arrays)
+            loss_jax = float(metrics["train/loss"])
+            loss_er = float(results[out["loss"]])
+            lr = float(results[out["lr"]])
+            np.testing.assert_allclose(
+                lr,
+                ref_state.opt_state.hyperparams["learning_rate"],
+                rtol=1e-5,
+                atol=1e-10,
+            )
+            if not np.isfinite([loss_jax, loss_er]).all():
+                raise ArithmeticError((loss_jax, loss_er))
+            diff = compare(
+                unpack(ref_state),
+                jax.device_get({blood.inputs[t].name: results[s] for t, s in slots}),
+            )
+            report(
+                index=i,
+                lr=lr,
+                jax=loss_jax,
+                erythro=loss_er,
+                grad_norm=float(results[out["grad_norm"]]),
+                **diff,
+            )
+    for name, series in durations.items():
+        tail = np.array(series[options.warmup :]) * 1000
+        report(
+            impl=name,
+            first_ms=series[0] * 1000,
+            through_two=compile_time[name] + sum(series[:2]),
+            n=len(tail),
+            median_ms=float(np.median(tail)),
+            p10_ms=float(np.percentile(tail, 10)),
+            p90_ms=float(np.percentile(tail, 90)),
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--microbatches", type=int, default=1)
+    parser.add_argument("--length", type=int, default=8)
+    parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument("--steps", type=int, default=37)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--first", choices=["jax", "erythro"], default="erythro")
+    parser.add_argument(
+        "--edit", type=float, help="repeat in process with a different query multiplier"
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--compute", choices=["fp32", "bf16"], default="bf16")
+    parser.add_argument("--qk-mult", type=float, default=1.0)
+    parser.add_argument(
+        "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
+    )
+    options = parser.parse_args()
+    if (
+        not 0 <= options.warmup < options.steps <= STEPS
+        or options.steps < 2
+        or options.length < 4
+        or options.batch <= 0
+    ):
+        parser.error("need 0 <= warmup < steps <= 720, length >= 4, batch >= 1")
+    with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):
+        benchmark(options, mesh)
+        if options.edit is not None:
+            if options.edit == options.qk_mult:
+                parser.error("the edit must change qk-mult")
+            options.qk_mult = options.edit
+            benchmark(options, mesh)
+
+
+if __name__ == "__main__":
+    main()
