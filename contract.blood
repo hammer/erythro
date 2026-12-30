@@ -18,11 +18,12 @@ pub fn Dimensions.mapped(d: Dimensions) -> Dimensions {
 }
 
 pub fn contract(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions) -> Tensor needs { Trace } {
-    contract_to(x, y, left, right, x.dtype())
+    contract_to(x, y, left, right, x.dtype(), x.dtype())
 }
 
 /// Mixed precision dot with a wider result, mirroring preferred_element_type.
-pub fn contract_to(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions, dtype: DType) -> Tensor needs { Trace } {
+pub fn contract_to(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions, dtype: DType, backward: DType) -> Tensor needs { Trace } {
+    assert backward == x.dtype() || backward == dtype
     assert x.dtype() == dtype || (x.dtype() is .BF16 && dtype is .F32)
     assert left.batch.len() == right.batch.len() && left.reduce.len() == right.reduce.len()
     assert x.is_float() && x.dtype() == y.dtype()
@@ -36,7 +37,7 @@ pub fn contract_to(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions, dt
     for i in 0..left.reduce.len() { assert a[left.reduce[i]] == b[right.reduce[i]] }
     for i in left.free(a.len()) { shape.push(a[i]) }
     for i in right.free(b.len()) { shape.push(b[i]) }
-    bind(.Contract(x, y, left.clone(), right.clone()), shape, dtype)
+    bind(.Contract(x, y, left.clone(), right.clone(), backward), shape, dtype)
 }
 
 priv fn contract_text(left: Dimensions, right: Dimensions, x: Tensor, y: Tensor, precision: str, schema: str) -> str {
@@ -50,12 +51,13 @@ priv fn contract_text(left: Dimensions, right: Dimensions, x: Tensor, y: Tensor,
 /// Contract upstream gradients with the other operand's free axes. Its
 /// reduced axes reappear in physical order, so map their partners back.
 priv fn transpose_contract(g: Tensor, other: Tensor, own: Dimensions, partner: Dimensions,
-                           free: Vec<u64>, start: u64) -> Tensor needs { Trace } {
+                           free: Vec<u64>, start: u64, backward: DType) -> Tensor needs { Trace } {
     let summed = partner.free(other.rank())
     let positions: Vec<u64> = []
     for i in 0..summed.len() { positions.push(start + i) }
-    let result = contract(g, other.cast(g.dtype()), Dimensions { batch: axes(own.batch.len()), reduce: positions },
-                          Dimensions { batch: partner.batch.clone(), reduce: summed.clone() })
+    let left = Dimensions { batch: axes(own.batch.len()), reduce: positions }
+    let right = Dimensions { batch: partner.batch.clone(), reduce: summed.clone() }
+    let result = contract_to(g.cast(backward), other.cast(backward), left, right, g.dtype(), backward)
     let order = own.batch.clone()
     for i in free { order.push(i) }
     for axis in 0..other.rank() {

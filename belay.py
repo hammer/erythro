@@ -210,21 +210,16 @@ def footprint(stats):
     return totals
 
 
-def compare(reference, actual):
+def compare(reference, actual, baseline=None):
     result = {}
     if reference.keys() != actual.keys():
         raise ValueError(reference.keys() ^ actual.keys())
     for group in ("params", "mu", "nu"):
-        sq = ref = worst = 0.0
+        sq = ref = worst = change = 0.0
         where = ""
         for key, expected in reference.items():
-            if (
-                key == "step"
-                or key.startswith(("mu/", "nu/"))
-                and not key.startswith(group + "/")
-            ):
-                continue
-            if group != "params" and not key.startswith(group + "/"):
+            kind = key.split("/", 1)[0] if key.startswith(("mu/", "nu/")) else "params"
+            if key == "step" or kind != group:
                 continue
             observed = actual[key]
             if observed.shape != expected.shape or observed.dtype != expected.dtype:
@@ -237,9 +232,16 @@ def compare(reference, actual):
                 worst, where = high, key
             sq += float(np.sum(diff * diff, dtype=np.float64))
             ref += float(np.sum(expected * expected, dtype=np.float64))
+            if baseline is not None:
+                delta = expected - baseline[key]
+                change += float(np.sum(delta * delta, dtype=np.float64))
         result[group] = dict(
             max_abs=worst, leaf=where, relative_l2=(sq / max(ref, 1e-30)) ** 0.5
         )
+        if baseline is not None:
+            result[group]["relative_to_update"] = (
+                (sq / change) ** 0.5 if change else None
+            )
     np.testing.assert_array_equal(reference["step"], actual["step"])
     return result
 
@@ -284,6 +286,27 @@ def compile_grug(optimizer, mp, microbatches, tree, arrays, first):
     return compiled, end - start
 
 
+def profile_pair(root, native, arrays, batch, blood, args, slots):
+    """Capture two extra synchronized steps per backend after timing and saving."""
+    profile = jax.profiler.ProfileOptions()
+    profile.host_tracer_level = 1
+    profile.python_tracer_level = 0
+    profile.enable_hlo_proto = True
+    root.mkdir(parents=True, exist_ok=False)
+    with jax.profiler.trace(root / "jax", profiler_options=profile):
+        for i in range(2):
+            with jax.profiler.StepTraceAnnotation("train", step_num=i):
+                arrays, metrics, _ = native(arrays, batch)
+                jax.block_until_ready((arrays, metrics))
+    with jax.profiler.trace(root / "erythro", profiler_options=profile):
+        for i in range(2):
+            with jax.profiler.StepTraceAnnotation("train", step_num=i):
+                results = blood.execute(args)
+                for slot, src in slots:
+                    args[slot] = results[src]
+                jax.block_until_ready(results)
+
+
 def benchmark(options, mesh):
     base = vanilla()
     peak = launch.adamw_learning_rate(
@@ -319,6 +342,7 @@ def benchmark(options, mesh):
         model=shape,
         compute=options.compute,
         donate=True,
+        head_backward=options.head_backward,
         microbatches=options.microbatches,
         qk_mult=options.qk_mult,
         optimizer=dict(lr=peak),
@@ -338,6 +362,7 @@ def benchmark(options, mesh):
         if options.train_cache
         else ("fresh" if options.fresh else "cycle"),
         compile_first=options.first,
+        head_backward=options.head_backward,
         seed=options.seed,
         compute=options.compute,
         attention=m.gpu_attention if runtime.backend == "gpu" else "reference",
@@ -414,6 +439,9 @@ def benchmark(options, mesh):
         batch = next(source) if i else first
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
+        sample = i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0
+        if sample and options.replay:
+            before = {k: v.copy() for k, v in unpack(tree.unflatten(arrays)).items()}
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
@@ -427,7 +455,7 @@ def benchmark(options, mesh):
                     args[slot] = results[src]
                 jax.block_until_ready(results)
             durations[name].append(perf_counter() - start)
-        if i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0:
+        if sample:
             ref_state = tree.unflatten(arrays)
             loss_jax = float(metrics["train/loss"])
             loss_er = float(results[out["loss"]])
@@ -440,8 +468,23 @@ def benchmark(options, mesh):
             )
             if not np.isfinite([loss_jax, loss_er]).all():
                 raise ArithmeticError((loss_jax, loss_er))
+            reference = unpack(ref_state)
+            if options.replay:
+                replay = blood(
+                    {k: v.copy() for k, v in before.items()}
+                    | batch_inputs(batch, options.microbatches)
+                )
+                one = compare(
+                    reference, jax.device_get({k: replay[k] for k in reference}), before
+                )
+                report(
+                    replay_index=offset + i,
+                    replay_loss=float(replay["loss"]),
+                    target_loss=loss_jax,
+                    **one,
+                )
             diff = compare(
-                unpack(ref_state),
+                reference,
                 jax.device_get({blood.inputs[t].name: results[s] for t, s in slots}),
             )
             report(
@@ -482,6 +525,9 @@ def benchmark(options, mesh):
             p90_ms=float(np.percentile(tail, 90)),
         )
 
+    if options.profile:
+        profile_pair(options.profile, compiled, arrays, batch, blood, args, slots)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -510,6 +556,17 @@ def main():
         metavar="NAME=ROOT",
         help="prebuilt validation cache root, repeat for each tagged split",
     )
+    parser.add_argument(
+        "--replay",
+        action="store_true",
+        help="also replay sampled steps from the identical incoming JAX state",
+    )
+    parser.add_argument("--head-backward", choices=["fp32", "compute"], default="fp32")
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        help="capture two additional steps per backend in a new directory after timing",
+    )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -528,10 +585,10 @@ def main():
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args()
-    if (options.save or options.resume) and (
+    if (options.save or options.resume or options.profile) and (
         options.edit is not None or options.compile_only
     ):
-        parser.error("use a single training configuration for paired checkpoints")
+        parser.error("use a single training configuration for profiles and checkpoints")
     if (
         (options.train_cache or options.eval_cache)
         and options.tiny

@@ -81,7 +81,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             s.push("%v$id = stablehlo.multiply %v${x.id}, %scale$id : $result")
             return s
         }
-        .Contract(x, y, left, right) => contract_text(left, right, x, y, p.precision, "(${types[x.id]}, ${types[y.id]}) -> $result")
+        .Contract(x, y, left, right, _) => contract_text(left, right, x, y, p.precision, "(${types[x.id]}, ${types[y.id]}) -> $result")
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"

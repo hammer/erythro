@@ -66,12 +66,12 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, dx)
             accumulate(mut grads, z, dz)
         }
-        .Contract(x, z, a, b) => {
+        .Contract(x, z, a, b, backward) => {
             let left = a.free(x.rank())
             let right = b.free(z.rank())
             let n = a.batch.len()
-            accumulate(mut grads, x, transpose_contract(g, z, a, b, left, n + left.len()))
-            accumulate(mut grads, z, transpose_contract(g, x, b, a, right, n))
+            accumulate(mut grads, x, transpose_contract(g, z, a, b, left, n + left.len(), backward))
+            accumulate(mut grads, z, transpose_contract(g, x, b, a, right, n, backward))
         }
         .Choose(p, x, z) => {
             let zero = g.fill(0.0)

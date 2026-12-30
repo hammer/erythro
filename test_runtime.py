@@ -164,3 +164,15 @@ class RuntimeTests(unittest.TestCase):
             np.testing.assert_allclose(
                 result[name], feed[name] * (1 - 0.1 * peak * scale), rtol=2e-7
             )
+
+    def test_output_projection_transpose_precision(self):
+        module = json.loads(emit("train", '{"head_backward":"compute"}'))["mlir"]
+        backward = [
+            op
+            for op in module.splitlines()
+            if "dot_general" in op and "(tensor<2x8x32xbf16>" in op
+        ]
+        self.assertEqual(len(backward), 2)
+        self.assertTrue(
+            all("xbf16>) -> tensor<" in op and op.endswith("xf32>") for op in backward)
+        )

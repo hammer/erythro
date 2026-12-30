@@ -59,7 +59,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
     let tape: Vec<Equation> = []
     for eq in p.equations {
         let op: Primitive = match eq.op {
-            .Contract(x, y, a, b) => .Contract(x, y, a.mapped(), b.mapped())
+            .Contract(x, y, a, b, dt) => .Contract(x, y, a.mapped(), b.mapped(), dt)
             .Iota(k) => Primitive.Iota(k + 1)
             .Broadcast(x, dims) => .Broadcast(x, mapped_axes(dims))
             .Permute(x, dims) => .Permute(x, mapped_axes(dims))

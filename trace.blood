@@ -19,7 +19,7 @@ pub enum Primitive {
     Apply(Unary, Tensor)
     Zip(Binary, Tensor, Tensor)
     Choose(Tensor, Tensor, Tensor)
-    Contract(Tensor, Tensor, Dimensions, Dimensions)
+    Contract(Tensor, Tensor, Dimensions, Dimensions, DType)
     Sigmoid(Tensor)
     Normalize(Tensor, Tensor)
     Broadcast(Tensor, Vec<u64>)

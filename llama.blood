@@ -18,7 +18,7 @@ pub struct Llama {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
-priv enum Recipe { Llama, Vanilla(f32) }
+priv enum Recipe { Llama, Vanilla(f32, DType) }
 
 priv struct Parameters {
     recipe: Recipe
@@ -71,7 +71,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             let rk = rotary(k, pos, 10000.0).cast(bank.scores)
             attention(rq, rk, v, allowed, bank.scores)
         }
-        .Vanilla(mult) => {
+        .Vanilla(mult, _) => {
             let rq = grug_rotary(q, pos).scale(mult)
             let rk = align_heads(grug_rotary(k, pos), c.heads)
             attention(rq, rk, align_heads(v, c.heads), allowed, .F32)
@@ -120,7 +120,12 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     let final = bank.norm(x, final_gain)
     let left = Dimensions { batch: [], reduce: [2] }
     let right = Dimensions { batch: [], reduce: [1] }
-    let loss_logits = contract_to(final, head, left, right, .F32)
+    // The fast Grug loss transposes BF16 operands with an FP32 result.
+    let backward: DType = match recipe {
+        .Llama => .F32
+        .Vanilla(_, dt) => dt
+    }
+    let loss_logits = contract_to(final, head, left, right, .F32, backward)
     let logits = loss_logits.cast(compute)
     let loss = cross_entropy(loss_logits, next_position(tokens), weights, z_loss)
     let grads = grad(loss, bank.values)
@@ -178,7 +183,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     }
     let norm = total.sqrt()
     let keep = norm.lt(scalar(a.clip))
-    if run.bank.recipe is .Vanilla(_) {
+    if run.bank.recipe is .Vanilla(_, _) {
         out.push(rate.named("lr"))
         if a.clip > 0.0 { out.push(norm.named("grad_norm")) }
     }
@@ -222,8 +227,8 @@ pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
     with_loss(train(c, precision, .Llama, 0.0), llama_optimizer())
 }
 
-pub fn Llama.vanilla(c: Llama, precision: Precision, mult: f32, z_loss: f32, a: Adam, count: u64) -> Program needs { Trace } {
-    let run = train(c, precision, .Vanilla(mult), z_loss)
+pub fn Llama.vanilla(c: Llama, precision: Precision, mult: f32, z_loss: f32, a: Adam, count: u64, backward: DType) -> Program needs { Trace } {
+    let run = train(c, precision, .Vanilla(mult, backward), z_loss)
     let end = Trace.len()
     let p = with_loss(run, a)
     if count > 1 {
