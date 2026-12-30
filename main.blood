@@ -7,8 +7,9 @@ priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } 
     match name {
         "diff" => differential_probe().vmap(2)?
         "embedding" => embedding_probe()
-        "attention" => attention_probe(.F32)
-        "attention-bf16" => attention_probe(.BF16)
+        "attention" => attention_probe(.F32, .F32)
+        "attention-bf16" => attention_probe(.BF16, .F32)
+        "attention-narrow" => attention_probe(.BF16, .BF16)
         "adam" => Llama {}.update()
         "llama" => Llama {}.loss_and_grad(.Full)
         "llama-bf16" => Llama {}.loss_and_grad(.Mixed)

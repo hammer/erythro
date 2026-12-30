@@ -8,12 +8,12 @@ pub fn embedding_probe() -> Program needs { Trace } {
     freeze([y.named("output"), vjp(y, cot, [table])[0].named("grad")])
 }
 
-pub fn attention_probe(dtype: DType) -> Program needs { Trace } {
+pub fn attention_probe(dtype: DType, logits: DType) -> Program needs { Trace } {
     let q = input("q", [2, 64, 4, 8], dtype)
     let k = input("k", [2, 64, 2, 8], dtype)
     let v = input("v", k.shape(), dtype)
     let mask = causal_mask(input("segments", [2, 64], .I32), 20)
-    let y = attention(q, k, v, mask, .F32)
+    let y = attention(q, k, v, mask, logits)
     let cot = input("cot", y.shape(), .F32)
     let grads = vjp(y, cot.cast(dtype), [q, k, v])
     freeze([y.named("output"), grads[0].named("dq"), grads[1].named("dk"), grads[2].named("dv")])

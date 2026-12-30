@@ -10,18 +10,21 @@ from comparisons import STRICT, Errors
 from host import jit
 
 
-def check(strict: bool, start: int, count: int) -> int:
+def check(softmax: str, strict: bool, start: int, count: int) -> int:
     fields = ("output", "dq", "dk", "dv")
     metrics = {key: Errors() for key in fields}
-    fn = jit("attention-bf16", strict=strict)
+    name = "attention-bf16" if softmax == "fp32" else "attention-narrow"
+    dtype = jnp.float32 if softmax == "fp32" else None
+    fn = jit(name, strict=strict)
 
     def objective(q, k, v, cot, segments):
         mask = AttentionMask.causal(sliding_window=20).with_segment_ids(segments)
-        y = reference_attention(q, k, v, mask, logits_dtype=jnp.float32)
+        y = reference_attention(q, k, v, mask, logits_dtype=dtype)
         return jnp.sum(y * cot), y
 
     oracle = jax.jit(
-        jax.value_and_grad(objective, (0, 1, 2), has_aux=True), compiler_options=STRICT if strict else {}
+        jax.value_and_grad(objective, (0, 1, 2), has_aux=True),
+        compiler_options=STRICT if strict else {},
     )
     for seed in range(start, start + count):
         keys = jax.random.split(jax.random.key(seed), 5)
@@ -37,7 +40,7 @@ def check(strict: bool, start: int, count: int) -> int:
         for key, ref in zip(fields, (y, *gradients), strict=True):
             metrics[key].add(str(seed), got[key], ref)
     for key, err in metrics.items():
-        err.report(f"attention-bf16/{'strict' if strict else 'default'}/{key}", diagnostic=True)
+        err.report(f"{name}/{'strict' if strict else 'default'}/{key}", diagnostic=True)
     return sum(err.different for err in metrics.values())
 
 
@@ -45,9 +48,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=int, default=31)
     parser.add_argument("--count", type=int, default=16)
+    parser.add_argument("--softmax", choices=("fp32", "bf16"), default="fp32")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("count must be positive")
     with jax.default_matmul_precision("highest"):
-        misses = [check(strict, args.start, args.count) for strict in (True, False)]
+        misses = [
+            check(args.softmax, strict, args.start, args.count)
+            for strict in (True, False)
+        ]
     print(f"Unequal elements under strict and default precision: {misses}")
