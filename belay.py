@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import jmp
 import numpy as np
+import wandb
 from experiments.grug.fast_track import launch, train
 from fray.device_flops import device_flops_for_jax_device
 from jax.sharding import NamedSharding
@@ -23,6 +24,7 @@ from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 
+from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
 from host import Runtime, compile_artifact, emit
 
@@ -201,6 +203,31 @@ def report(**fields):
     print(json.dumps(fields, sort_keys=True), flush=True)
 
 
+def offline_metrics(root, experiment, offset, durations, samples, flops, peak_total):
+    """Write a local W&B run after timing. Only sampled updates have loss values."""
+    root.mkdir(parents=True, exist_ok=True)
+    shape = experiment["model"]
+    with wandb.init(
+        mode="offline",
+        project="erythro-belay",
+        dir=str(root),
+        config=experiment,
+        save_code=False,
+        settings=wandb.Settings(disable_git=True, x_disable_stats=True),
+    ) as run:
+        for i, pair in enumerate(zip(*durations.values(), strict=True), start=offset):
+            metrics = samples.get(i, {}).copy()
+            for name, elapsed in zip(durations, pair, strict=True):
+                speed = compute_instant_throughput(
+                    shape["batch"], elapsed, shape["length"], flops, peak_total
+                )
+                metrics[f"{name}/step_ms"] = elapsed * 1000
+                metrics[f"{name}/tokens_per_second"] = speed.tokens_per_second
+                if speed.mfu is not None:
+                    metrics[f"{name}/mfu_percent"] = speed.mfu
+            run.log(metrics, step=i)
+
+
 def footprint(stats):
     totals = {
         k: int(getattr(stats, k + "_size_in_bytes"))
@@ -288,27 +315,6 @@ def compile_grug(optimizer, mp, microbatches, tree, arrays, first):
     return compiled, end - start
 
 
-def profile_pair(root, native, arrays, batch, blood, args, slots):
-    """Capture two extra synchronized steps per backend after timing and saving."""
-    profile = jax.profiler.ProfileOptions()
-    profile.host_tracer_level = 1
-    profile.python_tracer_level = 0
-    profile.enable_hlo_proto = True
-    root.mkdir(parents=True, exist_ok=False)
-    with jax.profiler.trace(root / "jax", profiler_options=profile):
-        for i in range(2):
-            with jax.profiler.StepTraceAnnotation("train", step_num=i):
-                arrays, metrics, _ = native(arrays, batch)
-                jax.block_until_ready((arrays, metrics))
-    with jax.profiler.trace(root / "erythro", profiler_options=profile):
-        for i in range(2):
-            with jax.profiler.StepTraceAnnotation("train", step_num=i):
-                results = blood.execute(args)
-                for slot, src in slots:
-                    args[slot] = results[src]
-                jax.block_until_ready(results)
-
-
 def benchmark(options, mesh):
     base = vanilla()
     peak = launch.adamw_learning_rate(
@@ -354,7 +360,7 @@ def benchmark(options, mesh):
             axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
         )
     runtime = Runtime(backend=jax.default_backend())
-    report(
+    experiment = dict(
         model=shape,
         jax=jax.__version__,
         devices=mesh.size,
@@ -372,6 +378,7 @@ def benchmark(options, mesh):
         qk_mult=options.qk_mult,
     )
 
+    report(**experiment)
     if options.compile_only:
         compile_erythro(config, runtime)
         return
@@ -446,6 +453,7 @@ def benchmark(options, mesh):
     jax.block_until_ready(args)
     del weights, state
     durations = {"jax": [], "erythro": []}
+    samples = {}
     for i in range(options.steps):
         batch = next(source) if i else first
         buffers = place_batch(batch, options.microbatches, ports, blood)
@@ -479,6 +487,11 @@ def benchmark(options, mesh):
             )
             if not np.isfinite([loss_jax, loss_er]).all():
                 raise ArithmeticError((loss_jax, loss_er))
+            samples[offset + i] = {
+                "jax/loss": loss_jax,
+                "erythro/loss": loss_er,
+                "lr": lr,
+            }
             reference = unpack(ref_state)
             if options.replay:
                 replay = blood(
@@ -544,6 +557,16 @@ def benchmark(options, mesh):
 
     if options.profile:
         profile_pair(options.profile, compiled, arrays, batch, blood, args, slots)
+    if options.wandb_offline:
+        offline_metrics(
+            options.wandb_offline,
+            experiment,
+            offset,
+            durations,
+            samples,
+            flops,
+            peak_total,
+        )
 
 
 def main():
@@ -583,6 +606,12 @@ def main():
         "--profile",
         type=Path,
         help="capture two additional steps per backend in a new directory after timing",
+    )
+    parser.add_argument(
+        "--wandb-offline",
+        type=Path,
+        metavar="DIR",
+        help="save step timings, analytic MFU and sampled losses locally after benchmarking",
     )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
