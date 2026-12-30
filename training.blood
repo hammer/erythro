@@ -10,6 +10,7 @@ pub struct Training {
     donate: bool = false
     microbatches: u64 = 1
     qk_mult: f32 = 1.0
+    runtime_scale: bool = false
     head_backward: str = "fp32"
     z_loss: f32 = 1.0e-4
     optimizer: Adam = Adam {}
@@ -58,7 +59,8 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     m.batch = m.batch / c.microbatches
     assert c.head_backward is "fp32" | "compute"
     let backward: DType = if c.head_backward is "compute" && compute is .Mixed { .BF16 } else { .F32 }
-    let p = m.vanilla(compute, c.qk_mult, c.z_loss, c.optimizer, c.microbatches, backward)
+    let scale = if c.runtime_scale { input("qk_mult", [], .F32) } else { scalar(c.qk_mult) }
+    let p = m.vanilla(compute, scale, c.z_loss, c.optimizer, c.microbatches, backward)
     p.donate = c.donate
     p.precision = c.precision.clone()
     if c.axes.is_empty() {

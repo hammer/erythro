@@ -3,9 +3,11 @@
 import argparse
 import dataclasses
 import json
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jmp
@@ -26,7 +28,7 @@ from levanter.schedule import BatchSchedule
 
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
-from host import Runtime, compile_artifact, emit
+from host import Executable, Runtime, compile_artifact, emit
 
 STEPS = 720
 BATCH = 128
@@ -290,17 +292,44 @@ def compile_erythro(config, runtime):
     return blood, end - start
 
 
-def compile_grug(optimizer, mp, microbatches, tree, arrays, first):
+@dataclasses.dataclass(frozen=True)
+class ScaledCompute:
+    """Inject a scalar into Grug's compute copy, outside Adam's parameter tree."""
+
+    policy: jmp.Policy
+    scale: jax.Array
+
+    def cast_to_compute(self, params):
+        return self.with_scale(self.policy.cast_to_compute(params))
+
+    def with_scale(self, model):
+        values = jax.sharding.reshard(
+            jnp.broadcast_to(self.scale, (model.config.num_layers,)), P(None)
+        )
+        return eqx.tree_at(
+            lambda p: p.stacked_blocks.stacked.attn.qk_mult,
+            model,
+            values,
+            is_leaf=lambda x: x is None,
+        )
+
+
+def grug_step(optimizer, mp, microbatches, tree, runtime_scale):
+    def step(policy):
+        return train._make_train_step(
+            optimizer, policy, z_loss_weight=1e-4, grad_accum_microbatches=microbatches
+        )
+
+    def scaled_step(state, inputs):
+        batch, scale = inputs
+        return step(ScaledCompute(mp, scale))(state, batch)
+
+    return train._flat_train_step(scaled_step if runtime_scale else step(mp), tree)
+
+
+def compile_grug(optimizer, mp, microbatches, tree, arrays, first, runtime_scale):
     start = perf_counter()
-    native = train._flat_train_step(
-        train._make_train_step(
-            optimizer,
-            mp,
-            z_loss_weight=1e-4,
-            grad_accum_microbatches=microbatches,
-        ),
-        tree,
-    )
+    native = grug_step(optimizer, mp, microbatches, tree, runtime_scale)
     ref = native.lower(arrays, first)
     lowered = perf_counter()
     compiled = ref.compile()
@@ -315,7 +344,14 @@ def compile_grug(optimizer, mp, microbatches, tree, arrays, first):
     return compiled, end - start
 
 
-def benchmark(options, mesh):
+@dataclasses.dataclass(frozen=True)
+class Pair:
+    native: jax.stages.Compiled
+    blood: Executable
+    initialize: Callable
+
+
+def benchmark(options, mesh, reuse: Pair | None = None):
     base = vanilla()
     peak = launch.adamw_learning_rate(
         train._compute_match_flops(model_config=base) * BATCH * STEPS
@@ -352,9 +388,12 @@ def benchmark(options, mesh):
         donate=True,
         head_backward=options.head_backward,
         microbatches=options.microbatches,
-        qk_mult=options.qk_mult,
         optimizer=dict(lr=peak),
     )
+    if options.runtime_scale:
+        config["runtime_scale"] = True
+    else:
+        config["qk_mult"] = options.qk_mult
     if mesh.size > 1:
         config.update(
             axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
@@ -376,6 +415,8 @@ def benchmark(options, mesh):
         attention=m.gpu_attention if runtime.backend == "gpu" else "reference",
         peak=peak,
         qk_mult=options.qk_mult,
+        runtime_scale=options.runtime_scale,
+        reused=reuse is not None,
     )
 
     report(**experiment)
@@ -391,9 +432,13 @@ def benchmark(options, mesh):
     mp = jmp.Policy(jnp.float32, dtype, dtype)
     optimizer = AdamConfig(learning_rate=peak).build(STEPS)
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
-    state = jax.jit(
-        lambda k: train.initial_state(m, optimizer=optimizer, mp=mp, key=k)
-    )(key)
+    if reuse is None:
+        initialize = jax.jit(
+            lambda k: train.initial_state(m, optimizer=optimizer, mp=mp, key=k)
+        )
+    else:
+        initialize = reuse.initialize
+    state = initialize(key)
     arrays, tree = jax.tree.flatten(state)
     jax.block_until_ready(arrays)
     report(init=perf_counter() - start)
@@ -416,6 +461,8 @@ def benchmark(options, mesh):
         attention=options.attention,
         jax=jax.__version__,
     )
+    if options.runtime_scale:
+        recipe["qk_mult"] = options.qk_mult
     if options.resume:
         arrays, weights = load_pair(options.resume, recipe, arrays, weights)
     offset = int(weights["step"])
@@ -433,14 +480,35 @@ def benchmark(options, mesh):
     first = next(source)
     jax.block_until_ready(first)
     order = ("jax", "erythro") if options.first == "jax" else ("erythro", "jax")
-    compile_time = {}
-    for name in order:
-        if name == "jax":
-            compiled, compile_time[name] = compile_grug(
-                optimizer, mp, options.microbatches, tree, arrays, first
-            )
-        else:
-            blood, compile_time[name] = compile_erythro(config, runtime)
+    controls = {}
+    if options.runtime_scale:
+        scale = jax.device_put(
+            np.asarray(options.qk_mult, np.float32), NamedSharding(mesh, P())
+        )
+        controls["qk_mult"] = scale
+        jax.block_until_ready(scale)
+
+    def native_inputs(batch):
+        return (batch, scale) if options.runtime_scale else batch
+
+    if reuse is None:
+        compile_time = {}
+        for name in order:
+            if name == "jax":
+                compiled, compile_time[name] = compile_grug(
+                    optimizer,
+                    mp,
+                    options.microbatches,
+                    tree,
+                    arrays,
+                    native_inputs(first),
+                    options.runtime_scale,
+                )
+            else:
+                blood, compile_time[name] = compile_erythro(config, runtime)
+    else:
+        compiled, blood = reuse.native, reuse.blood
+        compile_time = dict.fromkeys(order, 0.0)
     probes = {}
     if options.replay:
         probes[options.head_backward] = blood
@@ -456,6 +524,7 @@ def benchmark(options, mesh):
     args = blood.place(
         {k: v.copy() for k, v in weights.items()}
         | batch_inputs(first, options.microbatches)
+        | controls
     )
     jax.block_until_ready(args)
     del weights, state
@@ -463,6 +532,7 @@ def benchmark(options, mesh):
     samples = {}
     for i in range(options.steps):
         batch = next(source) if i else first
+        native_batch = native_inputs(batch)
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
         sample = i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0
@@ -471,7 +541,7 @@ def benchmark(options, mesh):
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
-                arrays, metrics, _ = compiled(arrays, batch)
+                arrays, metrics, _ = compiled(arrays, native_batch)
                 jax.block_until_ready((arrays, metrics))
             else:
                 for slot, buf in buffers:
@@ -504,6 +574,7 @@ def benchmark(options, mesh):
                 replay = probe(
                     {k: v.copy() for k, v in before.items()}
                     | batch_inputs(batch, options.microbatches)
+                    | controls
                 )
                 one = compare(
                     reference, jax.device_get({k: replay[k] for k in reference}), before
@@ -535,6 +606,8 @@ def benchmark(options, mesh):
         reference = tree.unflatten(arrays).params
         recovered = as_grug_model(reference, final)
         for name, model in (("jax", reference), ("erythro", recovered)):
+            if options.runtime_scale:
+                model = ScaledCompute(mp, scale).with_scale(model)
             scores = train.eval_model(evaluator, model, prefix="eval")
             report(
                 impl=name,
@@ -564,7 +637,9 @@ def benchmark(options, mesh):
         )
 
     if options.profile:
-        profile_pair(options.profile, compiled, arrays, batch, blood, args, slots)
+        profile_pair(
+            options.profile, compiled, arrays, native_batch, blood, args, slots
+        )
     if options.wandb_offline:
         offline_metrics(
             options.wandb_offline,
@@ -575,9 +650,11 @@ def benchmark(options, mesh):
             flops,
             peak_total,
         )
+    if options.runtime_scale:
+        return Pair(compiled, blood, initialize)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -640,11 +717,16 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--compute", choices=["fp32", "bf16"], default="bf16")
+    parser.add_argument(
+        "--runtime-scale",
+        action="store_true",
+        help="compile once per backend and pass query scales as data",
+    )
     parser.add_argument("--qk-mult", type=float, default=1.0)
     parser.add_argument(
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     if (options.save or options.resume or options.profile) and (
         options.edit or options.compile_only
     ):
@@ -665,13 +747,24 @@ def main():
     changes = [options.qk_mult, *options.edit]
     if not np.isfinite(changes).all() or len(set(changes)) != len(changes):
         parser.error("query multipliers must be finite and distinct")
+    if options.runtime_scale and options.compile_only:
+        parser.error("runtime scales require a training run")
     if options.replay == "heads" and options.compute != "bf16":
         parser.error("both head precisions require BF16 compute")
     if jax.process_count() != 1:
         parser.error("the paired benchmark needs a single process")
+    return options
+
+
+def main():
+    options = parse_args()
+    changes = [options.qk_mult, *options.edit]
     with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):
+        pair = None
         for value in changes:
-            benchmark(argparse.Namespace(**(vars(options) | {"qk_mult": value})), mesh)
+            pair = benchmark(
+                argparse.Namespace(**(vars(options) | {"qk_mult": value})), mesh, pair
+            )
 
 
 if __name__ == "__main__":

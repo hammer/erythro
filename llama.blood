@@ -18,7 +18,7 @@ pub struct Llama {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
-priv enum Recipe { Llama, Vanilla(f32, DType) }
+priv enum Recipe { Llama, Vanilla(Tensor, DType) }
 
 priv struct Parameters {
     recipe: Recipe
@@ -72,7 +72,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             attention(rq, rk, v, allowed, bank.scores)
         }
         .Vanilla(mult, _) => {
-            let rq = grug_rotary(q, pos).scale(mult)
+            let rq = grug_rotary(q, pos).mul(mult.cast(q.dtype()).expand(q.shape(), []))
             let rk = align_heads(grug_rotary(k, pos), c.heads)
             attention(rq, rk, align_heads(v, c.heads), allowed, .F32)
         }
@@ -227,7 +227,7 @@ pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
     with_loss(train(c, precision, .Llama, 0.0), llama_optimizer())
 }
 
-pub fn Llama.vanilla(c: Llama, precision: Precision, mult: f32, z_loss: f32, a: Adam, count: u64, backward: DType) -> Program needs { Trace } {
+pub fn Llama.vanilla(c: Llama, precision: Precision, mult: Tensor, z_loss: f32, a: Adam, count: u64, backward: DType) -> Program needs { Trace } {
     let run = train(c, precision, .Vanilla(mult, backward), z_loss)
     let end = Trace.len()
     let p = with_loss(run, a)
