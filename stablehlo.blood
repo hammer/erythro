@@ -44,10 +44,10 @@ priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq
     "$name $args : $result"
 }
 
-priv fn reduction(id: u64, x: Tensor, axis: u64, name: str, init: str, dtype: DType, a: str, result: str) -> str {
+priv fn reduction(id: u64, x: Tensor, dims: Vec<u64>, name: str, init: str, dtype: DType, a: str, result: str) -> str {
     let base = "tensor<${spelling(dtype)}>"
     let s = "%init$id = stablehlo.constant dense<$init> : $base\n    "
-    s.push("%v$id = stablehlo.reduce(%v${x.id} init: %init$id) applies stablehlo.$name across dimensions = [$axis] : ($a, $base) -> $result")
+    s.push("%v$id = stablehlo.reduce(%v${x.id} init: %init$id) applies stablehlo.$name across dimensions = $dims : ($a, $base) -> $result")
     s
 }
 
@@ -90,7 +90,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         .Sum(x, k) => return reduction(id, x, k, "add", "0.0", eq.dtype, types[x.id], result)
         .Max(x, k) => {
             let neg_inf = if eq.dtype == .BF16 { "0xFF80" } else { "0xFF800000" }
-            return reduction(id, x, k, "maximum", neg_inf, eq.dtype, types[x.id], result)
+            return reduction(id, x, [k], "maximum", neg_inf, eq.dtype, types[x.id], result)
         }
         .Gather(x, ids) => {
             let k = p.equations[ids.id].shape.len()

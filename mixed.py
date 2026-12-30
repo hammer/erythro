@@ -49,6 +49,8 @@ def check(name: str, strict: bool, start: int, count: int) -> None:
     oracle = eqx.filter_jit(reference, compiler_options=STRICT if strict else {})
     metrics = {k: Errors() for k in ("loss", "logits", "mask", "grad")}
     drift = []
+    differing_seeds = []
+    layer_errors = {}
     for seed in range(start, start + count):
         model = build(seed, 2, upcast_attn=name == "llama-upcast")
         b = batch(seed + 300)
@@ -59,7 +61,12 @@ def check(name: str, strict: bool, start: int, count: int) -> None:
         for key, value in expected.items():
             category = key.split("/")[0]
             metrics[category].add(f"{seed}/{key}", got[key], value)
-        drift.append(relative(flattened_grads(got), flattened_grads(expected)))
+            if category == "grad":
+                layer_errors.setdefault(key, Errors()).add(str(seed), got[key], value)
+        error = relative(flattened_grads(got), flattened_grads(expected))
+        if error:
+            differing_seeds.append(seed)
+        drift.append(error)
     for category, metric in metrics.items():
         metric.report(f"{label}/{category}", diagnostic=category != "mask")
     print(
@@ -68,7 +75,11 @@ def check(name: str, strict: bool, start: int, count: int) -> None:
                 test=label + "/grad-rel-l2",
                 median=float(np.median(drift)),
                 maximum=max(drift),
-                worst_seed=start + int(np.argmax(drift)),
+                worst_seed=start + int(np.argmax(drift)) if max(drift) else None,
+                differing_seeds=differing_seeds,
+                differing_elements={
+                    k: v.different for k, v in layer_errors.items() if v.different
+                },
             )
         ),
         flush=True,

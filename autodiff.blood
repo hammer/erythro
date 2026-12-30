@@ -11,15 +11,12 @@ priv fn accumulate(mut grads: Vec<Option<Tensor>>, x: Tensor, g: Tensor) needs {
 }
 
 priv fn unbroadcast(dy: Tensor, x: Tensor, dims: Vec<u64>) -> Tensor needs { Trace } {
-    let g = dy
     let shape = x.shape()
     let keep: Vec<u64> = []
     for i in 0..dims.len() { if shape[i] != 1 { keep.push(dims[i]) } }
-    for step in 0..dy.rank() {
-        let axis = dy.last() - step
-        if !keep.contains(axis) { g = g.sum(axis) }
-    }
-    g.reshape(shape)
+    // Reduce all broadcast axes at once. A sequence of BF16 sums
+    // introduces an intermediate rounding after each axis.
+    dy.sum_axes(without(axes(dy.rank()), keep)).reshape(shape)
 }
 
 priv fn inverse(order: Vec<u64>) -> Vec<u64> {
@@ -85,7 +82,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         .Permute(x, order) => accumulate(mut grads, x, g.permute(inverse(order)))
         .Reshape(x) => accumulate(mut grads, x, g.reshape(x.shape()))
         .Reverse(x, dim) => accumulate(mut grads, x, g.flip(dim))
-        .Sum(x, dim) => accumulate(mut grads, x, g.along(x, dim))
+        .Sum(x, dims) => accumulate(mut grads, x, g.expand(x.shape(), without(axes(x.rank()), dims)))
         .Max(x, dim) => {
             let mask = x.equal(y.along(x, dim)).cast(x.dtype())
             accumulate(mut grads, x, mask.mul(g.div(mask.sum(dim)).along(x, dim)))

@@ -31,8 +31,10 @@ priv fn prepend(n: u64, dims: Vec<u64>) -> Vec<u64> {
     out
 }
 
-priv fn mapped_axes(dims: Vec<u64>) -> Vec<u64> {
-    let out: Vec<u64> = [0]
+priv fn mapped_axes(dims: Vec<u64>) -> Vec<u64> { prepend(0, shifted_axes(dims)) }
+
+priv fn shifted_axes(dims: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
     for d in dims { out.push(d + 1) }
     out
 }
@@ -52,7 +54,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .Broadcast(x, dims) => .Broadcast(x, mapped_axes(dims))
             .Permute(x, dims) => .Permute(x, mapped_axes(dims))
             .Reverse(x, k) => .Reverse(x, k + 1)
-            .Sum(x, k) => .Sum(x, k + 1)
+            .Sum(x, dims) => .Sum(x, shifted_axes(dims))
             .Max(x, k) => .Max(x, k + 1)
             .Gather(_, _) | .Scatter(_, _) => fail .IndexedRows
             .Sigmoid(_) | .Normalize(_, _) | .Input(_) | .Fill(_) | .Apply(_, _) | .Zip(_, _, _) | .Choose(_, _, _) | .Reshape(_) => eq.op.clone()

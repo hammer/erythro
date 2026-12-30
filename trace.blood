@@ -26,7 +26,7 @@ pub enum Primitive {
     Permute(Tensor, Vec<u64>)
     Reshape(Tensor)
     Reverse(Tensor, u64)
-    Sum(Tensor, u64)
+    Sum(Tensor, Vec<u64>)
     Max(Tensor, u64)
     Gather(Tensor, Tensor)
     Scatter(Tensor, Tensor)
@@ -199,16 +199,21 @@ pub fn Tensor.dot(x: Tensor, y: Tensor) -> Tensor needs { Trace } {
     contract(x, y, a, b)
 }
 
-priv fn without(shape: Vec<u64>, axis: u64) -> Vec<u64> {
-    assert axis < shape.len()
+priv fn without(shape: Vec<u64>, dims: Vec<u64>) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..shape.len() { if i != axis { out.push(shape[i]) } }
+    for i in 0..shape.len() { if !dims.contains(i) { out.push(shape[i]) } }
+    assert out.len() + dims.len() == shape.len()
     out
 }
 
-pub fn Tensor.sum(x: Tensor, axis: u64) -> Tensor needs { Trace } {
+pub fn Tensor.sum_axes(x: Tensor, dims: Vec<u64>) -> Tensor needs { Trace } {
     assert x.is_float()
-    bind(.Sum(x, axis), without(x.shape(), axis), x.dtype())
+    if dims.is_empty() { return x }
+    bind(.Sum(x, dims.clone()), without(x.shape(), dims), x.dtype())
+}
+
+pub fn Tensor.sum(x: Tensor, axis: u64) -> Tensor needs { Trace } {
+    x.sum_axes([axis])
 }
 
 pub fn Tensor.total(x: Tensor) -> Tensor needs { Trace } {
@@ -217,11 +222,11 @@ pub fn Tensor.total(x: Tensor) -> Tensor needs { Trace } {
 
 pub fn Tensor.max(x: Tensor, axis: u64) -> Tensor needs { Trace } {
     assert x.is_float()
-    bind(.Max(x, axis), without(x.shape(), axis), x.dtype())
+    bind(.Max(x, axis), without(x.shape(), [axis]), x.dtype())
 }
 
 pub fn Tensor.along(x: Tensor, like: Tensor, axis: u64) -> Tensor needs { Trace } {
-    x.expand(like.shape(), without(axes(like.rank()), axis))
+    x.expand(like.shape(), without(axes(like.rank()), [axis]))
 }
 
 /// Row gather. Indices must lie in [0, table.shape[0]).

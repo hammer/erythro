@@ -14,9 +14,7 @@ pub fn Dimensions.free(d: Dimensions, rank: u64) -> Vec<u64> {
 }
 
 pub fn Dimensions.mapped(d: Dimensions) -> Dimensions {
-    let reduce: Vec<u64> = []
-    for i in d.reduce { reduce.push(i + 1) }
-    Dimensions { batch: mapped_axes(d.batch), reduce }
+    Dimensions { batch: mapped_axes(d.batch), reduce: shifted_axes(d.reduce) }
 }
 
 pub fn contract(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions) -> Tensor needs { Trace } {
