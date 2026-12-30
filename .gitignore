@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/erythro
+
+__pycache__/
+.venv/
+.ruff_cache/

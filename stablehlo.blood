@@ -1,0 +1,148 @@
+namespace erythro
+
+priv fn spelling(d: DType) -> str {
+    match d { .F32 => "f32", .BF16 => "bf16", .I32 => "i32", .Bool => "i1" }
+}
+
+priv fn mlir_type(eq: Equation) -> str {
+    let s = "tensor<"
+    for n in eq.shape { s.push("${n}x") }
+    s.push(spelling(eq.dtype))
+    s.push(">")
+    s
+}
+
+priv fn opname(op: Unary) -> str {
+    match op {
+        .Neg => "negate"
+        .Exp => "exponential"
+        .Log => "log"
+        .Sqrt => "sqrt"
+        .Rsqrt => "rsqrt"
+        .Sin => "sine"
+        .Cos => "cosine"
+        .Stop | .Convert => "convert"
+    }
+}
+
+priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq: Equation) -> str {
+    let args = "%v${x.id}, %v${y.id}"
+    let schema = "($a, $b) -> $result"
+    let name = match op {
+        .Add => "add"
+        .Sub => "subtract"
+        .Mul => "multiply"
+        .Div => "divide"
+        .Pow => "power"
+        .And => "and"
+        .Dot => {
+            let k = eq.shape.len() - 2
+            let batch = axes(k)
+            let prefix = if k == 0 { "" } else { "batching_dims = $batch x $batch, " }
+            return "dot_general $args, ${prefix}contracting_dims = [${k + 1}] x [$k], precision = [HIGHEST, HIGHEST] : $schema"
+        }
+        .Eq | .Lt | .Le => {
+            let code = if op is .Eq { "EQ" } else if op is .Lt { "LT" } else { "LE" }
+            let kind = if eq.dtype is .I32 | .Bool { "SIGNED" } else { "FLOAT" }
+            return "compare $code, $args, $kind : $schema"
+        }
+    }
+    "$name $args : $result"
+}
+
+priv fn reduction(id: u64, x: Tensor, axis: u64, name: str, init: str, dtype: DType, a: str, result: str) -> str {
+    let base = "tensor<${spelling(dtype)}>"
+    let s = "%init$id = stablehlo.constant dense<$init> : $base\n    "
+    s.push("%v$id = stablehlo.reduce(%v${x.id} init: %init$id) applies stablehlo.$name across dimensions = [$axis] : ($a, $base) -> $result")
+    s
+}
+
+priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
+    let eq = p.equations[id]
+    let elem = spelling(eq.dtype)
+    let result = types[id]
+    let body = match eq.op {
+        .Input(_) => return ""
+        .Fill(a) => "constant dense<0x${std.text.fmt_hex_u64_upper(a.to_bits().to_u64(), 8)}> : $result"
+        .Iota(k) => "iota dim = $k : $result"
+        .Apply(op, x) => {
+            let suffix = if op is .Stop | .Convert { "(${types[x.id]}) -> $result" } else { result.clone() }
+            "${opname(op)} %v${x.id} : $suffix"
+        }
+        .Zip(op, x, y) => binary(op, x, y, types[x.id], types[y.id], result, p.equations[x.id])
+        .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
+        .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
+        .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
+        .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
+        .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
+        .Sum(x, k) => return reduction(id, x, k, "add", "0.0", eq.dtype, types[x.id], result)
+        .Max(x, k) => {
+            let neg_inf = if eq.dtype == .BF16 { "0xFF80" } else { "0xFF800000" }
+            return reduction(id, x, k, "maximum", neg_inf, eq.dtype, types[x.id], result)
+        }
+        .Gather(x, ids) => {
+            let k = p.equations[ids.id].shape.len()
+            let width = eq.shape[k]
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = $k>, slice_sizes = array<i64: 1, $width>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+        }
+        .Scatter(g, ids) => {
+            let k = p.equations[ids.id].shape.len()
+            let s = "%zero$id = stablehlo.constant dense<0.0> : $result\n    "
+            s.push("%v$id = \"stablehlo.scatter\"(%zero$id, %v${ids.id}, %v${g.id}) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [$k], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = $k>}> ({\n")
+            s.push("    ^bb0(%l$id: tensor<$elem>, %r$id: tensor<$elem>):\n")
+            s.push("      %s$id = stablehlo.add %l$id, %r$id : tensor<$elem>\n")
+            s.push("      stablehlo.return %s$id : tensor<$elem>\n")
+            s.push("    }) : ($result, ${types[ids.id]}, ${types[g.id]}) -> $result")
+            return s
+        }
+    }
+    "%v$id = stablehlo.$body"
+}
+
+@derive(std.Json)
+pub struct Port { name: str, shape: Vec<u64>, dtype: str }
+
+@derive(std.Json)
+pub struct Artifact { inputs: Vec<Port>, outputs: Vec<Port>, mlir: str }
+
+priv fn port(name: str, eq: Equation) -> Port {
+    Port { name: name.clone(), shape: eq.shape.clone(), dtype: spelling(eq.dtype) }
+}
+
+priv fn function(p: Program, signature_name: str) -> Artifact {
+    let inputs: Vec<Port> = []
+    let outputs: Vec<Port> = []
+    let args: Vec<str> = []
+    let types: Vec<str> = []
+    let names: Vec<str> = []
+    let returns: Vec<str> = []
+    for i in 0..p.equations.len() {
+        let eq = p.equations[i]
+        types.push(mlir_type(eq))
+        if eq.op is .Input(name) {
+            inputs.push(port(name, eq))
+            args.push("%v$i: ${types[i]}")
+        }
+    }
+    for out in p.outputs {
+        let i = out.value.id
+        outputs.push(port(out.name, p.equations[i]))
+        names.push("%v$i")
+        returns.push(types[i].clone())
+    }
+    let signature = std.text.join(args, ", ")
+    let results = std.text.join(returns, ", ")
+    let mlir = "  func.func $signature_name($signature) -> ($results) {\n"
+    for i in 0..p.equations.len() {
+        if p.equations[i].op is .Input(_) { continue }
+        mlir.push("    ${instruction(p, i, types)}\n")
+    }
+    mlir.push("    return ${std.text.join(names, ", ")} : $results\n  }\n")
+    Artifact { inputs, outputs, mlir }
+}
+
+pub fn Program.lower(p: Program) -> Artifact {
+    let body = function(p, "public @main")
+    body.mlir = "module {\n${body.mlir}}\n"
+    body
+}

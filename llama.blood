@@ -1,0 +1,109 @@
+namespace erythro
+
+/// Static configuration for the dense, untied, bias-free decoder.
+@derive(Copy, std.Json)
+pub struct Llama {
+    batch: u64 = 2
+    length: u64 = 8
+    vocab: u64 = 32
+    width: u64 = 16
+    hidden: u64 = 24
+    layers: u64 = 2
+    heads: u64 = 4
+    kv_heads: u64 = 2
+}
+
+priv struct Parameters {
+    names: Vec<str>
+    values: Vec<Tensor>
+}
+
+priv fn Parameters.weight(mut bank: Parameters, path: str, shape: Vec<u64>) -> Tensor needs { Trace } {
+    let x = input("$path.weight", shape, .F32)
+    bank.names.push("$path.weight")
+    bank.values.push(x)
+    x
+}
+
+priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor) -> Tensor needs { Trace } {
+    let path = "model.layers.$index"
+    let dim = c.width / c.heads
+    let kv_width = dim * c.kv_heads
+    let norm = bank.weight("$path.input_layernorm", [c.width])
+    let z = rms_norm(x, norm, 1.0e-5)
+    let attn = "$path.self_attn"
+    let wq = bank.weight("$attn.q_proj", [c.width, c.width])
+    let wk = bank.weight("$attn.k_proj", [kv_width, c.width])
+    let wv = bank.weight("$attn.v_proj", [kv_width, c.width])
+    let wo = bank.weight("$attn.o_proj", [c.width, c.width])
+    let q = linear(z, wq).reshape([c.batch, c.length, c.heads, dim])
+    let k = linear(z, wk).reshape([c.batch, c.length, c.kv_heads, dim])
+    let v = linear(z, wv).reshape(k.shape())
+    let ctx = attention(rotary(q, pos, 10000.0), rotary(k, pos, 10000.0), v, allowed)
+    let residual = x.add(linear(ctx.reshape(x.shape()), wo))
+    let mid = bank.weight("$path.post_attention_layernorm", [c.width])
+    let h = rms_norm(residual, mid, 1.0e-5)
+    let gate = bank.weight("$path.mlp.gate_proj", [c.hidden, c.width])
+    let up = bank.weight("$path.mlp.up_proj", [c.hidden, c.width])
+    let down = bank.weight("$path.mlp.down_proj", [c.width, c.hidden])
+    residual.add(linear(linear(h, gate).silu().mul(linear(h, up)), down))
+}
+
+priv struct Pass {
+    bank: Parameters
+    grads: Vec<Tensor>
+    logits: Tensor
+    loss: Tensor
+    weights: Tensor
+}
+
+priv fn train(c: Llama) -> Pass needs { Trace } {
+    let shape: Vec<u64> = [c.batch, c.length]
+    let tokens = input("tokens", shape, .I32)
+    let segments = input("segments", shape, .I32)
+    let scores = input("weights", shape, .F32)
+    let weights = packed_weights(scores, segments)
+    let allowed = causal_mask(segments, 0)
+    let pos = iota(shape, 1)
+    let bank = Parameters { names: [], values: [] }
+    let embeddings = bank.weight("model.embed_tokens", [c.vocab, c.width])
+    let x = embeddings.rows(tokens)
+    for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos) }
+    let final_gain = bank.weight("model.norm", [c.width])
+    let head = bank.weight("lm_head", [c.vocab, c.width])
+    let logits = linear(rms_norm(x, final_gain, 1.0e-5), head)
+    let loss = cross_entropy(logits, next_position(tokens), weights)
+    let grads = grad(loss, bank.values)
+    Pass { bank, grads, logits, loss, weights }
+}
+
+pub fn Llama.loss_and_grad(c: Llama) -> Program needs { Trace } {
+    let run = train(c)
+    let out: Vec<Output> = [run.logits.named("logits"), run.loss.named("loss"), run.weights.named("mask")]
+    for i in 0..run.grads.len() { out.push(run.grads[i].named("grad/${run.bank.names[i]}")) }
+    freeze(out)
+}
+
+/// AdamW with the all-leaf hyperparameters from Marin's native Llama comparison.
+pub fn Llama.update(c: Llama) -> Program needs { Trace } {
+    let run = train(c)
+    let step = input("step", [], .F32).shift(1.0)
+    let bc1 = scalar(1.0).sub(scalar(0.9).pow(step))
+    let bc2 = scalar(1.0).sub(scalar(0.999).pow(step))
+    let out: Vec<Output> = [step.named("step")]
+    for i in 0..run.grads.len() {
+        let g = run.grads[i]
+        let name = run.bank.names[i]
+        let param = run.bank.values[i]
+        let shape = param.shape()
+        let first = g.scale(0.1).add(input("mu/$name", shape, .F32).scale(0.9))
+        let second = g.mul(g).scale(0.001).add(input("nu/$name", shape, .F32).scale(0.999))
+        let numerator = first.div(bc1.expand(shape, []))
+        let denominator = second.div(bc2.expand(shape, [])).sqrt().shift(1.0e-8)
+        let delta = numerator.div(denominator).add(param.scale(0.01)).scale(-0.001)
+        out.push(param.add(delta).named(name))
+        out.push(first.named("mu/$name"))
+        out.push(second.named("nu/$name"))
+    }
+    freeze(out)
+}

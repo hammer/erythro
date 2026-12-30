@@ -1,0 +1,106 @@
+namespace erythro
+
+pub fn Tensor.sigmoid(x: Tensor) -> Tensor needs { Trace } {
+    x.fill(1.0).div(x.neg().exp().shift(1.0))
+}
+
+pub fn Tensor.silu(x: Tensor) -> Tensor needs { Trace } { x.mul(x.sigmoid()) }
+
+pub fn Tensor.softmax(x: Tensor) -> Tensor needs { Trace } {
+    let k = x.last()
+    let centered = x.sub(x.max(k).stop().along(x, k))
+    let numer = centered.exp()
+    let denom = numer.cast(.F32).sum(k).cast(x.dtype())
+    numer.div(denom.along(numer, k))
+}
+
+/// Output-first weights, with a single contraction over all token positions.
+pub fn linear(x: Tensor, weight: Tensor) -> Tensor needs { Trace } {
+    let shape = x.shape()
+    let width = shape[x.last()]
+    let rows = volume(shape) / width
+    shape[x.last()] = weight.shape()[0]
+    x.reshape([rows, width]).dot(weight.t()).reshape(shape)
+}
+
+pub fn rms_norm(x: Tensor, gain: Tensor, epsilon: f32) -> Tensor needs { Trace } {
+    let y = x.cast(.F32)
+    let k = y.last()
+    let variance = y.mul(y).sum(k).scale(1.0 / y.shape()[k].to_f32())
+    let normalized = y.mul(variance.shift(epsilon).rsqrt().along(y, k))
+    normalized.cast(x.dtype()).mul(gain.expand(x.shape(), [k]))
+}
+
+/// Apply split-half rotary position encoding to [batch, time, heads, channels].
+pub fn rotary(x: Tensor, positions: Tensor, theta: f32) -> Tensor needs { Trace } {
+    let shape = x.shape()
+    let half = shape[3] / 2
+    let pairs: Vec<u64> = [shape[0], shape[1], shape[2], 2, half]
+    let channels = iota([half], 0).cast(.F32)
+    let freq = channels.scale(-std.f32.ln(theta) / half.to_f32()).exp()
+    let angle = positions.cast(.F32).expand(pairs, [0, 1]).mul(freq.expand(pairs, [4]))
+    let sign = iota([2], 0).cast(.F32).scale(2.0).shift(-1.0).expand(pairs, [3])
+    let paired = x.reshape(pairs)
+    let rotated = paired.flip(3).mul(sign.cast(x.dtype()))
+    paired.mul(angle.cos().cast(x.dtype())).add(rotated.mul(angle.sin().cast(x.dtype()))).reshape(shape)
+}
+
+pub fn causal_mask(segments: Tensor, window: u64) -> Tensor needs { Trace } {
+    let dims = segments.shape()
+    let shape: Vec<u64> = [dims[0], dims[1], dims[1]]
+    let q = iota(shape, 1)
+    let k = iota(shape, 2)
+    let same = segments.expand(shape, [0, 1]).equal(segments.expand(shape, [0, 2]))
+    let allowed = k.le(q).both(same)
+    if window == 0 { return allowed }
+    allowed.both(q.lt(k.shift(window.to_f32())))
+}
+
+/// Keep query groups in the contraction. Explicitly repeating K/V can round
+/// each group's contribution to dK/dV before the contributions are summed.
+pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor needs { Trace } {
+    let shape = q.shape()
+    let batch = shape[0]
+    let seq = shape[1]
+    let heads = k.shape()[2]
+    let group = shape[2] / heads
+    let width = shape[3]
+    let grouped: Vec<u64> = [batch, seq, heads, group, width]
+    let rows: Vec<u64> = [batch, heads, group * seq, width]
+    let query = q.reshape(grouped).permute([0, 2, 3, 1, 4]).reshape(rows)
+    let key = k.permute([0, 2, 1, 3])
+    let value = v.permute([0, 2, 1, 3])
+    let scores = query.scale(1.0 / std.f32.sqrt(width.to_f32())).dot(key.t())
+    let keep = mask.expand([batch, heads, group, seq, seq], [0, 3, 4]).reshape(scores.shape())
+    let weights = keep.choose(scores, scores.fill(-1.0e9)).cast(.F32).softmax().cast(v.dtype())
+    let context = weights.dot(value).reshape([batch, heads, group, seq, width])
+    context.permute([0, 3, 1, 2, 4]).reshape(shape)
+}
+
+/// Rotate the sequence by one position so row t predicts token t+1.
+priv fn next_position(x: Tensor) -> Tensor needs { Trace } {
+    let n = x.shape()[1]
+    let idx = iota([n], 0).shift(1.0)
+    let next = idx.lt(idx.fill(n.to_f32())).choose(idx, idx.fill(0.0))
+    x.t().rows(next).t()
+}
+
+pub fn packed_weights(weights: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+    let next = next_position(segments)
+    let real = next.fill(0.0).le(next).both(next.equal(segments))
+    let pos = iota(weights.shape(), 1)
+    let active = real.both(pos.lt(pos.fill((weights.shape()[1] - 1).to_f32())))
+    active.choose(weights, weights.fill(0.0))
+}
+
+/// Subtract the largest logit before taking the difference with the target.
+pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor) -> Tensor needs { Trace } {
+    let k = logits.last()
+    let centered = logits.sub(logits.max(k).stop().along(logits, k))
+    let target = iota(logits.shape(), k).equal(labels.along(logits, k))
+    let score = target.choose(centered, centered.fill(0.0)).sum(k)
+    let loss = centered.exp().sum(k).log().sub(score)
+    let total = weights.total()
+    let safe = total.equal(scalar(0.0)).choose(scalar(1.0), total)
+    loss.mul(weights).total().div(safe)
+}

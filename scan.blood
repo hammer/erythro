@@ -1,0 +1,90 @@
+namespace erythro
+
+priv fn port_type(port: Port) -> str {
+    let ty = "tensor<"
+    for n in port.shape { ty.push("${n}x") }
+    ty.push("${port.dtype}>")
+    ty
+}
+
+priv fn slice_row(mut s: str, i: u64, original: Port, stacked: Port) {
+    let indices = "%index"
+    let types = "tensor<i32>"
+    for _ in original.shape {
+        indices.push(", %zero")
+        types.push(", tensor<i32>")
+    }
+    let slice = port_type(Port { name: "", dtype: original.dtype.clone(), shape: prepend(1, original.shape) })
+    let sizes = prepend(1, original.shape)
+    s.push("      %slice$i = stablehlo.dynamic_slice %arg$i, $indices, sizes = $sizes : (${port_type(stacked)}, $types) -> $slice\n")
+    s.push("      %row$i = stablehlo.reshape %slice$i : ($slice) -> ${port_type(original)}\n")
+}
+
+priv fn components(name: str, count: u64, start: u64) -> str {
+    let values: Vec<str> = []
+    for i in start..count { values.push(if count == 1 { name.clone() } else { "$name#$i" }) }
+    std.text.join(values, ", ")
+}
+
+/// Fold an update over a time-major batch. An output sharing an input's
+/// name and type is carried. A false 'enabled' bit skips the entire update.
+/// Transform the update with grad before calling this terminal lowering.
+pub fn Program.scan(p: Program, steps: u64) -> Artifact {
+    assert steps > 0 && steps <= 2147483647
+    let body = function(p, "private @step")
+    let slots: Map<str, u64> = Map.new()
+    let result_types: Vec<str> = []
+    let state: Vec<str> = []
+    let init: Vec<str> = []
+    let count = body.outputs.len()
+    for i in 0..count {
+        slots.insert(body.outputs[i].name.clone(), i)
+        result_types.push(port_type(body.outputs[i]))
+        state.push("%s$i")
+        init.push("")
+    }
+    let inputs: Vec<Port> = []
+    let signature: Vec<str> = []
+    let arguments: Vec<str> = []
+    let types: Vec<str> = []
+    let slices = ""
+    for i in 0..body.inputs.len() {
+        let param = body.inputs[i]
+        assert param.name != "enabled"
+        types.push(port_type(param))
+        let wire = param.clone()
+        if slots.lookup(param.name) is .Some(j) {
+            assert types[i] == result_types[j]
+            init[j] = "%s$j = %arg$i"
+            arguments.push("%s$j")
+        } else {
+            wire.shape = prepend(steps, param.shape)
+            slice_row(mut slices, i, param, wire)
+            arguments.push("%row$i")
+        }
+        signature.push("%arg$i: ${port_type(wire)}")
+        inputs.push(move wire)
+    }
+    for binding in init { assert !binding.is_empty() }
+    let flags = Port { name: "enabled", dtype: "i1", shape: [steps] }
+    signature.push("%flags: ${port_type(flags)}")
+    inputs.push(move flags)
+    let results = std.text.join(result_types, ", ")
+    let s = "module {\n${body.mlir}  func.func public @main(${std.text.join(signature, ", ")}) -> ($results) {\n"
+    s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
+    s.push("    %limit = stablehlo.constant dense<$steps> : tensor<i32>\n")
+    s.push("    %loop:${count + 1} = stablehlo.while(%index = %zero, ${std.text.join(init, ", ")}) : tensor<i32>, $results\n")
+    s.push("    cond {\n      %more = stablehlo.compare LT, %index, %limit, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n")
+    s.push("      stablehlo.return %more : tensor<i1>\n    } do {\n")
+    s.push("      %one = stablehlo.constant dense<1> : tensor<i32>\n      %next = stablehlo.add %index, %one : tensor<i32>\n")
+    s.push("      %flag = stablehlo.dynamic_slice %flags, %index, sizes = [1] : (tensor<${steps}xi1>, tensor<i32>) -> tensor<1xi1>\n")
+    s.push("      %go = stablehlo.reshape %flag : (tensor<1xi1>) -> tensor<i1>\n")
+    s.push("      %chosen:$count = \"stablehlo.if\"(%go) ({\n")
+    s.push(slices)
+    s.push("      %update:$count = func.call @step(${std.text.join(arguments, ", ")}) : (${std.text.join(types, ", ")}) -> ($results)\n")
+    s.push("      stablehlo.return ${components("%update", count, 0)} : $results\n      }, {\n")
+    s.push("      stablehlo.return ${std.text.join(state, ", ")} : $results\n      }) : (tensor<i1>) -> ($results)\n")
+    s.push("      stablehlo.return %next, ${components("%chosen", count, 0)} : tensor<i32>, $results\n    }\n")
+    s.push("    return ${components("%loop", count + 1, 1)} : $results\n  }\n}\n")
+    Artifact { inputs, outputs: body.outputs, mlir: s }
+}

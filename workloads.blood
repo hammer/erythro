@@ -1,0 +1,92 @@
+namespace erythro
+
+pub fn embedding_probe() -> Program needs { Trace } {
+    let ids = input("tokens", [4, 16], .I32)
+    let table = input("table", [128, 32], .F32)
+    let y = table.cast(.BF16).rows(ids)
+    let cot = input("cot", y.shape(), .BF16)
+    freeze([y.named("output"), vjp(y, cot, [table])[0].named("grad")])
+}
+
+pub fn attention_probe(dtype: DType) -> Program needs { Trace } {
+    let q = input("q", [2, 64, 4, 8], dtype)
+    let k = input("k", [2, 64, 2, 8], dtype)
+    let v = input("v", k.shape(), dtype)
+    let mask = causal_mask(input("segments", [2, 64], .I32), 20)
+    let y = attention(q, k, v, mask)
+    let cot = input("cot", y.shape(), .F32)
+    let grads = vjp(y, cot.cast(dtype), [q, k, v])
+    freeze([y.named("output"), grads[0].named("dq"), grads[1].named("dk"), grads[2].named("dv")])
+}
+
+pub fn margin_probe() -> Program needs { Trace } {
+    let x = input("x", [1, 1], .F32)
+    let w = input("w", [1, 2], .F32)
+    let y = cross_entropy(x.dot(w), input("ids", [1], .I32), input("weight", [1], .F32))
+    let grads = grad(y, [x, w])
+    freeze([y.named("loss"), grads[0].named("dx"), grads[1].named("dw")])
+}
+
+priv fn maximum(x: Tensor, y: Tensor) -> Tensor needs { Trace } {
+    let tied = x.add(y).scale(0.5)
+    x.equal(y).choose(tied, x.lt(y).choose(y, x))
+}
+
+priv fn bounded(x: Tensor, low: f32, high: f32) -> Tensor needs { Trace } {
+    let a = x.fill(low)
+    let b = x.fill(high)
+    x.lt(a).choose(a, b.lt(x).choose(b, x))
+}
+
+/// The unnormalized sampled policy objective with fixed old and behavior scores.
+pub fn policy_probe() -> Program needs { Trace } {
+    let shape: Vec<u64> = [2, 8]
+    let mask = input("mask", shape, .F32)
+    let zero = mask.fill(0.0)
+    let keep = zero.lt(mask)
+    let current = input("current", shape, .F32)
+    let old = keep.choose(input("old", shape, .F32), zero).stop()
+    let behavior = keep.choose(input("behavior", shape, .F32), zero)
+    let advantage = keep.choose(input("advantage", shape, .F32), zero).stop()
+    let delta = keep.choose(current, zero).sub(old)
+    let ratio = bounded(delta, -20.0, 20.0).exp()
+    let clipped = bounded(ratio, 0.8, 1.2)
+    let cap = mask.fill(std.f32.ln(2.0))
+    let gap = old.sub(behavior)
+    let weight = gap.lt(cap).choose(gap, cap).exp().stop()
+    let cost = maximum(advantage.neg().mul(ratio), advantage.neg().mul(clipped))
+    let loss = cost.mul(weight).mul(mask).total()
+    freeze([loss.named("loss"), grad(loss, [current])[0].named("grad")])
+}
+
+/// The five local quintic steps in the Grug Muon optimizer.
+/// The caller maps over the layer and expert axes independently.
+pub fn muon_matrix(rows: u64, cols: u64) -> Program needs { Trace } {
+    let m = input("x", [rows, cols], .F32).cast(.BF16)
+    let norm = m.mul(m).cast(.F32).total().cast(.BF16).sqrt().shift(1.0e-7)
+    let x = m.div(norm.expand(m.shape(), []))
+    if rows > cols { x = x.t() }
+    let coeffs: Vec<(f32, f32, f32)> = [
+        (4.0848, -6.8946, 2.9270),
+        (3.9505, -6.3029, 2.6377),
+        (3.7418, -5.5913, 2.3037),
+        (2.8769, -3.1427, 1.2046),
+        (2.8366, -3.0525, 1.2012),
+    ]
+    for abc in coeffs {
+        let gram = x.dot(x.t())
+        let poly = gram.scale(abc.1).add(gram.dot(gram).scale(abc.2))
+        x = x.scale(abc.0).add(poly.dot(x))
+    }
+    if rows > cols { x = x.t() }
+    freeze([x.cast(.F32).named("output")])
+}
+
+pub fn differential_probe() -> Program needs { Trace } {
+    let x = input("x", [3, 4], .F32)
+    let v = input("v", x.shape(), .F32)
+    let f = x.dot(x.t()).sin().mul(x.dot(x.t()).cos()).exp().total()
+    let dx = grad(f, [x])[0]
+    let hv = jvp(dx, x, v)
+    freeze([f.named("loss"), dx.named("grad"), hv.named("hvp")])
+}

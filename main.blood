@@ -1,0 +1,37 @@
+namespace erythro
+
+@derive(Copy, Show)
+pub enum Usage { UnknownProgram }
+
+priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } {
+    match name {
+        "diff" => differential_probe().vmap(2)?
+        "embedding" => embedding_probe()
+        "attention" => attention_probe(.F32)
+        "attention-bf16" => attention_probe(.BF16)
+        "adam" => Llama {}.update()
+        "llama" => Llama {}.loss_and_grad()
+        "llama-mha" => Llama { kv_heads: 4 }.loss_and_grad()
+        "snowball" => snowball()
+        "policy" => policy_probe()
+        "margin" => margin_probe()
+        "muon" => muon_matrix(4, 8).vmap(3)?.vmap(2)?
+        "muon-tall" => muon_matrix(8, 4).vmap(3)?.vmap(2)?
+        _ => fail .UnknownProgram
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, MapError, std.json.Bad } {
+    let name = std.sys.Env.arg(0) ?? "llama"
+    provide { Trace.Local } {
+        let artifact = if name == "scan" {
+            Llama {}.update().scan(26)
+        } else if name == "custom" {
+            let config = std.json.decode<Llama>(std.sys.Env.arg(1) ?? "{}")?
+            config.loss_and_grad().lower()
+        } else {
+            example(name)?.lower()
+        }
+        std.sys.Stdio.write_out(std.json.encode(artifact))?
+    }
+}

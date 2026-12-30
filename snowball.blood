@@ -1,0 +1,55 @@
+namespace erythro
+
+/// Stable top two for a small bank of finite logits. Ties favor the lowest id.
+priv fn winners(x: Tensor) -> Tensor needs { Trace } {
+    let ranks = x.stop()
+    let ids = iota(x.shape(), 1).cast(.F32)
+    let slot = iota([x.shape()[0], 2], 1)
+    let out = slot.cast(.F32).fill(0.0)
+    let floor = x.fill(std.f32.NEG_INFINITY)
+    for j in 0..2 {
+        let ties = ranks.equal(ranks.max(1).along(ranks, 1))
+        let index = ties.choose(ids.neg(), floor).max(1).neg()
+        let hit = ids.equal(index.along(ids, 1))
+        ranks = hit.choose(floor, ranks)
+        let target = slot.equal(slot.fill(j.to_f32()))
+        let picked = index.along(slot, 1)
+        out = target.choose(picked, out)
+    }
+    out.cast(.I32)
+}
+
+priv fn expert_weights(w: Tensor, selected: Tensor) -> Tensor needs { Trace } {
+    let shape = w.shape()
+    let count = volume(selected.shape())
+    w.reshape([shape[0], shape[1] * shape[2]]).rows(selected).reshape([count, shape[1], shape[2]])
+}
+
+/// Gather only routed weights. This tests the mathematics of a small expert bank.
+/// Production grouped GEMM and inter-device dispatch are separate layers.
+pub fn snowball() -> Program needs { Trace } {
+    let x = input("x", [5, 8], .F32)
+    let router = input("router", [8, 4], .F32)
+    let bias = input("bias", [4], .F32)
+    let up = input("up", [4, 8, 6], .F32)
+    let gate = input("gate", [4, 8, 6], .F32)
+    let down = input("down", [4, 6, 8], .F32)
+    let logits = x.dot(router)
+    let selected = winners(logits.add(bias.expand(logits.shape(), [1])))
+    let bank: Vec<u64> = [5, 2, 4]
+    let active = iota(bank, 2).equal(selected.expand(bank, [0, 1]))
+    let scores = active.choose(logits.expand(bank, [0, 2]), logits.fill(0.0).expand(bank, [0, 2])).sum(2)
+    let weights = scores.sigmoid()
+    let denom = weights.sum(1).shift(1.0e-9).along(weights, 1)
+    let scale = weights.mul(weights.fill(2.5).div(denom))
+    let rows = x.expand([5, 2, 8], [0, 2]).reshape([10, 1, 8])
+    let hidden = rows.dot(expert_weights(gate, selected)).silu().mul(rows.dot(expert_weights(up, selected)))
+    let values = hidden.dot(expert_weights(down, selected)).reshape([5, 2, 8])
+    let y = values.mul(scale.expand(values.shape(), [0, 1])).sum(1)
+    let cot = input("cot", y.shape(), .F32)
+    let grads = vjp(y, cot, [x, router, gate, up, down])
+    freeze([
+        y.named("output"), selected.named("routes"), grads[0].named("dx"), grads[1].named("drouter"),
+        grads[2].named("dgate"), grads[3].named("dup"), grads[4].named("ddown"),
+    ])
+}
