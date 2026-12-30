@@ -3,6 +3,7 @@
 import argparse
 import dataclasses
 import json
+from pathlib import Path
 from time import perf_counter
 
 import jax
@@ -20,6 +21,7 @@ from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 
+from belay_state import evaluation, load_pair, save_pair
 from host import Runtime, compile_artifact, emit
 
 STEPS = 720
@@ -71,6 +73,21 @@ def named(model):
     return result
 
 
+def as_grug_model(template, state):
+    """Populate writable parameter views, then restore the native evaluation sharding."""
+    host = jax.tree.map(lambda x: np.empty(x.shape, x.dtype), template)
+    targets = named(host)
+    if sum(x.size for x in targets.values()) != sum(
+        x.size for x in jax.tree.leaves(host)
+    ):
+        raise ValueError("parameter mapping does not cover the evaluation model")
+    for name, view in targets.items():
+        np.copyto(view, np.asarray(state[name]), casting="no")
+    return jax.tree.map(
+        lambda value, ref: jax.device_put(value, ref.sharding), host, template
+    )
+
+
 def unpack(state):
     """Copy via host to give each donated implementation independent storage."""
     state = jax.device_get(state)
@@ -101,13 +118,14 @@ def batch_on_mesh(batch, mesh):
     )
 
 
-def synthetic_batches(options, model, mesh):
+def synthetic_batches(options, model, mesh, offset):
     """Generate new packed examples or cycle four resident batches for timing."""
     rng = np.random.default_rng(options.seed + 1)
     resident = []
-    for i in range(options.steps):
+    for i in range(offset + options.steps):
         if not options.fresh and i >= 4:
-            yield resident[i % 4]
+            if i >= offset:
+                yield resident[i % 4]
             continue
         tokens = rng.integers(
             1, model.vocab_size, size=(options.batch, model.max_seq_len), dtype=np.int32
@@ -117,10 +135,11 @@ def synthetic_batches(options, model, mesh):
         native = batch_on_mesh(example(tokens, 0), mesh)
         if not options.fresh:
             resident.append(native)
-        yield native
+        if i >= offset:
+            yield native
 
 
-def cached_batches(options, model, mesh):
+def cached_batches(options, model, mesh, offset):
     """Stream a prebuilt, in-region flat cache using the release's own loader."""
     component = DatasetComponent(
         source=None,
@@ -143,7 +162,7 @@ def cached_batches(options, model, mesh):
         data, max_seq_len=model.max_seq_len, batch_schedule=schedule, key=data_key
     )
     loader = train.build_train_loader(dataset, batch_schedule=schedule, mesh=mesh)
-    yield from loader.iter_from_step(0)
+    yield from loader.iter_from_step(offset)
 
 
 def batch_inputs(batch, microbatches):
@@ -345,10 +364,28 @@ def benchmark(options, mesh):
     jax.block_until_ready(arrays)
     report(init=perf_counter() - start)
     weights = unpack(state)
+    recipe = dict(
+        config=config,
+        tokenizer=options.tokenizer,
+        cache=options.train_cache,
+        seed=options.seed,
+        fresh=options.fresh,
+        attention=options.attention,
+        jax=jax.__version__,
+    )
+    if options.resume:
+        arrays, weights = load_pair(options.resume, recipe, arrays, weights)
+    offset = int(weights["step"])
+    if (
+        offset != int(tree.unflatten(arrays).step)
+        or offset < 0
+        or offset + options.steps > STEPS
+    ):
+        raise ValueError("checkpoint steps must agree and fit in the 720-step schedule")
     source = (
-        cached_batches(options, m, mesh)
+        cached_batches(options, m, mesh, offset)
         if options.train_cache
-        else synthetic_batches(options, m, mesh)
+        else synthetic_batches(options, m, mesh, offset)
     )
     first = next(source)
     jax.block_until_ready(first)
@@ -390,7 +427,7 @@ def benchmark(options, mesh):
                     args[slot] = results[src]
                 jax.block_until_ready(results)
             durations[name].append(perf_counter() - start)
-        if i in (0, 1, 7, options.steps - 1):
+        if i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0:
             ref_state = tree.unflatten(arrays)
             loss_jax = float(metrics["train/loss"])
             loss_er = float(results[out["loss"]])
@@ -408,7 +445,7 @@ def benchmark(options, mesh):
                 jax.device_get({blood.inputs[t].name: results[s] for t, s in slots}),
             )
             report(
-                index=i,
+                index=offset + i,
                 lr=lr,
                 jax=loss_jax,
                 erythro=loss_er,
@@ -416,6 +453,23 @@ def benchmark(options, mesh):
                 **diff,
             )
     source.close()
+    final = {blood.inputs[t].name: results[s] for t, s in slots}
+    if options.save:
+        save_pair(options.save, recipe, arrays, final)
+    if options.eval_cache:
+        evaluator = evaluation(options, mesh, mp, m)
+        reference = tree.unflatten(arrays).params
+        recovered = as_grug_model(reference, final)
+        for name, model in (("jax", reference), ("erythro", recovered)):
+            scores = train.eval_model(evaluator, model, prefix="eval")
+            report(
+                impl=name,
+                validation={
+                    k: float(v)
+                    for k, v in scores.items()
+                    if k.endswith(("loss", "bpb"))
+                },
+            )
     for name, series in durations.items():
         tail = np.array(series[options.warmup :]) * 1000
         report(
@@ -441,6 +495,21 @@ def main():
         "--train-cache", help="flat token cache available to this process"
     )
     parser.add_argument("--tokenizer", default=launch.V16384_TOKENIZER)
+    parser.add_argument(
+        "--save", type=Path, help="new file for both flat training states"
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        help="resume both states, steps counts additional updates",
+    )
+    parser.add_argument(
+        "--eval-cache",
+        action="append",
+        default=[],
+        metavar="NAME=ROOT",
+        help="prebuilt validation cache root, repeat for each tagged split",
+    )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -459,8 +528,12 @@ def main():
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args()
+    if (options.save or options.resume) and (
+        options.edit is not None or options.compile_only
+    ):
+        parser.error("use a single training configuration for paired checkpoints")
     if (
-        options.train_cache
+        (options.train_cache or options.eval_cache)
         and options.tiny
         and options.tokenizer == launch.V16384_TOKENIZER
     ):
