@@ -97,8 +97,7 @@ pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Tr
 }
 
 /// AdamW with the all-leaf hyperparameters from Marin's native Llama comparison.
-pub fn Llama.update(c: Llama) -> Program needs { Trace } {
-    let run = train(c, .Full)
+priv fn adam_state(run: Pass) -> Vec<Output> needs { Trace } {
     let step = input("step", [], .F32).shift(1.0)
     let bc1 = scalar(1.0).sub(scalar(0.9).pow(step))
     let bc2 = scalar(1.0).sub(scalar(0.999).pow(step))
@@ -117,5 +116,17 @@ pub fn Llama.update(c: Llama) -> Program needs { Trace } {
         out.push(first.named("mu/$name"))
         out.push(second.named("nu/$name"))
     }
+    out
+}
+
+pub fn Llama.update(c: Llama) -> Program needs { Trace } {
+    freeze(adam_state(train(c, .Full)))
+}
+
+/// Include the pre-update loss in the same compiled call as the state transition.
+pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
+    let run = train(c, precision)
+    let out = adam_state(run)
+    out.push(run.loss.named("loss"))
     freeze(out)
 }
