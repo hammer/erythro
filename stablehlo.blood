@@ -35,12 +35,6 @@ priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq
         .Div => "divide"
         .Pow => "power"
         .And => "and"
-        .Dot => {
-            let k = eq.shape.len() - 2
-            let batch = axes(k)
-            let prefix = if k == 0 { "" } else { "batching_dims = $batch x $batch, " }
-            return "dot_general $args, ${prefix}contracting_dims = [${k + 1}] x [$k], precision = [HIGHEST, HIGHEST] : $schema"
-        }
         .Eq | .Lt | .Le => {
             let code = if op is .Eq { "EQ" } else if op is .Lt { "LT" } else { "LE" }
             let kind = if eq.dtype is .I32 | .Bool { "SIGNED" } else { "FLOAT" }
@@ -70,6 +64,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             "${opname(op)} %v${x.id} : $suffix"
         }
         .Zip(op, x, y) => binary(op, x, y, types[x.id], types[y.id], result, p.equations[x.id])
+        .Contract(x, y, left, right) => contract_text(left, right, x, y, "(${types[x.id]}, ${types[y.id]}) -> $result")
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"

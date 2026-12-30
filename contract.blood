@@ -1,0 +1,62 @@
+namespace erythro
+
+/// Axes of one operand in a generalized dot product. The remaining axes
+/// survive in input order, after the paired batch axes.
+pub struct Dimensions { batch: Vec<u64>, reduce: Vec<u64> }
+
+pub fn Dimensions.free(d: Dimensions, rank: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..rank {
+        if !d.batch.contains(i) && !d.reduce.contains(i) { result.push(i) }
+    }
+    assert result.len() + d.batch.len() + d.reduce.len() == rank
+    result
+}
+
+pub fn Dimensions.mapped(d: Dimensions) -> Dimensions {
+    let reduce: Vec<u64> = []
+    for i in d.reduce { reduce.push(i + 1) }
+    Dimensions { batch: mapped_axes(d.batch), reduce }
+}
+
+pub fn contract(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions) -> Tensor needs { Trace } {
+    assert left.batch.len() == right.batch.len() && left.reduce.len() == right.reduce.len()
+    assert x.is_float() && x.dtype() == y.dtype()
+    let a = x.shape()
+    let b = y.shape()
+    let shape: Vec<u64> = []
+    for i in 0..left.batch.len() {
+        assert a[left.batch[i]] == b[right.batch[i]]
+        shape.push(a[left.batch[i]])
+    }
+    for i in 0..left.reduce.len() { assert a[left.reduce[i]] == b[right.reduce[i]] }
+    for i in left.free(a.len()) { shape.push(a[i]) }
+    for i in right.free(b.len()) { shape.push(b[i]) }
+    bind(.Contract(x, y, left.clone(), right.clone()), shape, x.dtype())
+}
+
+priv fn contract_text(left: Dimensions, right: Dimensions, x: Tensor, y: Tensor, schema: str) -> str {
+    let s = "dot_general %v${x.id}, %v${y.id}, "
+    if !left.batch.is_empty() { s.push("batching_dims = ${left.batch} x ${right.batch}, ") }
+    s.push("contracting_dims = ${left.reduce} x ${right.reduce}, precision = [HIGHEST, HIGHEST] : $schema")
+    s
+}
+
+/// Contract upstream gradients with the other operand's free axes. Its
+/// reduced axes reappear in physical order, so map their partners back.
+priv fn transpose_contract(g: Tensor, other: Tensor, own: Dimensions, partner: Dimensions,
+                           free: Vec<u64>, start: u64) -> Tensor needs { Trace } {
+    let summed = partner.free(other.rank())
+    let positions: Vec<u64> = []
+    for i in 0..summed.len() { positions.push(start + i) }
+    let result = contract(g, other, Dimensions { batch: axes(own.batch.len()), reduce: positions },
+                          Dimensions { batch: partner.batch.clone(), reduce: summed.clone() })
+    let order = own.batch.clone()
+    for i in free { order.push(i) }
+    for axis in 0..other.rank() {
+        for j in 0..partner.reduce.len() {
+            if partner.reduce[j] == axis { order.push(own.reduce[j]) }
+        }
+    }
+    result.permute(inverse(order))
+}

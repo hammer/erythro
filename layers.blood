@@ -66,19 +66,18 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor needs 
     let group = shape[2] / heads
     let width = shape[3]
     let grouped: Vec<u64> = [batch, seq, heads, group, width]
-    let rows: Vec<u64> = [batch, heads, group * seq, width]
-    // dK contracts (position, group). dV contracts (group, position).
-    // Both orders represent the same real sum but can round differently.
-    let query = q.reshape(grouped).permute([0, 2, 1, 3, 4]).reshape(rows)
-    let scaled = query.scale(1.0 / std.f32.sqrt(width.to_f32()))
-    let key = k.permute([0, 2, 1, 3])
-    let value = v.permute([0, 2, 1, 3])
-    let raw = key.dot(scaled.t()).reshape([batch, heads, seq, seq, group])
-    let scores = raw.permute([0, 1, 4, 3, 2])
+    // b k h d, b q h g d -> b h k q g. Keep position before group in dK.
+    let query = q.reshape(grouped).scale(std.f32.pow(width.to_f32(), -0.5))
+    let key_axes = Dimensions { batch: [0, 2], reduce: [3] }
+    let query_axes = Dimensions { batch: [0, 2], reduce: [4] }
+    let scores = contract(k, query, key_axes, query_axes).permute([0, 1, 4, 3, 2])
     let keep = mask.expand(scores.shape(), [0, 3, 4])
     let weights = keep.choose(scores, scores.fill(-1.0e9)).cast(.F32).softmax().cast(v.dtype())
-    let context = weights.reshape([batch, heads, group * seq, seq]).dot(value).reshape([batch, heads, group, seq, width])
-    context.permute([0, 3, 1, 2, 4]).reshape(shape)
+    // b k h d, b h g q k -> b h d g q. Keep group before position in dV.
+    let value_axes = Dimensions { batch: [0, 2], reduce: [1] }
+    let weight_axes = Dimensions { batch: [0, 1], reduce: [4] }
+    let context = contract(v, weights, value_axes, weight_axes)
+    context.permute([0, 4, 1, 3, 2]).reshape(shape)
 }
 
 /// Rotate the sequence by one position so row t predicts token t+1.

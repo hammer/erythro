@@ -10,7 +10,7 @@ pub struct Tensor { priv id: u64 }
 pub enum Unary { Neg, Exp, Log, Sqrt, Rsqrt, Sin, Cos, Stop, Convert }
 
 @derive(Copy)
-pub enum Binary { Add, Sub, Mul, Div, Pow, Dot, Eq, Lt, Le, And }
+pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 
 pub enum Primitive {
     Input(str)
@@ -19,6 +19,7 @@ pub enum Primitive {
     Apply(Unary, Tensor)
     Zip(Binary, Tensor, Tensor)
     Choose(Tensor, Tensor, Tensor)
+    Contract(Tensor, Tensor, Dimensions, Dimensions)
     Broadcast(Tensor, Vec<u64>)
     Permute(Tensor, Vec<u64>)
     Reshape(Tensor)
@@ -189,14 +190,11 @@ pub fn Tensor.choose(p: Tensor, yes: Tensor, no: Tensor) -> Tensor needs { Trace
 }
 
 pub fn Tensor.dot(x: Tensor, y: Tensor) -> Tensor needs { Trace } {
-    let a = x.shape()
-    let b = y.shape()
-    let n = a.len()
-    assert n >= 2 && n == b.len() && a[n - 1] == b[n - 2]
-    assert x.is_float() && x.dtype() == y.dtype()
-    for i in 0..n - 2 { assert a[i] == b[i] }
-    a[n - 1] = b[n - 1]
-    bind(.Zip(.Dot, x, y), a, x.dtype())
+    let n = x.rank()
+    assert n >= 2 && n == y.rank()
+    let a = Dimensions { batch: axes(n - 2), reduce: [n - 1] }
+    let b = Dimensions { batch: axes(n - 2), reduce: [n - 2] }
+    contract(x, y, a, b)
 }
 
 priv fn without(shape: Vec<u64>, axis: u64) -> Vec<u64> {
