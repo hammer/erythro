@@ -37,7 +37,7 @@ def build_fixture(root, vocab_size=32, length=16):
             writer.write_batch([dict(input_ids=row) for row in tokens])
 
 
-def run(root, steps, save, *extra):
+def run(root, steps, save, modes, *extra):
     cmd = [
         sys.executable,
         str(Path(__file__).with_name("belay.py")),
@@ -56,6 +56,7 @@ def run(root, steps, save, *extra):
         str(root / "train"),
         "--save",
         str(root / save),
+        *modes,
         *extra,
     ]
     result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
@@ -72,7 +73,18 @@ def main():
         metavar="DIR",
         help="write a short synthetic cache for full-scale testing to a new directory and exit",
     )
-    root = parser.parse_args().write_d512_fixture
+    parser.add_argument(
+        "--scan-layers",
+        action="store_true",
+        help="check the layer loops with a runtime scalar",
+    )
+    args = parser.parse_args()
+    modes = (
+        ["--scan-layers", "--runtime-scale", "--qk-mult", "0.87"]
+        if args.scan_layers
+        else []
+    )
+    root = args.write_d512_fixture
     if root is not None:
         root.mkdir(parents=True)
         build_fixture(root, vocab_size=16384, length=4096)
@@ -84,13 +96,14 @@ def main():
             root,
             8,
             "whole.npz",
+            modes,
             "--eval-cache",
             f"toy/a={root}/a",
             "--eval-cache",
             f"toy/b={root}/b",
         )
-        run(root, 4, "half.npz")
-        run(root, 4, "restarted.npz", "--resume", str(root / "half.npz"))
+        run(root, 4, "half.npz", modes)
+        run(root, 4, "restarted.npz", modes, "--resume", str(root / "half.npz"))
         with (
             np.load(root / "whole.npz", allow_pickle=False) as whole,
             np.load(root / "restarted.npz", allow_pickle=False) as resumed,

@@ -56,7 +56,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let elem = spelling(eq.dtype)
     let result = types[id]
     let body = match eq.op {
-        .Input(_) => return ""
+        .Input(_) | .LoopValue => return ""
         .Fill(a) => "constant dense<0x${std.text.fmt_hex_u64_upper(a.to_bits().to_u64(), 8)}> : $result"
         .Iota(k) => "iota dim = $k : $result"
         .Apply(op, x) => {
@@ -194,10 +194,7 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
         accumulate_batches(mut mlir, p, fold, types, slices)
         start = fold.end
     }
-    for i in start..p.equations.len() {
-        if p.equations[i].op is .Input(_) { continue }
-        mlir.push("    ${instruction(p, i, types)}\n")
-    }
+    emit_range(mut mlir, p, types, start, p.equations.len())
     mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")
     Artifact { inputs, outputs, mlir }
 }

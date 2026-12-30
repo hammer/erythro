@@ -27,7 +27,7 @@ priv fn inverse(order: Vec<u64>) -> Vec<u64> {
 
 priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { Trace } {
     match Trace.read(y).op {
-        .Input(_) | .Fill(_) | .Iota(_) => {}
+        .Input(_) | .LoopValue | .Fill(_) | .Iota(_) => {}
         .Apply(op, x) => {
             if !x.is_float() || op is .Stop { return }
             let dx = match op {

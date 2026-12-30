@@ -14,6 +14,7 @@ pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 
 pub enum Primitive {
     Input(str)
+    LoopValue
     Fill(f32)
     Iota(u64)
     Apply(Unary, Tensor)

@@ -113,10 +113,7 @@ priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Ve
     s.push("      stablehlo.return %more : tensor<i1>\n    } do {\n")
     s.push("      %one = stablehlo.constant dense<1> : tensor<i32>\n      %next = stablehlo.add %index, %one : tensor<i32>\n")
     s.push(slices)
-    for i in 0..fold.end {
-        if p.equations[i].op is .Input(_) { continue }
-        s.push("      ${instruction(p, i, types)}\n")
-    }
+    emit_range(mut s, p, types, 0, fold.end)
     for x in fold.sums {
         let i = x.id
         s.push("      %mb_add$i = stablehlo.add %mb_sum$i, %v$i : ${types[i]}\n")

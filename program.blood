@@ -14,6 +14,7 @@ priv struct Accumulation {
 }
 
 pub struct Program {
+    priv layers: Option<LayerLoop> = .None
     priv accumulation: Option<Accumulation> = .None
     priv equations: Vec<Equation>
     priv outputs: Vec<Output>
@@ -55,7 +56,7 @@ pub enum MapError { IndexedRows }
 /// Add one leading mapped dimension to every argument and result.
 /// All constants become splats. A dot contracts the same two trailing matrices.
 pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
-    assert size > 0 && p.accumulation is .None
+    assert size > 0 && p.accumulation is .None && p.layers is .None
     let tape: Vec<Equation> = []
     for eq in p.equations {
         let op: Primitive = match eq.op {
@@ -67,7 +68,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .Sum(x, dims) => .Sum(x, shifted_axes(dims))
             .Max(x, k) => .Max(x, k + 1)
             .Gather(_, _) | .Scatter(_, _) => fail .IndexedRows
-            .Pick(_, _) | .Put(_, _) | .Sigmoid(_) | .Normalize(_, _) | .Input(_) | .Fill(_) | .Apply(_, _) | .Zip(_, _, _) | .Choose(_, _, _) | .Reshape(_) => eq.op.clone()
+            .LoopValue | .Pick(_, _) | .Put(_, _) | .Sigmoid(_) | .Normalize(_, _) | .Input(_) | .Fill(_) | .Apply(_, _) | .Zip(_, _, _) | .Choose(_, _, _) | .Reshape(_) => eq.op.clone()
         }
         tape.push(Equation { op, shape: prepend(size, eq.shape), dtype: eq.dtype })
     }

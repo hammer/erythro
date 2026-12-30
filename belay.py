@@ -55,7 +55,7 @@ def vanilla():
     )
 
 
-def named(model):
+def named(model, scan_layers):
     """Convert input-first stacked dense Grug matrices to output-first weights."""
     result = {
         "model.embed_tokens.weight": model.token_embed,
@@ -64,25 +64,26 @@ def named(model):
         "model.norm.weight": model.final_norm.weight,
     }
     layers = model.stacked_blocks.stacked
-    for i in range(layers.rms_attn.weight.shape[0]):
-        path = f"model.layers.{i}"
+    indices = [slice(None)] if scan_layers else range(layers.rms_attn.weight.shape[0])
+    for i in indices:
+        path = "model.layers" if scan_layers else f"model.layers.{i}"
         result[f"{path}.input_layernorm.weight"] = layers.rms_attn.weight[i]
         result[f"{path}.post_attention_layernorm.weight"] = layers.rms_mlp.weight[i]
         for key in ("q", "k", "v", "o"):
             result[f"{path}.self_attn.{key}_proj.weight"] = getattr(
                 layers.attn, "w_" + key
-            )[i].T
+            )[i].swapaxes(-1, -2)
         for key in ("gate", "up", "down"):
             result[f"{path}.mlp.{key}_proj.weight"] = getattr(layers.mlp, "w_" + key)[
                 i
-            ].T
+            ].swapaxes(-1, -2)
     return result
 
 
-def as_grug_model(template, state):
+def as_grug_model(template, state, scan_layers):
     """Populate writable parameter views, then restore the native evaluation sharding."""
     host = jax.tree.map(lambda x: np.empty(x.shape, x.dtype), template)
-    targets = named(host)
+    targets = named(host, scan_layers)
     if sum(x.size for x in targets.values()) != sum(
         x.size for x in jax.tree.leaves(host)
     ):
@@ -94,13 +95,13 @@ def as_grug_model(template, state):
     )
 
 
-def unpack(state):
+def unpack(state, scan_layers):
     """Copy via host to give each donated implementation independent storage."""
     state = jax.device_get(state)
     opt = state.opt_state.inner_state[1]
-    result = named(state.params)
+    result = named(state.params, scan_layers)
     for name, bank in [("mu", opt.mu), ("nu", opt.nu)]:
-        result.update({f"{name}/{k}": v for k, v in named(bank).items()})
+        result.update({f"{name}/{k}": v for k, v in named(bank, scan_layers).items()})
     result["step"] = np.asarray(state.step, np.float32)
     return result
 
@@ -390,6 +391,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         microbatches=options.microbatches,
         optimizer=dict(lr=peak),
     )
+    if options.scan_layers:
+        config["scan_layers"] = True
     if options.runtime_scale:
         config["runtime_scale"] = True
     else:
@@ -417,6 +420,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         qk_mult=options.qk_mult,
         runtime_scale=options.runtime_scale,
         reused=reuse is not None,
+        scan_layers=options.scan_layers,
     )
 
     report(**experiment)
@@ -451,7 +455,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     peak_total = peak_device * mesh.size if peak_device else None
     report(training_flops_per_sequence=flops, theoretical_flops_per_second=peak_total)
     evaluator = evaluation(options, mesh, mp, m) if options.eval_cache else None
-    weights = unpack(state)
+    weights = unpack(state, options.scan_layers)
     recipe = dict(
         config=config,
         tokenizer=options.tokenizer,
@@ -537,7 +541,10 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         jax.block_until_ready((buffers, batch))
         sample = i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0
         if sample and probes:
-            before = {k: v.copy() for k, v in unpack(tree.unflatten(arrays)).items()}
+            before = {
+                k: v.copy()
+                for k, v in unpack(tree.unflatten(arrays), options.scan_layers).items()
+            }
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
@@ -569,7 +576,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 "erythro/loss": loss_er,
                 "lr": lr,
             }
-            reference = unpack(ref_state)
+            reference = unpack(ref_state, options.scan_layers)
             for head, probe in probes.items():
                 replay = probe(
                     {k: v.copy() for k, v in before.items()}
@@ -604,7 +611,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         save_pair(options.save, recipe, arrays, final)
     if evaluator is not None:
         reference = tree.unflatten(arrays).params
-        recovered = as_grug_model(reference, final)
+        recovered = as_grug_model(reference, final, options.scan_layers)
         for name, model in (("jax", reference), ("erythro", recovered)):
             if options.runtime_scale:
                 model = ScaledCompute(mp, scale).with_scale(model)
@@ -699,6 +706,11 @@ def parse_args(argv=None):
         type=Path,
         metavar="DIR",
         help="save step timings, analytic MFU and sampled losses locally after benchmarking",
+    )
+    parser.add_argument(
+        "--scan-layers",
+        action="store_true",
+        help="stack Erythro weights and loop through the layers in both directions",
     )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)

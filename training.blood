@@ -11,6 +11,7 @@ pub struct Training {
     microbatches: u64 = 1
     qk_mult: f32 = 1.0
     runtime_scale: bool = false
+    scan_layers: bool = false
     head_backward: str = "fp32"
     z_loss: f32 = 1.0e-4
     optimizer: Adam = Adam {}
@@ -26,6 +27,15 @@ priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
     }
     if rank == 0 { return [] }
     if rank == 1 { return [""] }
+    if c.scan_layers && name.contains("model.layers.") {
+        if rank == 2 { return ["", ""] }
+        assert rank == 3
+        if !c.fsdp { return ["", "", ""] }
+        if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
+            return ["", c.batch_axis.clone(), ""]
+        }
+        return ["", "", c.batch_axis.clone()]
+    }
     assert rank == 2
     if !c.fsdp || name.ends_with("model.embed_tokens.weight") { return ["", ""] }
     if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
@@ -60,7 +70,7 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     assert c.head_backward is "fp32" | "compute"
     let backward: DType = if c.head_backward is "compute" && compute is .Mixed { .BF16 } else { .F32 }
     let scale = if c.runtime_scale { input("qk_mult", [], .F32) } else { scalar(c.qk_mult) }
-    let p = m.vanilla(compute, scale, c.z_loss, c.optimizer, c.microbatches, backward)
+    let p = m.vanilla(compute, scale, c.z_loss, c.optimizer, c.microbatches, backward, c.scan_layers)
     p.donate = c.donate
     p.precision = c.precision.clone()
     if c.axes.is_empty() {

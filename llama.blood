@@ -18,7 +18,7 @@ pub struct Llama {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
-priv enum Recipe { Llama, Vanilla(Tensor, DType) }
+priv enum Recipe { Llama, Vanilla(Tensor, DType, bool) }
 
 priv struct Parameters {
     recipe: Recipe
@@ -26,13 +26,19 @@ priv struct Parameters {
     scores: DType
     names: Vec<str>
     values: Vec<Tensor>
+    depth: u64 = 0
+    rows: Vec<Tensor> = []
 }
 
 priv fn Parameters.weight(mut bank: Parameters, path: str, shape: Vec<u64>) -> Tensor needs { Trace } {
-    let x = input("$path.weight", shape, .F32)
+    let full = if bank.depth > 0 { prepend(bank.depth, shape) } else { shape.clone() }
+    let x = input("$path.weight", full, .F32)
     bank.names.push("$path.weight")
     bank.values.push(x)
-    x.cast(bank.compute)
+    if bank.depth == 0 { return x.cast(bank.compute) }
+    let row = bind(.LoopValue, shape, .F32)
+    bank.rows.push(row)
+    row.cast(bank.compute)
 }
 
 priv fn Parameters.norm(bank: Parameters, x: Tensor, gain: Tensor) -> Tensor needs { Trace } {
@@ -52,7 +58,7 @@ priv fn align_heads(x: Tensor, heads: u64) -> Tensor needs { Trace } {
 }
 
 priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor) -> Tensor needs { Trace } {
-    let path = "model.layers.$index"
+    let path = if bank.depth > 0 { "model.layers" } else { "model.layers.$index" }
     let dim = c.width / c.heads
     let kv_width = dim * c.kv_heads
     let norm = bank.weight("$path.input_layernorm", [c.width])
@@ -71,7 +77,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             let rk = rotary(k, pos, 10000.0).cast(bank.scores)
             attention(rq, rk, v, allowed, bank.scores)
         }
-        .Vanilla(mult, _) => {
+        .Vanilla(mult, _, _) => {
             let rq = grug_rotary(q, pos).mul(mult.cast(q.dtype()).expand(q.shape(), []))
             let rk = align_heads(grug_rotary(k, pos), c.heads)
             attention(rq, rk, align_heads(v, c.heads), allowed, .F32)
@@ -88,6 +94,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
 
 priv struct Pass {
     bank: Parameters
+    layers: Option<LayerLoop> = .None
     grads: Vec<Tensor>
     logits: Tensor
     loss: Tensor
@@ -114,7 +121,19 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         let gain = bank.weight("model.embed_norm", [c.width])
         bank.norm(hidden, gain)
     }
-    for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos) }
+    let forward: Option<LayerForward> = .None
+    if recipe is .Vanilla(_, _, true) {
+        let start = bank.values.len()
+        bank.depth = c.layers
+        let carry = bind(.LoopValue, x.shape(), x.dtype())
+        let result = block(c, mut bank, 0, carry, allowed, pos)
+        let output = bind(.LoopValue, x.shape(), x.dtype())
+        forward = .Some(LayerForward { depth: c.layers, start, initial: x, carry, result, output })
+        x = output
+        bank.depth = 0
+    } else {
+        for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos) }
+    }
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])
     let final = bank.norm(x, final_gain)
@@ -123,11 +142,15 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     // The fast Grug loss transposes BF16 operands with an FP32 result.
     let backward: DType = match recipe {
         .Llama => .F32
-        .Vanilla(_, dt) => dt
+        .Vanilla(_, dt, _) => dt
     }
     let loss_logits = contract_to(final, head, left, right, .F32, backward)
     let logits = loss_logits.cast(compute)
     let loss = cross_entropy(loss_logits, next_position(tokens), weights, z_loss)
+    if forward is .Some(f) {
+        let back = differentiate_layers(f, loss, bank.values, bank.rows)
+        return Pass { bank, grads: back.0, layers: .Some(back.1), logits, loss, weights }
+    }
     let grads = grad(loss, bank.values)
     Pass { bank, grads, logits, loss, weights }
 }
@@ -183,7 +206,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     }
     let norm = total.sqrt()
     let keep = norm.lt(scalar(a.clip))
-    if run.bank.recipe is .Vanilla(_, _) {
+    if run.bank.recipe is .Vanilla(_, _, _) {
         out.push(rate.named("lr"))
         if a.clip > 0.0 { out.push(norm.named("grad_norm")) }
     }
@@ -201,7 +224,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
         let numerator = first.div(bc1.expand(shape, []))
         let denominator = second.div(bc2.expand(shape, [])).sqrt().shift(a.eps)
         let update = numerator.div(denominator)
-        if shape.len() > 1 || run.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
+        if !name.ends_with("norm.weight") || run.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
         out.push(param.sub(update.mul(rate.expand(shape, []))).named(name))
         out.push(first.named("mu/$name"))
         out.push(second.named("nu/$name"))
@@ -220,15 +243,17 @@ pub fn Llama.update(c: Llama) -> Program needs { Trace } {
 priv fn with_loss(run: Pass, a: Adam) -> Program needs { Trace } {
     let out = adam_state(run, a)
     out.push(run.loss.named("loss"))
-    freeze(out)
+    let p = freeze(out)
+    p.layers = run.layers.clone()
+    p
 }
 
 pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
     with_loss(train(c, precision, .Llama, 0.0), llama_optimizer())
 }
 
-pub fn Llama.vanilla(c: Llama, precision: Precision, mult: Tensor, z_loss: f32, a: Adam, count: u64, backward: DType) -> Program needs { Trace } {
-    let run = train(c, precision, .Vanilla(mult, backward), z_loss)
+pub fn Llama.vanilla(c: Llama, precision: Precision, mult: Tensor, z_loss: f32, a: Adam, count: u64, backward: DType, scan: bool) -> Program needs { Trace } {
+    let run = train(c, precision, .Vanilla(mult, backward, scan), z_loss)
     let end = Trace.len()
     let p = with_loss(run, a)
     if count > 1 {

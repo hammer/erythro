@@ -87,6 +87,54 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("bf16>) -> tensor<2x8x32xf32>", head[0])
         self.assertTrue(all("precision = [HIGH, HIGH]" in op for op in dots))
 
+    def test_layer_loop_matches_unrolled_gradients_and_updates(self):
+        # With beta1 and clipping zero, the returned first moment is the raw gradient.
+        for depth, count in [(1, 1), (3, 2)]:
+            config = dict(
+                model=dict(layers=depth, batch=4),
+                microbatches=count,
+                compute="fp32",
+                runtime_scale=True,
+                optimizer=dict(clip=0.0, b1=0.0),
+            )
+            flat = jit("train", json.dumps(config))
+            loop = jit("train", json.dumps(config | {"scan_layers": True}))
+            feed = sample(flat)
+            feed["qk_mult"] = np.asarray(0.87, np.float32)
+            feed["segments"][..., 3:] = 1
+            feed["tokens"][..., 1] = feed["tokens"][..., 0]
+            feed["step"] = np.asarray(7, np.float32)
+
+            def pack(data, name):
+                if "model.layers." not in name:
+                    return data[name]
+                return np.stack(
+                    [
+                        data[name.replace("layers.", f"layers.{i}.")]
+                        for i in range(depth)
+                    ]
+                )
+
+            reference = flat(feed)
+            actual = loop({p.name: pack(feed, p.name) for p in loop.inputs})
+            for name, value in actual.items():
+                np.testing.assert_allclose(
+                    value,
+                    pack(reference, name),
+                    atol=2e-6,
+                    rtol=2e-5,
+                    equal_nan=False,
+                    err_msg=name,
+                )
+            self.assertTrue(
+                np.all(
+                    np.linalg.norm(
+                        actual["mu/model.layers.self_attn.q_proj.weight"], axis=(1, 2)
+                    )
+                    > 0
+                )
+            )
+
     def test_accumulate_before_clipping(self):
         cfg = dict(compute="fp32", optimizer=dict(clip=0.1))
         fused = jit("train", json.dumps(cfg))
