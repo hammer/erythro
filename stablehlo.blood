@@ -81,7 +81,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             s.push("%v$id = stablehlo.multiply %v${x.id}, %scale$id : $result")
             return s
         }
-        .Contract(x, y, left, right) => contract_text(left, right, x, y, "(${types[x.id]}, ${types[y.id]}) -> $result")
+        .Contract(x, y, left, right) => contract_text(left, right, x, y, p.precision, "(${types[x.id]}, ${types[y.id]}) -> $result")
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
@@ -115,7 +115,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
 pub struct Port { name: str, shape: Vec<u64>, dtype: str, axes: Vec<str> = [] }
 
 @derive(std.Json)
-pub struct Artifact { inputs: Vec<Port>, outputs: Vec<Port>, mlir: str, mesh: Vec<u64> = [] }
+pub struct Artifact { inputs: Vec<Port>, outputs: Vec<Port>, mlir: str, mesh: Vec<Axis> = [] }
 
 priv fn port(name: str, eq: Equation) -> Port {
     Port { name: name.clone(), shape: eq.shape.clone(), dtype: spelling(eq.dtype) }
@@ -134,6 +134,22 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
         if eq.op is .Input(name) {
             let arg = port(name, eq)
             let attrs = if layout is .Some(mesh) { annotate(mut arg, mesh.inputs, mesh) } else { "" }
+            if p.donate {
+                for j in 0..p.outputs.len() {
+                    let result = p.outputs[j]
+                    if name != result.name { continue }
+                    let dest = p.equations[result.value.id]
+                    assert eq.dtype == dest.dtype && eq.shape == dest.shape
+                    let alias = "tf.aliasing_output = $j : i32"
+                    if layout is .Some(mesh) {
+                        assert mesh.outputs.lookup(name) == .Some(arg.axes.clone())
+                        attrs = "$alias, $attrs"
+                    } else {
+                        attrs = alias.clone()
+                    }
+                }
+            }
+            if !attrs.is_empty() { attrs = " {$attrs}" }
             inputs.push(move arg)
             args.push("%v$i: ${types[i]}$attrs")
         }
@@ -142,6 +158,7 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
         let i = out.value.id
         let result = port(out.name, p.equations[i])
         let attrs = if layout is .Some(mesh) { annotate(mut result, mesh.outputs, mesh) } else { "" }
+        if !attrs.is_empty() { attrs = " {$attrs}" }
         outputs.push(move result)
         names.push("%v$i")
         returns.push("${types[i]}$attrs")

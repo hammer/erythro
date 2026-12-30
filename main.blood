@@ -37,6 +37,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name == "mesh-llama" {
             let p = Llama {}.loss_and_grad(.Full)
             p.partition(llama_mesh(p))
+        } else if name == "train" {
+            let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
+            config.compile()
         } else if name == "custom" {
             let config = std.json.decode<Llama>(std.sys.Env.arg(1) ?? "{}")?
             config.loss_and_grad(.Full).lower()

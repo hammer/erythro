@@ -10,6 +10,7 @@ from pathlib import Path
 import jax
 import ml_dtypes
 import numpy as np
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jaxlib import xla_client
 
 BINARY = Path(__file__).resolve().with_name("erythro")
@@ -38,26 +39,72 @@ class Port:
 
 
 @dataclass(frozen=True)
+class Runtime:
+    """Select local devices in mesh order. Set process-wide XLA_FLAGS before importing JAX."""
+
+    backend: str = "cpu"
+    device_ids: tuple[int, ...] = ()
+    overrides: tuple[tuple[str, bool | int | float | str], ...] = ()
+
+    def devices(self, count: int) -> list[jax.Device]:
+        available = {d.id: d for d in jax.local_devices(backend=self.backend)}
+        ids = self.device_ids or tuple(available)[:count]
+        if (
+            len(ids) != count
+            or len(set(ids)) != count
+            or not set(ids) <= available.keys()
+        ):
+            raise ValueError(
+                f"need {count} distinct local {self.backend} devices, requested {ids}, available {list(available)}"
+            )
+        return [available[i] for i in ids]
+
+
+@dataclass(frozen=True)
 class Executable:
     inputs: tuple[Port, ...]
     outputs: tuple[Port, ...]
     device: jax.Device
     compiled: xla_client.LoadedExecutable
+    mesh: Mesh | None
+    input_layouts: tuple
+    output_layouts: tuple
 
-    def __call__(
-        self, feed: Mapping[str, jax.Array | np.ndarray]
-    ) -> dict[str, jax.Array]:
+    def place(self, feed):
+        """Check a named feed once and return buffers in executable order."""
         expected = {p.name for p in self.inputs}
         if expected != feed.keys():
             raise ValueError(
                 f"missing {expected - feed.keys()}, extra {feed.keys() - expected}"
             )
         args = []
-        for port in self.inputs:
+        for port, layout in zip(self.inputs, self.input_layouts, strict=True):
             value = feed[port.name]
             port.check(value)
-            args.append(jax.device_put(value, self.device))
-        results = self.compiled.execute(args)
+            if isinstance(value, jax.Array) and value.sharding == layout:
+                args.append(value)
+            else:
+                args.append(jax.device_put(value, layout))
+        return args
+
+    def execute(self, args: list[jax.Array]) -> list[jax.Array]:
+        """Dispatch resident arrays. Donated inputs must be replaced by the returned state."""
+        if self.mesh is None:
+            return self.compiled.execute(args)
+        pieces = self.compiled.execute_sharded(
+            args
+        ).disassemble_into_single_device_arrays()
+        return [
+            jax.make_array_from_single_device_arrays(tuple(port.shape), layout, shards)
+            for port, layout, shards in zip(
+                self.outputs, self.output_layouts, pieces, strict=True
+            )
+        ]
+
+    def __call__(
+        self, feed: Mapping[str, jax.Array | np.ndarray]
+    ) -> dict[str, jax.Array]:
+        results = self.execute(self.place(feed))
         out = {}
         for port, value in zip(self.outputs, results, strict=True):
             port.check(value)
@@ -70,25 +117,57 @@ def emit(name: str, *args: str) -> bytes:
     return subprocess.check_output([BINARY, name, *args])
 
 
-@lru_cache(maxsize=32)
-def compile_artifact(artifact: bytes, strict: bool = False) -> Executable:
-    """Cache by the entire typed module and precision policy, including the named ABI."""
+@lru_cache(maxsize=16)
+def compile_artifact(
+    artifact: bytes, strict: bool = False, runtime: Runtime = Runtime()
+) -> Executable:
+    """Cache by the typed module, physical placement, and compiler options."""
     spec = json.loads(artifact)
-    if spec["mesh"]:
-        raise ValueError("use the partitioned runner for a mesh artifact")
-    device = jax.devices("cpu")[0]
+    dims = tuple(axis["size"] for axis in spec["mesh"])
+    names = tuple(axis["name"] for axis in spec["mesh"])
+    devices = runtime.devices(int(np.prod(dims)))
+    device = devices[0]
     options = xla_client.CompileOptions()
+    flags = dict(runtime.overrides)
     if strict:
-        options.env_option_overrides = [("xla_allow_excess_precision", False)]
-    compiled = device.client.compile_and_load(spec["mlir"], [device], options)
+        flags["xla_allow_excess_precision"] = False
+    options.env_option_overrides = list(flags.items())
+    mesh = None
+    if dims:
+        mesh = Mesh(
+            np.array(devices).reshape(dims),
+            names,
+            axis_types=(AxisType.Explicit,) * len(names),
+        )
+        options.num_partitions = len(devices)
+        build = options.executable_build_options
+        build.num_partitions = len(devices)
+        build.use_spmd_partitioning = True
+        build.use_shardy_partitioner = True
+    ids = np.array([[d.id for d in devices]], dtype=np.int32)
+    options.device_assignment = xla_client.DeviceAssignment.create(ids)
+    compiled = device.client.compile_and_load(spec["mlir"], devices, options)
+    inputs = tuple(Port(**p) for p in spec["inputs"])
+    outputs = tuple(Port(**p) for p in spec["outputs"])
+
+    def layout(port):
+        if mesh is None:
+            return jax.sharding.SingleDeviceSharding(device)
+        return NamedSharding(mesh, PartitionSpec(*(a or None for a in port.axes)))
+
     return Executable(
-        tuple(Port(**p) for p in spec["inputs"]),
-        tuple(Port(**p) for p in spec["outputs"]),
+        inputs,
+        outputs,
         device,
         compiled,
+        mesh,
+        tuple(map(layout, inputs)),
+        tuple(map(layout, outputs)),
     )
 
 
-def jit(name: str, *args: str, strict: bool = False) -> Executable:
+def jit(
+    name: str, *args: str, strict: bool = False, runtime: Runtime = Runtime()
+) -> Executable:
     """Compile once and retain the returned callable for a hot loop."""
-    return compile_artifact(emit(name, *args), strict)
+    return compile_artifact(emit(name, *args), strict, runtime)

@@ -1,0 +1,57 @@
+namespace erythro
+
+/// Per-program layout. The dense decoder partitions batches over one named
+/// axis, with optional storage sharding of the large projection matrices.
+@derive(std.Json)
+pub struct Training {
+    model: Llama = Llama {}
+    compute: str = "bf16"
+    precision: str = "DEFAULT"
+    donate: bool = false
+    axes: Vec<Axis> = []
+    batch_axis: str = "data"
+    fsdp: bool = false
+}
+
+priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
+    if name is "tokens" | "weights" | "segments" { return [c.batch_axis.clone(), ""] }
+    if rank == 0 { return [] }
+    if rank == 1 { return [""] }
+    assert rank == 2
+    if !c.fsdp || name.ends_with("model.embed_tokens.weight") { return ["", ""] }
+    if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
+        return [c.batch_axis.clone(), ""]
+    }
+    ["", c.batch_axis.clone()]
+}
+
+priv fn Training.layout(c: Training, p: Program) -> Mesh {
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    for eq in p.equations {
+        if eq.op is .Input(name) { inputs.insert(name.clone(), c.placement(name, eq.shape.len())) }
+    }
+    for out in p.outputs {
+        let rank = p.equations[out.value.id].shape.len()
+        outputs.insert(out.name.clone(), c.placement(out.name, rank))
+    }
+    Mesh { axes: c.axes.clone(), inputs, outputs }
+}
+
+pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
+    let m = c.model
+    assert m.batch > 0 && m.length > 0 && m.vocab > 0 && m.layers > 0
+    assert m.width > 0 && m.hidden > 0 && m.heads > 0 && m.kv_heads > 0
+    assert m.width % (2 * m.heads) == 0 && m.heads % m.kv_heads == 0
+    assert c.compute is "bf16" | "fp32"
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let p = m.step(compute)
+    p.donate = c.donate
+    p.precision = c.precision.clone()
+    if c.axes.is_empty() {
+        assert !c.fsdp
+        return p.lower()
+    }
+    assert !c.batch_axis.is_empty()
+    p.partition(c.layout(p))
+}

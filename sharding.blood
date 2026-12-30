@@ -1,9 +1,11 @@
 namespace erythro
 
-/// A two-axis Shardy mesh. Empty dimension names denote replication.
+@derive(std.Json)
+pub struct Axis { name: str, size: u64 }
+
+/// One named mesh axis per partitioned dimension. Empty names mean replication.
 pub struct Mesh {
-    data: u64
-    model: u64
+    axes: Vec<Axis>
     inputs: Map<str, Vec<str>>
     outputs: Map<str, Vec<str>>
 }
@@ -19,27 +21,35 @@ priv fn annotate(mut port: Port, layout: Map<str, Vec<str>>, mesh: Mesh) -> str 
             axes.push("{}")
         } else {
             assert used.insert(key.clone())
-            assert key == "data" || key == "model"
-            let n = if key == "data" { mesh.data } else { mesh.model }
-            assert port.shape[i] % n == 0
+            let n: u64 = 0
+            for axis in mesh.axes { if key == axis.name { n = axis.size } }
+            assert n > 0 && port.shape[i] % n == 0
             axes.push("{\"$key\"}")
         }
     }
     port.axes = names.clone()
-    " {sdy.sharding = #sdy.sharding<@mesh, [${std.text.join(axes, ", ")}]>}"
+    "sdy.sharding = #sdy.sharding<@mesh, [${std.text.join(axes, ", ")}]>"
 }
 
 pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
-    assert mesh.data > 0 && mesh.model > 0
+    let n: u64 = 1
+    let names: Set<str> = Set.new()
+    let dims: Vec<str> = []
+    assert !mesh.axes.is_empty()
+    for axis in mesh.axes {
+        assert !axis.name.is_empty() && names.insert(axis.name.clone())
+        assert axis.size > 0
+        n *= axis.size
+        dims.push("${std.json.encode(axis.name)}=${axis.size}")
+    }
     let body = function(p, "public @main", .Some(mesh.clone()))
     assert mesh.inputs.len() == body.inputs.len() && mesh.outputs.len() == body.outputs.len()
-    let n = mesh.data * mesh.model
     let s = "module attributes {mhlo.num_partitions = $n : i32, mhlo.num_replicas = 1 : i32} {\n"
-    s.push("  sdy.mesh @mesh = <[\"data\"=${mesh.data}, \"model\"=${mesh.model}]>\n")
+    s.push("  sdy.mesh @mesh = <[${std.text.join(dims, ", ")}]>\n")
     s.push(body.mlir)
     s.push("}\n")
     body.mlir = s
-    body.mesh = [mesh.data, mesh.model]
+    body.mesh = mesh.axes.clone()
     body
 }
 
@@ -51,7 +61,7 @@ priv fn embedding_mesh() -> Mesh {
     inputs.insert("cot", ["data", "", ""])
     outputs.insert("output", ["data", "", ""])
     outputs.insert("grad", ["model", "data"])
-    Mesh { data: 2, model: 2, inputs, outputs }
+    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }], inputs, outputs }
 }
 
 /// NativeLlamaSharding uses the data axis for FSDP storage, and model for heads.
@@ -78,5 +88,5 @@ priv fn llama_mesh(p: Program) -> Mesh {
     outputs.insert("logits", ["data", "", "model"])
     outputs.insert("loss", [])
     outputs.insert("mask", ["data", ""])
-    Mesh { data: 2, model: 2, inputs, outputs }
+    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }], inputs, outputs }
 }

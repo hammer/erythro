@@ -82,8 +82,10 @@ priv fn train(c: Llama, precision: Precision) -> Pass needs { Trace } {
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])
     let final = rms_norm(x, final_gain, 1.0e-5)
-    let logits = linear(final, head)
-    let loss_logits = if compute is .F32 { logits } else { linear(final.cast(.F32), head.cast(.F32)) }
+    let left = Dimensions { batch: [], reduce: [2] }
+    let right = Dimensions { batch: [], reduce: [1] }
+    let loss_logits = contract_to(final, head, left, right, .F32)
+    let logits = loss_logits.cast(compute)
     let loss = cross_entropy(loss_logits, next_position(tokens), weights)
     let grads = grad(loss, bank.values)
     Pass { bank, grads, logits, loss, weights }

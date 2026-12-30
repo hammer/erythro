@@ -18,6 +18,12 @@ pub fn Dimensions.mapped(d: Dimensions) -> Dimensions {
 }
 
 pub fn contract(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions) -> Tensor needs { Trace } {
+    contract_to(x, y, left, right, x.dtype())
+}
+
+/// Mixed precision dot with a wider result, mirroring preferred_element_type.
+pub fn contract_to(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions, dtype: DType) -> Tensor needs { Trace } {
+    assert x.dtype() == dtype || (x.dtype() is .BF16 && dtype is .F32)
     assert left.batch.len() == right.batch.len() && left.reduce.len() == right.reduce.len()
     assert x.is_float() && x.dtype() == y.dtype()
     let a = x.shape()
@@ -30,13 +36,14 @@ pub fn contract(x: Tensor, y: Tensor, left: Dimensions, right: Dimensions) -> Te
     for i in 0..left.reduce.len() { assert a[left.reduce[i]] == b[right.reduce[i]] }
     for i in left.free(a.len()) { shape.push(a[i]) }
     for i in right.free(b.len()) { shape.push(b[i]) }
-    bind(.Contract(x, y, left.clone(), right.clone()), shape, x.dtype())
+    bind(.Contract(x, y, left.clone(), right.clone()), shape, dtype)
 }
 
-priv fn contract_text(left: Dimensions, right: Dimensions, x: Tensor, y: Tensor, schema: str) -> str {
+priv fn contract_text(left: Dimensions, right: Dimensions, x: Tensor, y: Tensor, precision: str, schema: str) -> str {
+    assert precision is "DEFAULT" | "HIGH" | "HIGHEST"
     let s = "dot_general %v${x.id}, %v${y.id}, "
     if !left.batch.is_empty() { s.push("batching_dims = ${left.batch} x ${right.batch}, ") }
-    s.push("contracting_dims = ${left.reduce} x ${right.reduce}, precision = [HIGHEST, HIGHEST] : $schema")
+    s.push("contracting_dims = ${left.reduce} x ${right.reduce}, precision = [$precision, $precision] : $schema")
     s
 }
 
@@ -47,7 +54,7 @@ priv fn transpose_contract(g: Tensor, other: Tensor, own: Dimensions, partner: D
     let summed = partner.free(other.rank())
     let positions: Vec<u64> = []
     for i in 0..summed.len() { positions.push(start + i) }
-    let result = contract(g, other, Dimensions { batch: axes(own.batch.len()), reduce: positions },
+    let result = contract(g, other.cast(g.dtype()), Dimensions { batch: axes(own.batch.len()), reduce: positions },
                           Dimensions { batch: partner.batch.clone(), reduce: summed.clone() })
     let order = own.batch.clone()
     for i in free { order.push(i) }
@@ -56,5 +63,5 @@ priv fn transpose_contract(g: Tensor, other: Tensor, own: Dimensions, partner: D
             if partner.reduce[j] == axis { order.push(own.reduce[j]) }
         }
     }
-    result.permute(inverse(order))
+    result.permute(inverse(order)).cast(other.dtype())
 }
