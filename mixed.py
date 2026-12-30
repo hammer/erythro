@@ -18,13 +18,47 @@ POLICY = jmp.Policy(
 )
 
 
-def reference(model, inputs):
+class ExplicitLayers(eqx.Module):
+    """Run the same Levanter blocks in sequence for the unrolling control."""
+
+    blocks: tuple
+
+    def fold(self, hidden, mask, positions):
+        for block in self.blocks:
+            hidden = block(hidden, mask, positions)
+        return hidden
+
+
+def centered_objective(model, inputs):
+    """Keep native activations but replace the loss head with centered FP32 math."""
+    b = pack(**inputs)
+    hidden = model.activations(b.tokens, mask=b.attn_mask).astype(jnp.float32)
+    logits = hidden @ model.get_lm_head().astype(jnp.float32).T
+    labels = jnp.roll(b.tokens, -1, axis=1)
+    centered = logits - logits.max(axis=-1, keepdims=True)
+    mask = jnp.arange(logits.shape[-1]) == labels[..., None]
+    target = jnp.where(mask, centered, 0.0).sum(-1)
+    per_token = jnp.log(jnp.exp(centered).sum(-1)) - target
+    weights = b.loss_weight
+    total = weights.sum()
+    return (per_token * weights).sum() / jnp.where(total == 0, 1.0, total)
+
+
+def reference(model, inputs, control):
+    def compute(m):
+        cast = POLICY.cast_to_compute(m)
+        if control in ("unrolled", "both"):
+            layers = ExplicitLayers(tuple(cast.layers.unstacked()))
+            return eqx.tree_at(lambda x: x.layers, cast, layers)
+        return cast
+
     def loss_fn(m):
-        return objective(POLICY.cast_to_compute(m), inputs)
+        fn = centered_objective if control in ("centered", "both") else objective
+        return fn(compute(m), inputs)
 
     loss, dm = eqx.filter_value_and_grad(loss_fn)(model)
     b = pack(**inputs)
-    logits = POLICY.cast_to_compute(model).logits(b.tokens, mask=b.attn_mask)
+    logits = compute(model).logits(b.tokens, mask=b.attn_mask)
     return {
         "loss": loss,
         "logits": logits,
@@ -43,8 +77,8 @@ def flattened_grads(tensors):
     )
 
 
-def check(name: str, strict: bool, start: int, count: int) -> None:
-    label = f"{name}/{'strict' if strict else 'default'}"
+def check(name: str, strict: bool, start: int, count: int, control: str) -> None:
+    label = f"{control}/{name}/{'strict' if strict else 'default'}"
     fn = jit(name, strict=strict)
     oracle = eqx.filter_jit(reference, compiler_options=STRICT if strict else {})
     metrics = {k: Errors() for k in ("loss", "logits", "mask", "grad")}
@@ -54,7 +88,7 @@ def check(name: str, strict: bool, start: int, count: int) -> None:
     for seed in range(start, start + count):
         model = build(seed, 2, upcast_attn=name == "llama-upcast")
         b = batch(seed + 300)
-        expected = oracle(model, b)
+        expected = oracle(model, b, control)
         got = fn(model.to_state_dict() | b)
         if expected.keys() != got.keys():
             raise KeyError(expected.keys() ^ got.keys())
@@ -90,10 +124,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=int, default=100)
     parser.add_argument("--count", type=int, default=32)
+    parser.add_argument(
+        "--reference",
+        choices=("native", "unrolled", "centered", "both"),
+        default="native",
+        help="Native Levanter by default. Other settings modify the reference only for diagnosis.",
+    )
     args = parser.parse_args()
     if args.count < 1:
         parser.error("count must be positive")
     with jax.set_mesh(cpu_mesh()), jax.default_matmul_precision("highest"):
         for name in ("llama-bf16", "llama-upcast"):
             for strict in (True, False):
-                check(name, strict, args.start, args.count)
+                check(name, strict, args.start, args.count, args.reference)
