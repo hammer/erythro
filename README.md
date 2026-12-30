@@ -1,15 +1,18 @@
 # Erythro
 
-Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It implements a small set of JAX-style transformations and uses them to train a two-layer [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter) decoder on CPU. The graph, derivatives, batching, loop and sharding annotations come from Blood. A Python host hands the generated [StableHLO](https://openxla.org/stablehlo/spec) program to XLA.
+Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It implements a small set of JAX-style transformations and uses them to train a two-layer [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter) decoder on CPU. It can also run the dense Marin Belay training step on eight H100s with synthetic data. The graph, derivatives, batching, loop and sharding annotations come from Blood. A Python host hands the generated [StableHLO](https://openxla.org/stablehlo/spec) program to XLA.
 
 [blax](https://github.com/esshka/blax) inspired this project. Erythro started in an empty Blood package and shares no code or history with blax. [Marin logbook #230](https://github.com/marin-community/marin-logbooks/issues/230) tracks both experiments.
 
-**Start with the [results](RESULTS.md) or [reproduce the comparisons](REPRODUCE.md).** The FP32 decoder matched Levanter within tolerance on one and four logical CPU devices. In mixed precision, checking only the forward pass would have missed errors in the backward pass. [Training on changing batches](trajectory.py) shows how those differences affect AdamW updates.
+**[Run Belay and time an edit](BELAY.md)** or read the [GPU experiments](https://github.com/hammer/erythro/issues/1#issuecomment-8237555073). The paired benchmark uses the same parameters and batches for Blood and Marin’s Grug JAX step. Validation on the release training stream and Paloma remains open.
+
+For the earlier CPU experiments, read the [results](RESULTS.md) or [reproduce the comparisons](REPRODUCE.md). The FP32 decoder matched Levanter within tolerance on one and four logical CPU devices. In mixed precision, checking only the forward pass would have missed errors in the backward pass. [Training on changing batches](trajectory.py) shows how those differences affect AdamW updates.
 
 ## From arrays to a training step
 
 | Example | What it exercises |
 | --- | --- |
+| [Belay vanilla-d512](training.blood) | Normalized queries and keys, z-loss, batched target gather, scheduled AdamW, state donation and optional gradient accumulation on a named mesh |
 | [Packed Llama](llama.blood) | Token embedding, rotary positions, grouped or multi-head attention, RMS normalization, gated MLP, document boundaries, weighted next-token loss and every parameter gradient |
 | [AdamW loop](scan.blood) | Carry weights, moments and a step counter through a compiled loop. Disable individual updates at runtime. |
 | [Partitioned decoder](sharding.blood) | Describe input and output layouts over two data shards and two model shards. XLA partitions the program. |
@@ -68,10 +71,10 @@ print(f({"x": x, "v": np.ones_like(x)})["hvp"])
 | [Batching](program.blood) | `vmap` maps every operand over the same new leading axis. Maps nest. Row gather/scatter return an explicit map error. |
 | [Lowering](stablehlo.blood) and [scan](scan.blood) | Emit StableHLO. A stateful step can fold over time-major inputs in a compiled loop. A runtime flag skips each disabled step, including its optimizer update. |
 | [Sharding](sharding.blood) | Explicit Shardy layouts on the module boundary. The [mesh runner](mesh.py) executes the partitions and checks local replicas. |
-| [Host](host.py) | Python checks the named buffers, uses JAX for CPU discovery and transfer, and passes the emitted MLIR directly to jaxlib. Reuse the returned executable. |
+| [Host](host.py) | Python checks the named buffers, uses JAX for local device discovery and transfer, and passes the emitted MLIR directly to jaxlib. Reuse the returned executable. |
 
 ## Scope
 
 The [0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) includes changes to type checking of chained methods and a faster path in `std.f32.pow`, used for attention scaling. The implementation uses Blood's typed effects, exhaustive matching, derived JSON codecs and seeded property tests. Blood is pre-alpha. Textual StableHLO and the jaxlib client are version-sensitive.
 
-Shapes are static and nonempty. Token IDs must be in range. Weights come from the caller. Run the CLI and host only on trusted inputs. The examples run on one Linux machine with one or four logical CPU devices. General Python tracing, arbitrary pytrees, native device management, accelerator kernels, random key generation, checkpoint storage, inter-device expert dispatch and differentiation through the lowered loop remain open. Keep using JAX for production training.
+Shapes are static and nonempty. Token IDs must be in range. Weights come from the caller. Run the CLI and host only on trusted inputs. The examples run in one process on one Linux machine. The Belay harness uses Grug to initialize weights and supports local paired checkpoints. General Python tracing, arbitrary pytrees, native device management, specialized GPU kernels in the Blood path, random key generation, distributed checkpoint storage, inter-device expert dispatch and differentiation through the lowered loop remain open. Keep using JAX for production training.

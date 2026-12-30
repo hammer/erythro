@@ -1,0 +1,107 @@
+# Measure one Belay edit
+
+The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Erythro emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
+
+The [eight-H100 measurements](https://github.com/hammer/erythro/issues/1#issuecomment-8237555073) use synthetic inputs. Erythro finishes the full 720-step schedule. JAX currently wins on sustained throughput. An official comparison needs the same training stream and a held-out Paloma evaluation for both models.
+
+## Install
+
+Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run from the Erythro repository. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
+
+```sh
+git init -q ../marin-belay
+git -C ../marin-belay fetch --depth=1 https://github.com/marin-community/marin.git 1cc084d40a63918dadf813c4db8e530d4309bbd5
+git -C ../marin-belay checkout --detach FETCH_HEAD
+export BELAY="$(realpath ../marin-belay)"
+export PYTHONPATH="$BELAY:$(printf '%s:' "$BELAY"/lib/*/src)"
+blood check && blood lint && blood test && blood test --engine native
+blood build --release
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r belay-requirements.txt
+```
+
+### Check the harness on CPU
+
+```sh
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python -m unittest test_core test_runtime
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python belay.py \
+  --tiny --compute fp32 --batch 16 --microbatches 2 --steps 8 --first jax --edit 1.125
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py
+```
+
+The [integration check](check_belay.py) builds a temporary tokenizer, training cache and two validation splits. It compares every checkpoint array after an uninterrupted run and a restart, then checks the two implementations’ macro loss and bits per byte. The local loader needs working process communication. Logical devices only test the partitioning and arithmetic.
+
+### Set up one H100 host
+
+The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11.1 CUDA 13 wheels and the pinned Marin Python source. This differs from Marin’s cluster image and custom PJRT build. These additional packages reproduce the kernel versions used here. One historical dependency, `apache-tvm-ffi==0.1.14`, was yanked from PyPI. Review it before using that environment. Check FA4 initialization again if changing versions.
+
+```sh
+uv pip install --python .venv/bin/python -r belay-requirements.txt \
+  'jax[cuda13]==0.11.1' 'flash-attn-4[cu13]==4.0.0b28' \
+  'nvidia-cutlass-dsl[cu13]==4.6.2' 'quack-kernels==0.6.4' 'apache-tvm-ffi==0.1.14'
+export JAX_PLATFORMS=cuda
+export XLA_PYTHON_CLIENT_PREALLOCATE=true XLA_CLIENT_MEM_FRACTION=0.90
+```
+
+Use a dedicated machine. The driver uses every visible local GPU in a single process. The preallocation setting allowed the paired run to fit on 80 GB H100s. Confirm the first JSON record names eight GPUs, BF16, width 512, six layers, four query heads, two KV heads and vocabulary 16,384. One H100 with `--batch 16` is useful for debugging the per-device shape. It changes global batch size and removes the distributed collectives.
+
+## Compare the paths
+
+Run one command at a time. The first pair below tests four distinct edits per process in reverse order, swapping which implementation compiles first. Each edit starts training from the same seed. The next pair measures a whole synthetic schedule with two different JAX attention backends. Each output checkpoint needs about 0.86 GB.
+
+```sh
+run_belay() {
+    .venv/bin/python belay.py --batch 128 --length 4096 --attention gpu_fa4_cute "$@"
+}
+run_belay --fresh --steps 8 --first jax \
+  --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
+run_belay --fresh --steps 8 --first erythro \
+  --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
+run_belay --fresh --first jax --steps 720 --save paired.npz
+.venv/bin/python belay.py --batch 128 --length 4096 --attention reference \
+  --fresh --first jax --steps 720 --save control.npz
+.venv/bin/python compare_belay.py paired.npz control.npz
+```
+
+Synthetic inputs have a repeated ID at the start of each row and an EOS boundary in the middle. `--fresh` samples new token IDs for each step. Omitting both `--fresh` and `--train-cache` cycles four batches and can lead to memorization. Neither stream measures language modeling quality.
+
+### Read the JSON records
+
+- `lower` and `compile` are seconds. The Erythro frontend includes starting the compiled Blood program. The JAX frontend includes tracing and any required kernel setup. `through_two` adds both times and two synchronized updates. The first scheduled learning rate is zero, so the second update is the first to change weights. These timings exclude imports, initial state creation, rebuilding Blood after source edits, data transfer, validation and checkpoint I/O.
+- `median_ms`, `p10_ms` and `p90_ms` cover synchronized updates after five warmups by default. `step_time_total` includes warmups. The two paths alternate who goes first. The driver waits for both inputs before starting the timers. `memory.bytes` is the XLA estimate per device after accounting for donated buffers.
+- `mfu_percent_at_median` uses [Grug’s architecture-based FLOP count](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/model.py#L2338-L2392), three times forward FLOPs for training and Fray’s device peak. It is a model FLOP utilization estimate at the median step. The learning rate uses the launcher’s separate compute-matching formula. `--wandb-offline DIR` writes per-step rates and sampled losses locally after timing.
+- The loss printed at `index` uses incoming weights and includes z-loss. Parameter and moment differences compare outgoing states. `relative_l2` divides the error norm by the corresponding JAX state norm. Use [the comparison tool](compare_belay.py) to measure both JAX-to-JAX and Erythro-to-Erythro drift. It checks the saved step and permits only the attention choice to differ in the recorded recipe. Repeat identical processes before attributing long-run divergence to a particular change.
+
+### Diagnose an update
+
+```sh
+run_belay --fresh --first jax --replay --profile trace-fp32
+.venv/bin/python belay_profile.py trace-fp32
+run_belay --fresh --first jax --replay --head-backward compute --profile trace-bf16
+.venv/bin/python belay_profile.py trace-bf16
+```
+
+`--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32.
+
+`--profile` captures two additional updates per implementation on the last batch after saving the measured state. The reader shows GPU 0 stream intervals and the largest summed kernel durations. The union counts concurrent work once. Summed kernel times can overlap. Use trace names as leads and confirm bottlenecks with controlled changes.
+
+## Check data loading and validation
+
+Build a local random fixture with its own toy tokenizer to exercise the 16,384-entry vocabulary and full length. The generated data is intended for short runs only. Each validation root contains a `validation` subdirectory. A checkpoint stores both states in one new NPZ file. Resume requires the same recipe, seed and cache paths. `--steps` counts additional updates up to 720 total. Keep checkpoints and traces private. Paths can identify local datasets.
+
+```sh
+.venv/bin/python check_belay.py --write-d512-fixture toy-cache
+run_fixture() {
+    run_belay --tokenizer "$PWD/toy-cache/tokenizer" --train-cache "$PWD/toy-cache/train" \
+      --eval-cache "toy/a=$PWD/toy-cache/a" --eval-cache "toy/b=$PWD/toy-cache/b" "$@"
+}
+run_fixture --steps 8 --save eight.npz
+run_fixture --resume eight.npz --steps 2 --warmup 1 --save ten.npz
+```
+
+### What would qualify as a Belay comparison?
+
+1. Run where the approved data lives. Use [the release’s document-shuffled `v16384_shuf` training cache](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L145-L154) and `hero-bpe-v16384`. Check cache provenance, tokenizer metadata and the first examples against Grug. Keep one microbatch for the primary comparison. `--microbatches N` averages microbatch means, which can change the objective with unequal loss weights.
+2. Supply `--train-cache PATH` and a separate `--eval-cache paloma/SUBSET=ROOT` for **every** [Paloma split](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/datasets/paloma.py#L25-L45) from the `2026.09.17` detokenized release. The driver checks that each requested tag loads. A partial list still yields a partial macro average. Verify all 16 splits independently.
+3. Run `--steps 720` and compare final `eval/paloma/macro_loss` and `eval/paloma/macro_bpb` across paired seeds. [Both parameter sets use Grug’s evaluator](belay_state.py) at compute precision with no training z-loss. Repeating native Grug runs establishes the variation to compare against. Report subdomain changes and runtime together.
+4. Separately time the complete researcher workflow, including builds, startup, loading, checkpoints and evaluation. Measure sustained asynchronous training separately. This driver deliberately synchronizes each update to compare the two implementations.
