@@ -441,6 +441,13 @@ def benchmark(options, mesh):
             )
         else:
             blood, compile_time[name] = compile_erythro(config, runtime)
+    probes = {}
+    if options.replay:
+        probes[options.head_backward] = blood
+    if options.replay == "heads":
+        other = "compute" if options.head_backward == "fp32" else "fp32"
+        blob = emit("train", json.dumps(config | {"head_backward": other}))
+        probes[other] = compile_artifact(blob, runtime=runtime)
     ports = {p.name: i for i, p in enumerate(blood.inputs)}
     slots = [
         (ports[p.name], i) for i, p in enumerate(blood.outputs) if p.name in weights
@@ -459,7 +466,7 @@ def benchmark(options, mesh):
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
         sample = i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0
-        if sample and options.replay:
+        if sample and probes:
             before = {k: v.copy() for k, v in unpack(tree.unflatten(arrays)).items()}
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
@@ -493,8 +500,8 @@ def benchmark(options, mesh):
                 "lr": lr,
             }
             reference = unpack(ref_state)
-            if options.replay:
-                replay = blood(
+            for head, probe in probes.items():
+                replay = probe(
                     {k: v.copy() for k, v in before.items()}
                     | batch_inputs(batch, options.microbatches)
                 )
@@ -503,6 +510,7 @@ def benchmark(options, mesh):
                 )
                 report(
                     replay_index=offset + i,
+                    replay_head=head,
                     replay_loss=float(replay["loss"]),
                     target_loss=loss_jax,
                     **one,
@@ -598,8 +606,10 @@ def main():
     )
     parser.add_argument(
         "--replay",
-        action="store_true",
-        help="also replay sampled steps from the identical incoming JAX state",
+        nargs="?",
+        const="current",
+        choices=("current", "heads"),
+        help="replay sampled JAX states with the selected head or both backward precisions",
     )
     parser.add_argument("--head-backward", choices=["fp32", "compute"], default="fp32")
     parser.add_argument(
@@ -655,6 +665,8 @@ def main():
     changes = [options.qk_mult, *options.edit]
     if not np.isfinite(changes).all() or len(set(changes)) != len(changes):
         parser.error("query multipliers must be finite and distinct")
+    if options.replay == "heads" and options.compute != "bf16":
+        parser.error("both head precisions require BF16 compute")
     if jax.process_count() != 1:
         parser.error("the paired benchmark needs a single process")
     with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):

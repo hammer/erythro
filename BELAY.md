@@ -33,12 +33,12 @@ The [integration check](check_belay.py) builds a temporary tokenizer, training c
 
 ### Set up one H100 host
 
-The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11.1 CUDA 13 wheels and the pinned Marin Python source. This differs from Marin’s cluster image and custom PJRT build. These additional packages reproduce the kernel versions used here. One historical dependency, `apache-tvm-ffi==0.1.14`, was yanked from PyPI. Review it before using that environment. Check FA4 initialization again if changing versions.
+The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11.1 CUDA 13 wheels and the pinned Marin Python source. This differs from Marin’s cluster image and custom PJRT build. The FA4 and CUTLASS versions matter for kernel initialization. The first benchmarks used [`apache-tvm-ffi` 0.1.14](https://pypi.org/project/apache-tvm-ffi/0.1.14/), which its maintainers withdrew. The clean installation below uses 0.1.16. Check FA4 initialization again if changing versions.
 
 ```sh
 uv pip install --python .venv/bin/python -r belay-requirements.txt \
   'jax[cuda13]==0.11.1' 'flash-attn-4[cu13]==4.0.0b28' \
-  'nvidia-cutlass-dsl[cu13]==4.6.2' 'quack-kernels==0.6.4' 'apache-tvm-ffi==0.1.14'
+  'nvidia-cutlass-dsl[cu13]==4.6.2' 'quack-kernels==0.6.4' 'apache-tvm-ffi==0.1.16'
 export JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=true XLA_CLIENT_MEM_FRACTION=0.90
 ```
@@ -74,16 +74,19 @@ Synthetic inputs have a repeated ID at the start of each row and an EOS boundary
 - `mfu_percent_at_median` uses [Grug’s architecture-based FLOP count](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/model.py#L2338-L2392), three times forward FLOPs for training and Fray’s device peak. It is a model FLOP utilization estimate at the median step. The learning rate uses the launcher’s separate compute-matching formula. `--wandb-offline DIR` writes per-step rates and sampled losses locally after timing.
 - The loss printed at `index` uses incoming weights and includes z-loss. Parameter and moment differences compare outgoing states. `relative_l2` divides the error norm by the corresponding JAX state norm. Use [the comparison tool](compare_belay.py) to measure both JAX-to-JAX and Erythro-to-Erythro drift. It checks the saved step and permits only the attention choice to differ in the recorded recipe. Repeat identical processes before attributing long-run divergence to a particular change.
 
+To inspect the memory effect of gradient accumulation without running updates, use `run_belay --compile-only --microbatches 4`. Repeat with one, two or eight microbatches in separate processes. This only compiles Erythro. It cannot predict allocation failures caused by other users of the device heap.
+
 ### Diagnose an update
 
 ```sh
+XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async run_belay --fresh --first jax --replay heads
 run_belay --fresh --first jax --replay --profile trace-fp32
 .venv/bin/python belay_profile.py trace-fp32
 run_belay --fresh --first jax --replay --head-backward compute --profile trace-bf16
 .venv/bin/python belay_profile.py trace-bf16
 ```
 
-`--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32.
+`--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
 
 `--profile` captures two additional updates per implementation on the last batch after saving the measured state. The reader shows GPU 0 stream intervals and the largest summed kernel durations. The union counts concurrent work once. Summed kernel times can overlap. Use trace names as leads and confirm bottlenecks with controlled changes.
 
@@ -93,6 +96,7 @@ Build a local random fixture with its own toy tokenizer to exercise the 16,384-e
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python check_belay.py --write-d512-fixture toy-cache
+export XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async
 run_fixture() {
     run_belay --tokenizer "$PWD/toy-cache/tokenizer" --train-cache "$PWD/toy-cache/train" \
       --eval-cache "toy/a=$PWD/toy-cache/a" --eval-cache "toy/b=$PWD/toy-cache/b" "$@"
@@ -101,9 +105,13 @@ run_fixture --steps 8 --save eight.npz
 run_fixture --resume eight.npz --steps 2 --warmup 1 --save ten.npz
 ```
 
+On the eight-H100 test host, the default allocator failed to find a 41.5 GiB temporary buffer on the second cache-backed update. Selecting `cuda_async` allowed the unsplit fixture to complete. The allocator is a process-level setting. Keep it fixed between implementations and record it with results. The long synthetic timing runs used the default allocator.
+
+A second option is to pass `--microbatches 4` on both the save and resume commands. This reduced Erythro’s compiler estimate to 10.6 GiB per GPU on this shape. The compiled loop averages four microbatch means before clipping and applying AdamW. Use a new checkpoint filename for each experiment.
+
 ### What would qualify as a Belay comparison?
 
-1. Run where the approved data lives. Use [the release’s document-shuffled `v16384_shuf` training cache](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L145-L154) and `hero-bpe-v16384`. Check cache provenance, tokenizer metadata and the first examples against Grug. Keep one microbatch for the primary comparison. `--microbatches N` averages microbatch means, which can change the objective with unequal loss weights.
+1. Run where the approved data lives. Use [the release’s document-shuffled `v16384_shuf` training cache](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L145-L154) and `hero-bpe-v16384`. Check cache provenance, tokenizer metadata and the first examples against Grug. Keep one microbatch for the primary comparison. Averaging microbatch means can change the objective with unequal loss weights.
 2. Supply `--train-cache PATH` and a separate `--eval-cache paloma/SUBSET=ROOT` for **every** [Paloma split](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/datasets/paloma.py#L25-L45) from the `2026.09.17` detokenized release. The driver checks that each requested tag loads. A partial list still yields a partial macro average. Verify all 16 splits independently.
 3. Run `--steps 720` and compare final `eval/paloma/macro_loss` and `eval/paloma/macro_bpb` across paired seeds. [Both parameter sets use Grug’s evaluator](belay_state.py) at compute precision with no training z-loss. Repeating native Grug runs establishes the variation to compare against. Report subdomain changes and runtime together.
 4. Separately time the complete researcher workflow, including builds, startup, loading, checkpoints and evaluation. Measure sustained asynchronous training separately. This driver deliberately synchronizes each update to compare the two implementations.
