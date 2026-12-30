@@ -86,3 +86,81 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(head), 1)
         self.assertIn("bf16>) -> tensor<2x8x32xf32>", head[0])
         self.assertTrue(all("precision = [HIGH, HIGH]" in op for op in dots))
+
+    def test_accumulate_before_clipping(self):
+        cfg = dict(compute="fp32", optimizer=dict(clip=0.1))
+        fused = jit("train", json.dumps(cfg))
+        split = jit("train", json.dumps(cfg | {"microbatches": 2}))
+        feed = sample(fused)
+        feed["weights"][:, -1] = 0
+        feed["step"] = np.array(7, np.float32)
+        expected = fused(feed)
+        self.assertGreater(float(expected["grad_norm"]), 0.1)
+        grouped = {
+            k: v.reshape(2, 1, -1) if k in ("tokens", "segments", "weights") else v
+            for k, v in feed.items()
+        }
+        actual = split(grouped)
+        for key, value in expected.items():
+            np.testing.assert_allclose(
+                actual[key], value, rtol=2e-5, atol=2e-6, equal_nan=False, err_msg=key
+            )
+
+        # Grug averages per-microbatch means. Scaling a single slice's token
+        # weights preserves that slice's mean and changes the unsplit objective.
+        grouped["weights"] = grouped["weights"].copy()
+        grouped["weights"][0] *= 0.25
+        weighted = split(grouped)
+        np.testing.assert_allclose(weighted["loss"], actual["loss"], atol=1e-6)
+        np.testing.assert_allclose(
+            weighted["grad_norm"], actual["grad_norm"], atol=1e-6
+        )
+        feed["weights"] = grouped["weights"].reshape(2, -1)
+        self.assertGreater(abs(float(fused(feed)["loss"] - weighted["loss"])), 1e-4)
+
+    def test_vanilla_loss_crosses_a_segment_boundary(self):
+        model = dict(
+            batch=1, length=4, vocab=4, width=4, hidden=4, layers=1, heads=1, kv_heads=1
+        )
+        fn = jit("train", json.dumps(dict(model=model, compute="fp32", z_loss=0.02)))
+        feed = {p.name: np.zeros(p.shape, np.float32) for p in fn.inputs}
+        for key in feed:
+            if "norm" in key and not key.startswith(("mu/", "nu/")):
+                feed[key].fill(1.0)
+        feed["model.embed_tokens.weight"] = np.eye(4, dtype=np.float32)
+        feed["lm_head.weight"] = np.eye(4, dtype=np.float32)
+        feed["tokens"] = np.array([[0, 1, 1, 3]], np.int32)
+        feed["segments"] = np.array([[0, 0, 1, 1]], np.int32)
+        feed["weights"] = np.array([[0, 1, 0, 0]], np.float32)
+        result = fn(feed)
+        value = 1.0
+        for _ in range(2):
+            value /= np.sqrt(value * value / 4 + 1e-5)
+        log_z = np.log(np.exp(value) + 3)
+        np.testing.assert_allclose(
+            result["loss"], log_z - value + 0.02 * log_z**2, atol=1e-6
+        )
+        np.testing.assert_array_equal(result["lm_head.weight"], feed["lm_head.weight"])
+        self.assertGreater(float(np.linalg.norm(result["mu/lm_head.weight"])), 0)
+
+    def test_cosine_and_decay_mask(self):
+        fn = jit("train", '{"compute":"fp32"}')
+        feed = sample(fn)
+        feed["weights"].fill(0)
+        peak = 0.002287682214301563
+        for index in (0, 1, 7, 360, 719, 720):
+            feed["step"] = np.array(index, np.float32)
+            result = fn(feed)
+            scale = (
+                index / 7
+                if index < 7
+                else 0.1 + 0.45 * (1 + np.cos(np.pi * (index - 7) / 713))
+            )
+            np.testing.assert_allclose(result["lr"], peak * scale, rtol=1e-6)
+            np.testing.assert_array_equal(
+                result["model.norm.weight"], feed["model.norm.weight"]
+            )
+            name = "model.embed_tokens.weight"
+            np.testing.assert_allclose(
+                result[name], feed[name] * (1 - 0.1 * peak * scale), rtol=2e-7
+            )

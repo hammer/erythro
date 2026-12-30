@@ -69,6 +69,7 @@ class Executable:
     mesh: Mesh | None
     input_layouts: tuple
     output_layouts: tuple
+    handlers: tuple
 
     def place(self, feed):
         """Check a named feed once and return buffers in executable order."""
@@ -91,15 +92,7 @@ class Executable:
         """Dispatch resident arrays. Donated inputs must be replaced by the returned state."""
         if self.mesh is None:
             return self.compiled.execute(args)
-        pieces = self.compiled.execute_sharded(
-            args
-        ).disassemble_into_single_device_arrays()
-        return [
-            jax.make_array_from_single_device_arrays(tuple(port.shape), layout, shards)
-            for port, layout, shards in zip(
-                self.outputs, self.output_layouts, pieces, strict=True
-            )
-        ]
+        return self.compiled.execute_sharded(args).consume_with_handlers(self.handlers)
 
     def __call__(
         self, feed: Mapping[str, jax.Array | np.ndarray]
@@ -155,6 +148,25 @@ def compile_artifact(
             return jax.sharding.SingleDeviceSharding(device)
         return NamedSharding(mesh, PartitionSpec(*(a or None for a in port.axes)))
 
+    output_layouts = tuple(map(layout, outputs))
+    # Precompute global result handlers once. Reassembling every leaf from
+    # individual device shards in Python stalls the next dispatch.
+    handlers = (
+        tuple(
+            xla_client.array_result_handler(
+                jax.core.ShapedArray(
+                    tuple(port.shape),
+                    np.dtype(DTYPES[port.dtype]),
+                    sharding=NamedSharding(mesh.abstract_mesh, target.spec),
+                ),
+                target,
+                committed=True,
+            )
+            for port, target in zip(outputs, output_layouts, strict=True)
+        )
+        if mesh is not None
+        else ()
+    )
     return Executable(
         inputs,
         outputs,
@@ -162,7 +174,8 @@ def compile_artifact(
         compiled,
         mesh,
         tuple(map(layout, inputs)),
-        tuple(map(layout, outputs)),
+        output_layouts,
+        handlers,
     )
 
 

@@ -134,6 +134,7 @@ priv fn port(name: str, eq: Equation) -> Port {
 }
 
 priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artifact {
+    let slices = ""
     let inputs: Vec<Port> = []
     let outputs: Vec<Port> = []
     let args: Vec<str> = []
@@ -145,6 +146,14 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
         types.push(mlir_type(eq))
         if eq.op is .Input(name) {
             let arg = port(name, eq)
+            let symbol = "%v$i"
+            if p.accumulation is .Some(fold) {
+                if name is "tokens" | "segments" | "weights" {
+                    symbol = "%arg$i"
+                    arg.shape = prepend(fold.count, eq.shape)
+                    slice_row(mut slices, i, port(name, eq), arg, "%v$i")
+                }
+            }
             let attrs = if layout is .Some(mesh) { annotate(mut arg, mesh.inputs, mesh) } else { "" }
             if p.donate {
                 for j in 0..p.outputs.len() {
@@ -162,8 +171,8 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
                 }
             }
             if !attrs.is_empty() { attrs = " {$attrs}" }
+            args.push("$symbol: ${port_type(arg)}$attrs")
             inputs.push(move arg)
-            args.push("%v$i: ${types[i]}$attrs")
         }
     }
     for out in p.outputs {
@@ -180,7 +189,12 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
     let mlir = "  func.func $signature_name($signature) -> ($results) {\n"
-    for i in 0..p.equations.len() {
+    let start: u64 = 0
+    if p.accumulation is .Some(fold) {
+        accumulate_batches(mut mlir, p, fold, types, slices)
+        start = fold.end
+    }
+    for i in start..p.equations.len() {
         if p.equations[i].op is .Input(_) { continue }
         mlir.push("    ${instruction(p, i, types)}\n")
     }

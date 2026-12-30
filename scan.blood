@@ -7,7 +7,7 @@ priv fn port_type(port: Port) -> str {
     ty
 }
 
-priv fn slice_row(mut s: str, i: u64, original: Port, stacked: Port) {
+priv fn slice_row(mut s: str, i: u64, original: Port, stacked: Port, output: str) {
     let indices = "%index"
     let types = "tensor<i32>"
     for _ in original.shape {
@@ -17,7 +17,7 @@ priv fn slice_row(mut s: str, i: u64, original: Port, stacked: Port) {
     let slice = port_type(Port { name: "", dtype: original.dtype.clone(), shape: prepend(1, original.shape) })
     let sizes = prepend(1, original.shape)
     s.push("      %slice$i = stablehlo.dynamic_slice %arg$i, $indices, sizes = $sizes : (${port_type(stacked)}, $types) -> $slice\n")
-    s.push("      %row$i = stablehlo.reshape %slice$i : ($slice) -> ${port_type(original)}\n")
+    s.push("      $output = stablehlo.reshape %slice$i : ($slice) -> ${port_type(original)}\n")
 }
 
 priv fn components(name: str, count: u64, start: u64) -> str {
@@ -59,7 +59,7 @@ pub fn Program.scan(p: Program, steps: u64) -> Artifact {
             arguments.push("%s$j")
         } else {
             wire.shape = prepend(steps, param.shape)
-            slice_row(mut slices, i, param, wire)
+            slice_row(mut slices, i, param, wire, "%row$i")
             arguments.push("%row$i")
         }
         signature.push("%arg$i: ${port_type(wire)}")
@@ -87,4 +87,44 @@ pub fn Program.scan(p: Program, steps: u64) -> Artifact {
     s.push("      stablehlo.return %next, ${components("%chosen", count, 0)} : tensor<i32>, $results\n    }\n")
     s.push("    return ${components("%loop", count + 1, 1)} : $results\n  }\n}\n")
     Artifact { inputs, outputs: body.outputs, mlir: s }
+}
+
+/// The forward and reverse pass appear once in the loop. Sum unscaled FP32
+/// gradients, then average before clipping and applying a single AdamW step.
+priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Vec<str>, slices: str) {
+    assert fold.count > 1 && fold.count <= 2147483647
+    let init: Vec<str> = []
+    let results: Vec<str> = []
+    let returns: Vec<str> = []
+    for x in fold.sums {
+        let i = x.id
+        assert p.equations[i].dtype is .F32 && i < fold.end
+        s.push("    %mb_init$i = stablehlo.constant dense<0.0> : ${types[i]}\n")
+        init.push("%mb_sum$i = %mb_init$i")
+        results.push(types[i].clone())
+        returns.push("%mb_add$i")
+    }
+    let result = std.text.join(results, ", ")
+    let count = fold.sums.len() + 1
+    s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
+    s.push("    %limit = stablehlo.constant dense<${fold.count}> : tensor<i32>\n")
+    s.push("    %loop:$count = stablehlo.while(%index = %zero, ${std.text.join(init, ", ")}) : tensor<i32>, $result\n")
+    s.push("    cond {\n      %more = stablehlo.compare LT, %index, %limit, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n")
+    s.push("      stablehlo.return %more : tensor<i1>\n    } do {\n")
+    s.push("      %one = stablehlo.constant dense<1> : tensor<i32>\n      %next = stablehlo.add %index, %one : tensor<i32>\n")
+    s.push(slices)
+    for i in 0..fold.end {
+        if p.equations[i].op is .Input(_) { continue }
+        s.push("      ${instruction(p, i, types)}\n")
+    }
+    for x in fold.sums {
+        let i = x.id
+        s.push("      %mb_add$i = stablehlo.add %mb_sum$i, %v$i : ${types[i]}\n")
+    }
+    s.push("      stablehlo.return %next, ${std.text.join(returns, ", ")} : tensor<i32>, $result\n    }\n")
+    for j in 0..fold.sums.len() {
+        let i = fold.sums[j].id
+        s.push("    %mb_count$i = stablehlo.constant dense<${fold.count}.0> : ${types[i]}\n")
+        s.push("    %v$i = stablehlo.divide %loop#${j + 1}, %mb_count$i : ${types[i]}\n")
+    }
 }

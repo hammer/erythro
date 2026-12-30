@@ -8,6 +8,7 @@ pub struct Training {
     compute: str = "bf16"
     precision: str = "DEFAULT"
     donate: bool = false
+    microbatches: u64 = 1
     qk_mult: f32 = 1.0
     z_loss: f32 = 1.0e-4
     optimizer: Adam = Adam {}
@@ -17,7 +18,10 @@ pub struct Training {
 }
 
 priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
-    if name is "tokens" | "weights" | "segments" { return [c.batch_axis.clone(), ""] }
+    if name is "tokens" | "weights" | "segments" {
+        if c.microbatches > 1 { return ["", c.batch_axis.clone(), ""] }
+        return [c.batch_axis.clone(), ""]
+    }
     if rank == 0 { return [] }
     if rank == 1 { return [""] }
     assert rank == 2
@@ -49,7 +53,9 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     assert c.compute is "bf16" | "fp32"
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
     assert c.z_loss >= 0.0
-    let p = m.vanilla(compute, c.qk_mult, c.z_loss, c.optimizer)
+    assert c.microbatches > 0 && m.batch % c.microbatches == 0
+    m.batch = m.batch / c.microbatches
+    let p = m.vanilla(compute, c.qk_mult, c.z_loss, c.optimizer, c.microbatches)
     p.donate = c.donate
     p.precision = c.precision.clone()
     if c.axes.is_empty() {

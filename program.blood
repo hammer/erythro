@@ -6,7 +6,15 @@ pub fn Tensor.named(x: Tensor, name: str) -> Output {
     Output { name: name.clone(), value: x }
 }
 
+/// Average a traced prefix over equal slices before running the optimizer.
+priv struct Accumulation {
+    count: u64
+    end: u64
+    sums: Vec<Tensor>
+}
+
 pub struct Program {
+    priv accumulation: Option<Accumulation> = .None
     priv equations: Vec<Equation>
     priv outputs: Vec<Output>
     precision: str = "HIGHEST"
@@ -47,7 +55,7 @@ pub enum MapError { IndexedRows }
 /// Add one leading mapped dimension to every argument and result.
 /// All constants become splats. A dot contracts the same two trailing matrices.
 pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
-    assert size > 0
+    assert size > 0 && p.accumulation is .None
     let tape: Vec<Equation> = []
     for eq in p.equations {
         let op: Primitive = match eq.op {

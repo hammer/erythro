@@ -222,6 +222,14 @@ pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
     with_loss(train(c, precision, .Llama, 0.0), llama_optimizer())
 }
 
-pub fn Llama.vanilla(c: Llama, precision: Precision, mult: f32, z_loss: f32, a: Adam) -> Program needs { Trace } {
-    with_loss(train(c, precision, .Vanilla(mult), z_loss), a)
+pub fn Llama.vanilla(c: Llama, precision: Precision, mult: f32, z_loss: f32, a: Adam, count: u64) -> Program needs { Trace } {
+    let run = train(c, precision, .Vanilla(mult), z_loss)
+    let end = Trace.len()
+    let p = with_loss(run, a)
+    if count > 1 {
+        let sums = run.grads.clone()
+        sums.push(run.loss)
+        p.accumulation = .Some(Accumulation { count, end, sums })
+    }
+    p
 }
