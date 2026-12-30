@@ -64,6 +64,14 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             "${opname(op)} %v${x.id} : $suffix"
         }
         .Zip(op, x, y) => binary(op, x, y, types[x.id], types[y.id], result, p.equations[x.id])
+        .Sigmoid(x) => {
+            let s = "%neg$id = stablehlo.negate %v${x.id} : $result\n    "
+            s.push("%ex$id = stablehlo.exponential %neg$id : $result\n    ")
+            s.push("%one$id = stablehlo.constant dense<1.0> : $result\n    ")
+            s.push("%den$id = stablehlo.add %one$id, %ex$id : $result\n    ")
+            s.push("%v$id = stablehlo.divide %one$id, %den$id : $result")
+            return s
+        }
         .Normalize(x, z) => {
             let ty = types[z.id]
             let dims = axes(eq.shape.len() - 1)

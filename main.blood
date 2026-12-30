@@ -10,8 +10,10 @@ priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } 
         "attention" => attention_probe(.F32)
         "attention-bf16" => attention_probe(.BF16)
         "adam" => Llama {}.update()
-        "llama" => Llama {}.loss_and_grad()
-        "llama-mha" => Llama { kv_heads: 4 }.loss_and_grad()
+        "llama" => Llama {}.loss_and_grad(.Full)
+        "llama-bf16" => Llama {}.loss_and_grad(.Mixed)
+        "llama-upcast" => Llama {}.loss_and_grad(.MixedUpcast)
+        "llama-mha" => Llama { kv_heads: 4 }.loss_and_grad(.Full)
         "snowball" => snowball()
         "policy" => policy_probe()
         "margin" => margin_probe()
@@ -29,11 +31,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name == "mesh-embedding" {
             embedding_probe().partition(embedding_mesh())
         } else if name == "mesh-llama" {
-            let p = Llama {}.loss_and_grad()
+            let p = Llama {}.loss_and_grad(.Full)
             p.partition(llama_mesh(p))
         } else if name == "custom" {
             let config = std.json.decode<Llama>(std.sys.Env.arg(1) ?? "{}")?
-            config.loss_and_grad().lower()
+            config.loss_and_grad(.Full).lower()
         } else {
             example(name)?.lower()
         }

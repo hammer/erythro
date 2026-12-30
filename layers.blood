@@ -1,7 +1,8 @@
 namespace erythro
 
 pub fn Tensor.sigmoid(x: Tensor) -> Tensor needs { Trace } {
-    x.fill(1.0).div(x.neg().exp().shift(1.0))
+    assert x.is_float()
+    bind(.Sigmoid(x), x.shape(), x.dtype())
 }
 
 pub fn Tensor.silu(x: Tensor) -> Tensor needs { Trace } { x.mul(x.sigmoid()) }
@@ -60,7 +61,7 @@ pub fn causal_mask(segments: Tensor, window: u64) -> Tensor needs { Trace } {
 
 /// Keep query groups in the contraction. Explicitly repeating K/V can round
 /// each group's contribution to dK/dV before the contributions are summed.
-pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor needs { Trace } {
+pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, logits: DType) -> Tensor needs { Trace } {
     let shape = q.shape()
     let batch = shape[0]
     let seq = shape[1]
@@ -74,7 +75,7 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor needs 
     let query_axes = Dimensions { batch: [0, 2], reduce: [4] }
     let scores = contract(k, query, key_axes, query_axes).permute([0, 1, 4, 3, 2])
     let keep = mask.expand(scores.shape(), [0, 3, 4])
-    let weights = keep.choose(scores, scores.fill(-1.0e9)).cast(.F32).softmax().cast(v.dtype())
+    let weights = keep.choose(scores, scores.fill(-1.0e9)).cast(logits).softmax().cast(v.dtype())
     // b k h d, b h g q k -> b h d g q. Keep group before position in dV.
     let value_axes = Dimensions { batch: [0, 2], reduce: [1] }
     let weight_axes = Dimensions { batch: [0, 1], reduce: [4] }

@@ -23,7 +23,7 @@ def batch(seed: int) -> dict[str, np.ndarray]:
     return dict(tokens=tokens, segments=segments, weights=weights)
 
 
-def build(seed: int, kv: int):
+def build(seed: int, kv: int, *, upcast_attn: bool = False):
     cfg = NativeLlamaConfig(
         vocab_size=32,
         hidden_dim=16,
@@ -33,6 +33,7 @@ def build(seed: int, kv: int):
         num_kv_heads=kv,
         max_seq_len=8,
         gradient_checkpointing=False,
+        upcast_attn=upcast_attn,
     )
     return cfg.build(key=jax.random.key(seed))
 

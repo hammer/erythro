@@ -20,6 +20,7 @@ pub enum Primitive {
     Zip(Binary, Tensor, Tensor)
     Choose(Tensor, Tensor, Tensor)
     Contract(Tensor, Tensor, Dimensions, Dimensions)
+    Sigmoid(Tensor)
     Normalize(Tensor, Tensor)
     Broadcast(Tensor, Vec<u64>)
     Permute(Tensor, Vec<u64>)
