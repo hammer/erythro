@@ -22,7 +22,7 @@ pub fn attention_probe(dtype: DType, logits: DType) -> Program needs { Trace } {
 pub fn margin_probe() -> Program needs { Trace } {
     let x = input("x", [1, 1], .F32)
     let w = input("w", [1, 2], .F32)
-    let y = cross_entropy(x.dot(w), input("ids", [1], .I32), input("weight", [1], .F32))
+    let y = cross_entropy(x.dot(w), input("ids", [1], .I32), input("weight", [1], .F32), 0.0)
     let grads = grad(y, [x, w])
     freeze([y.named("loss"), grads[0].named("dx"), grads[1].named("dw")])
 }

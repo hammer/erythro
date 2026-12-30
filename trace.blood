@@ -28,6 +28,8 @@ pub enum Primitive {
     Reverse(Tensor, u64)
     Sum(Tensor, Vec<u64>)
     Max(Tensor, u64)
+    Pick(Tensor, Tensor)
+    Put(Tensor, Tensor)
     Gather(Tensor, Tensor)
     Scatter(Tensor, Tensor)
 }
@@ -227,6 +229,13 @@ pub fn Tensor.max(x: Tensor, axis: u64) -> Tensor needs { Trace } {
 
 pub fn Tensor.along(x: Tensor, like: Tensor, axis: u64) -> Tensor needs { Trace } {
     x.expand(like.shape(), without(axes(like.rank()), [axis]))
+}
+
+/// Select one column per row without forming one-hot labels.
+pub fn Tensor.pick(x: Tensor, ids: Tensor) -> Tensor needs { Trace } {
+    assert ids.dtype() is .I32 && x.is_float() && x.rank() >= 2
+    assert without(x.shape(), [x.last()]) == ids.shape()
+    bind(.Pick(x, ids), ids.shape(), x.dtype())
 }
 
 /// Row gather. Indices must lie in [0, table.shape[0]).

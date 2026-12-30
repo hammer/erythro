@@ -29,12 +29,15 @@ pub fn linear(x: Tensor, weight: Tensor) -> Tensor needs { Trace } {
     x.reshape([rows, width]).dot(weight.t()).reshape(shape)
 }
 
-pub fn rms_norm(x: Tensor, gain: Tensor, epsilon: f32) -> Tensor needs { Trace } {
+priv fn normalize(x: Tensor, epsilon: f32) -> Tensor needs { Trace } {
     let y = x.cast(.F32)
     let k = y.last()
     let variance = y.mul(y).sum(k).scale(1.0 / y.shape()[k].to_f32())
-    let normalized = y.mul(variance.shift(epsilon).rsqrt().along(y, k))
-    normalized.cast(x.dtype()).mul(gain.expand(x.shape(), [k]))
+    y.mul(variance.shift(epsilon).rsqrt().along(y, k))
+}
+
+pub fn rms_norm(x: Tensor, gain: Tensor, epsilon: f32) -> Tensor needs { Trace } {
+    normalize(x, epsilon).cast(x.dtype()).mul(gain.expand(x.shape(), [x.last()]))
 }
 
 /// Apply split-half rotary position encoding to [batch, time, heads, channels].
@@ -43,7 +46,8 @@ pub fn rotary(x: Tensor, positions: Tensor, theta: f32) -> Tensor needs { Trace 
     let half = shape[3] / 2
     let pairs: Vec<u64> = [shape[0], shape[1], shape[2], 2, half]
     let channels = iota([half], 0).cast(.F32)
-    let freq = channels.scale(-std.f32.ln(theta) / half.to_f32()).exp()
+    let exponent = channels.scale(1.0 / half.to_f32())
+    let freq = channels.fill(1.0).div(channels.fill(theta).pow(exponent))
     let angle = positions.cast(.F32).expand(pairs, [0, 1]).mul(freq.expand(pairs, [4]))
     let sign = iota([2], 0).cast(.F32).scale(2.0).shift(-1.0).expand(pairs, [3])
     let paired = x.reshape(pairs)
@@ -103,14 +107,18 @@ pub fn packed_weights(weights: Tensor, segments: Tensor) -> Tensor needs { Trace
 }
 
 /// Subtract the largest logit before taking the difference with the target.
-pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor) -> Tensor needs { Trace } {
+pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor, z_loss: f32) -> Tensor needs { Trace } {
     let k = logits.last()
     // Differentiate the centering term so the rounded gradient sums to zero
     // for the two-class high-margin probe, even when p(target) rounds to one.
-    let centered = logits.sub(logits.max(k).along(logits, k))
-    let target = iota(logits.shape(), k).equal(labels.along(logits, k))
-    let score = target.choose(centered, centered.fill(0.0)).sum(k)
-    let loss = centered.exp().sum(k).log().sub(score)
+    let maximum = logits.max(k)
+    let centered = logits.sub(maximum.along(logits, k))
+    let partition = centered.exp().sum(k).log()
+    let loss = partition.sub(centered.pick(labels))
+    if z_loss != 0.0 {
+        let z = partition.add(maximum)
+        loss = loss.add(z.mul(z).scale(z_loss))
+    }
     let total = weights.total()
     let safe = total.equal(scalar(0.0)).choose(scalar(1.0), total)
     loss.mul(weights).total().div(safe)

@@ -92,15 +92,27 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let neg_inf = if eq.dtype == .BF16 { "0xFF80" } else { "0xFF800000" }
             return reduction(id, x, [k], "maximum", neg_inf, eq.dtype, types[x.id], result)
         }
+        .Pick(x, ids) => {
+            let k = eq.shape.len()
+            let dims = axes(k)
+            let sizes: Vec<str> = Vec.filled(k + 1, "1")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$k], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$k], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+        }
         .Gather(x, ids) => {
             let k = p.equations[ids.id].shape.len()
             let width = eq.shape[k]
             return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = $k>, slice_sizes = array<i64: 1, $width>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
-        .Scatter(g, ids) => {
+        .Scatter(g, ids) | .Put(g, ids) => {
             let k = p.equations[ids.id].shape.len()
+            let layout = if eq.op is .Put(_, _) {
+                let dims = axes(k)
+                "inserted_window_dims = [$k], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$k]"
+            } else {
+                "update_window_dims = [$k], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0]"
+            }
             let s = "%zero$id = stablehlo.constant dense<0.0> : $result\n    "
-            s.push("%v$id = \"stablehlo.scatter\"(%zero$id, %v${ids.id}, %v${g.id}) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [$k], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = $k>}> ({\n")
+            s.push("%v$id = \"stablehlo.scatter\"(%zero$id, %v${ids.id}, %v${g.id}) <{scatter_dimension_numbers = #stablehlo.scatter<$layout, index_vector_dim = $k>}> ({\n")
             s.push("    ^bb0(%l$id: tensor<$elem>, %r$id: tensor<$elem>):\n")
             s.push("      %s$id = stablehlo.add %l$id, %r$id : tensor<$elem>\n")
             s.push("      stablehlo.return %s$id : tensor<$elem>\n")

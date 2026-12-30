@@ -87,6 +87,8 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             let mask = x.equal(y.along(x, dim)).cast(x.dtype())
             accumulate(mut grads, x, mask.mul(g.div(mask.sum(dim)).along(x, dim)))
         }
+        .Pick(x, ids) => accumulate(mut grads, x, bind(.Put(g, ids), x.shape(), x.dtype()))
+        .Put(g0, ids) => accumulate(mut grads, g0, g.pick(ids))
         .Gather(x, ids) => accumulate(mut grads, x, bind(.Scatter(g, ids), x.shape(), x.dtype()))
         .Scatter(x, ids) => accumulate(mut grads, x, g.rows(ids))
     }
