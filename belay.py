@@ -9,13 +9,16 @@ import jax
 import jax.numpy as jnp
 import jmp
 import numpy as np
-from jax.sharding import NamedSharding, PartitionSpec as P
-
 from experiments.grug.fast_track import launch, train
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
+from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.examples import GrugLmExample, causal_example_on_host
+from levanter.data.text.formats import TextLmDatasetFormat
 from levanter.grug.attention import AttentionMask
 from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
+from levanter.schedule import BatchSchedule
 
 from host import Runtime, compile_artifact, emit
 
@@ -96,6 +99,81 @@ def batch_on_mesh(batch, mesh):
         loss_weight=arrays["weights"],
         attn_mask=AttentionMask.causal().with_segment_ids(arrays["segments"]),
     )
+
+
+def synthetic_batches(options, model, mesh):
+    """Generate new packed examples or cycle four resident batches for timing."""
+    rng = np.random.default_rng(options.seed + 1)
+    resident = []
+    for i in range(options.steps):
+        if not options.fresh and i >= 4:
+            yield resident[i % 4]
+            continue
+        tokens = rng.integers(
+            1, model.vocab_size, size=(options.batch, model.max_seq_len), dtype=np.int32
+        )
+        tokens[:, 1] = tokens[:, 0]
+        tokens[:, model.max_seq_len // 2] = 0
+        native = batch_on_mesh(example(tokens, 0), mesh)
+        if not options.fresh:
+            resident.append(native)
+        yield native
+
+
+def cached_batches(options, model, mesh):
+    """Stream a prebuilt, in-region flat cache using the release's own loader."""
+    component = DatasetComponent(
+        source=None,
+        cache_dir=options.train_cache,
+        format=TextLmDatasetFormat(),
+        tags=["train"],
+        flat_cache=True,
+    )
+    data = LmDataConfig(
+        tokenizer=options.tokenizer,
+        vocab_size=model.vocab_size,
+        cache_dir=None,
+        components={"train": component},
+        train_weights={"train": 1.0},
+        auto_build_caches=False,
+    )
+    schedule = BatchSchedule(options.batch)
+    data_key, _ = jax.random.split(jax.random.PRNGKey(options.seed))
+    dataset = train.build_train_dataset(
+        data, max_seq_len=model.max_seq_len, batch_schedule=schedule, key=data_key
+    )
+    loader = train.build_train_loader(dataset, batch_schedule=schedule, mesh=mesh)
+    yield from loader.iter_from_step(0)
+
+
+def batch_inputs(batch, microbatches):
+    """Use the same next-token weights and segment ids on both paths."""
+    segments, _ = batch.attn_mask.segment_ids
+    values = {
+        "tokens": batch.tokens,
+        "weights": batch.loss_weight,
+        "segments": segments,
+    }
+    if microbatches == 1:
+        return values
+    return {
+        k: jax.lax.reshape(
+            v,
+            (microbatches, v.shape[0] // microbatches, v.shape[1]),
+            out_sharding=NamedSharding(v.sharding.mesh, P(None, *v.sharding.spec)),
+        )
+        for k, v in values.items()
+    }
+
+
+def place_batch(batch, microbatches, ports, blood):
+    inputs = batch_inputs(batch, microbatches)
+    buffers = []
+    for name, value in inputs.items():
+        slot = ports[name]
+        blood.inputs[slot].check(value)
+        buffers.append((slot, jax.device_put(value, blood.input_layouts[slot])))
+    return buffers
 
 
 def report(**fields):
@@ -237,6 +315,11 @@ def benchmark(options, mesh):
         devices=mesh.size,
         microbatches=options.microbatches,
         chip=jax.devices()[0].device_kind,
+        data="cache"
+        if options.train_cache
+        else ("fresh" if options.fresh else "cycle"),
+        compile_first=options.first,
+        seed=options.seed,
         compute=options.compute,
         attention=m.gpu_attention if runtime.backend == "gpu" else "reference",
         peak=peak,
@@ -262,30 +345,19 @@ def benchmark(options, mesh):
     jax.block_until_ready(arrays)
     report(init=perf_counter() - start)
     weights = unpack(state)
-    rng = np.random.default_rng(options.seed + 1)
-    batches = []
-    for _ in range(4):
-        tokens = rng.integers(
-            1, m.vocab_size, size=(options.batch, m.max_seq_len), dtype=np.int32
-        )
-        tokens[:, 1] = tokens[:, 0]
-        tokens[:, m.max_seq_len // 2] = 0
-        batches.append(example(tokens, 0))
-    placed = [batch_on_mesh(b, mesh) for b in batches]
-    if options.microbatches > 1:
-        batches = [
-            {
-                k: v.reshape(options.microbatches, -1, m.max_seq_len)
-                for k, v in b.items()
-            }
-            for b in batches
-        ]
+    source = (
+        cached_batches(options, m, mesh)
+        if options.train_cache
+        else synthetic_batches(options, m, mesh)
+    )
+    first = next(source)
+    jax.block_until_ready(first)
     order = ("jax", "erythro") if options.first == "jax" else ("erythro", "jax")
     compile_time = {}
     for name in order:
         if name == "jax":
             compiled, compile_time[name] = compile_grug(
-                optimizer, mp, options.microbatches, tree, arrays, placed[0]
+                optimizer, mp, options.microbatches, tree, arrays, first
             )
         else:
             blood, compile_time[name] = compile_erythro(config, runtime)
@@ -294,26 +366,24 @@ def benchmark(options, mesh):
         (ports[p.name], i) for i, p in enumerate(blood.outputs) if p.name in weights
     ]
     out = {p.name: i for i, p in enumerate(blood.outputs)}
-    args = blood.place({k: v.copy() for k, v in weights.items()} | batches[0])
-    bufs = [
-        [
-            (ports[k], jax.device_put(v, blood.input_layouts[ports[k]]))
-            for k, v in b.items()
-        ]
-        for b in batches
-    ]
-    jax.block_until_ready((args, bufs, placed))
+    args = blood.place(
+        {k: v.copy() for k, v in weights.items()}
+        | batch_inputs(first, options.microbatches)
+    )
+    jax.block_until_ready(args)
     del weights, state
     durations = {"jax": [], "erythro": []}
     for i in range(options.steps):
-        b = i % len(batches)
+        batch = next(source) if i else first
+        buffers = place_batch(batch, options.microbatches, ports, blood)
+        jax.block_until_ready((buffers, batch))
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
-                arrays, metrics, _ = compiled(arrays, placed[b])
+                arrays, metrics, _ = compiled(arrays, batch)
                 jax.block_until_ready((arrays, metrics))
             else:
-                for slot, buf in bufs[b]:
+                for slot, buf in buffers:
                     args[slot] = buf
                 results = blood.execute(args)
                 for slot, src in slots:
@@ -345,6 +415,7 @@ def benchmark(options, mesh):
                 grad_norm=float(results[out["grad_norm"]]),
                 **diff,
             )
+    source.close()
     for name, series in durations.items():
         tail = np.array(series[options.warmup :]) * 1000
         report(
@@ -360,6 +431,16 @@ def benchmark(options, mesh):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--fresh",
+        action="store_true",
+        help="generate a new synthetic batch at each step",
+    )
+    source.add_argument(
+        "--train-cache", help="flat token cache available to this process"
+    )
+    parser.add_argument("--tokenizer", default=launch.V16384_TOKENIZER)
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -378,6 +459,12 @@ def main():
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args()
+    if (
+        options.train_cache
+        and options.tiny
+        and options.tokenizer == launch.V16384_TOKENIZER
+    ):
+        parser.error("provide a matching --tokenizer for a tiny cache test")
     if (
         not 0 <= options.warmup < options.steps <= STEPS
         or options.steps < 2
