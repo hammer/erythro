@@ -11,8 +11,10 @@ import jax.numpy as jnp
 import jmp
 import numpy as np
 from experiments.grug.fast_track import launch, train
+from fray.device_flops import device_flops_for_jax_device
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
+from levanter.callbacks._metrics import compute_instant_throughput
 from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.examples import GrugLmExample, causal_example_on_host
 from levanter.data.text.formats import TextLmDatasetFormat
@@ -388,6 +390,14 @@ def benchmark(options, mesh):
     arrays, tree = jax.tree.flatten(state)
     jax.block_until_ready(arrays)
     report(init=perf_counter() - start)
+    flops = 3 * train.forward_flops_per_token(state.params) * options.length
+    peak_device = (
+        device_flops_for_jax_device(jax.devices()[0].device_kind, options.compute)
+        if runtime.backend != "cpu"
+        else None
+    )
+    peak_total = peak_device * mesh.size if peak_device else None
+    report(training_flops_per_sequence=flops, theoretical_flops_per_second=peak_total)
     weights = unpack(state)
     recipe = dict(
         config=config,
@@ -515,12 +525,19 @@ def benchmark(options, mesh):
             )
     for name, series in durations.items():
         tail = np.array(series[options.warmup :]) * 1000
+        median = float(np.median(tail))
+        throughput = compute_instant_throughput(
+            options.batch, median / 1000, options.length, flops, peak_total
+        )
         report(
             impl=name,
             first_ms=series[0] * 1000,
+            step_time_total=sum(series),
+            tokens_per_second_at_median=throughput.tokens_per_second,
+            mfu_percent_at_median=throughput.mfu,
             through_two=compile_time[name] + sum(series[:2]),
             n=len(tail),
-            median_ms=float(np.median(tail)),
+            median_ms=median,
             p10_ms=float(np.percentile(tail, 10)),
             p90_ms=float(np.percentile(tail, 90)),
         )
@@ -575,7 +592,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--first", choices=["jax", "erythro"], default="erythro")
     parser.add_argument(
-        "--edit", type=float, help="repeat in process with a different query multiplier"
+        "--edit",
+        type=float,
+        action="append",
+        default=[],
+        help="repeat in process with a different query multiplier, repeat for more edits",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--compile-only", action="store_true")
@@ -586,7 +607,7 @@ def main():
     )
     options = parser.parse_args()
     if (options.save or options.resume or options.profile) and (
-        options.edit is not None or options.compile_only
+        options.edit or options.compile_only
     ):
         parser.error("use a single training configuration for profiles and checkpoints")
     if (
@@ -602,13 +623,14 @@ def main():
         or options.batch <= 0
     ):
         parser.error("need 0 <= warmup < steps <= 720, length >= 4, batch >= 1")
+    changes = [options.qk_mult, *options.edit]
+    if not np.isfinite(changes).all() or len(set(changes)) != len(changes):
+        parser.error("query multipliers must be finite and distinct")
+    if jax.process_count() != 1:
+        parser.error("the paired benchmark needs a single process")
     with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):
-        benchmark(options, mesh)
-        if options.edit is not None:
-            if options.edit == options.qk_mult:
-                parser.error("the edit must change qk-mult")
-            options.qk_mult = options.edit
-            benchmark(options, mesh)
+        for value in changes:
+            benchmark(argparse.Namespace(**(vars(options) | {"qk_mult": value})), mesh)
 
 
 if __name__ == "__main__":
