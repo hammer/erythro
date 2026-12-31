@@ -6,7 +6,7 @@ from experiments.grug.fast_track import model
 from jax.sharding import NamedSharding, PartitionSpec as P
 from levanter.grug.sharding import compact_grug_mesh
 
-from host import jit
+from host import Runtime, jit
 
 
 def oracle(x, branches, queries):
@@ -45,7 +45,7 @@ def run(mesh):
         "queries": P(None, None),
         "branches": P(None, model._BATCH_AXES, None, None),
     }
-    fn = jit("attn-res")
+    fn = jit("attn-res", runtime=Runtime(jax.default_backend()))
     errors = {}
     for seed in range(8):
         rng = np.random.default_rng(seed)
