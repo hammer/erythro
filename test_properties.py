@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 from ml_dtypes import bfloat16
 
-from host import Runtime, emit, load_module
+from artifact import emit
 
 
 def _layout(data, rows, indices, cot, tangent, offset):
@@ -48,7 +48,7 @@ def _projection(x, w, labels, seed):
     return dict(probability=picked, dx=dx, dw=dw, recomputed_dx=dx, recomputed_dw=dw)
 
 
-def check_seed(seed):
+def check_seed(seed, plugin=None):
     """Generate a mapped graph, check actual results, then return its observed tags."""
     rng = np.random.default_rng(seed)
     b, r, w, c = (
@@ -60,7 +60,14 @@ def check_seed(seed):
         rows=r, width=w, channels=c, batch=b, offset=offset, bf16=bool(seed % 2)
     )
     probe = json.loads(emit("properties", json.dumps(config)))
-    program = load_module(probe["artifact"], Runtime(backend="cpu"), strict=True)
+    if plugin:
+        from direct import Executable
+
+        program = Executable(probe["artifact"], plugin)
+    else:
+        from host import Runtime, load_module
+
+        program = load_module(probe["artifact"], Runtime(backend="cpu"), strict=True)
     # Even if every scatter hits one slot, 8 rows × 12 columns × 2 fits BF16 exactly.
     dtype = bfloat16 if config["bf16"] else np.float32
     feed = {
@@ -106,18 +113,19 @@ def check_seed(seed):
     return {probe["names"][i] for i in probe["tags"]}, set(probe["names"])
 
 
-def check_cases(seed, cases):
+def check_cases(seed, cases, plugin=None):
     """Count tags on successfully checked traces. A tag may cover multiple operations."""
     if cases <= 0 or seed < 0:
         raise ValueError("need a nonnegative seed and positive case count")
     observed = set()
     for i in range(seed, seed + cases):
         try:
-            reached, names = check_seed(i)
+            reached, names = check_seed(i, plugin)
             observed.update(reached)
         except Exception as error:
             error.add_note(
                 f"Replay with python test_properties.py --seed {i} --cases 1"
+                + (f" --pjrt-plugin {plugin}" if plugin else "")
             )
             raise
     return dict(
@@ -181,8 +189,13 @@ if __name__ == "__main__":
         action="store_true",
         help="also run the separate numerical tests. Use at least four CPU devices for the sharding check",
     )
+    parser.add_argument(
+        "--pjrt-plugin", help="use this trusted CPU library instead of JAX"
+    )
     args = parser.parse_args()
-    result = check_cases(args.seed, args.cases)
+    if args.pjrt_plugin and args.boundaries:
+        parser.error("--boundaries exercises JAX-only bindings and sharding")
+    result = check_cases(args.seed, args.cases, args.pjrt_plugin)
     if args.boundaries:
         result["boundary_checks"] = check_boundaries()
     print(json.dumps(result))

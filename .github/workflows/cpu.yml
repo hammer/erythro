@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  dense:
+  decoder:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -34,11 +34,22 @@ jobs:
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
       - name: Check the edited graph before installing JAX
         run: python verify.py --through graph --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
-      - name: Check native code
+      - name: Check lint and the Blood VM
         run: |
           blood lint
-          blood test --engine native
+          blood test
+      - name: Build and exercise the direct CPU plugin without JAX
+        run: |
+          python -m pip install -r pjrt-requirements.txt
+          plugin=$(python build_pjrt.py --cpu "$RUNNER_TEMP/pjrt")
+          echo "PLUGIN=$plugin" >> "$GITHUB_ENV"
+          python check_direct.py --pjrt-plugin "$plugin"
+          python verify.py --through sweep --pjrt-plugin "$plugin" \
+            --control '{"compute":"fp32","model":{"hidden":24}}' \
+            --config '{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
       - run: python -m pip install -r requirements.txt
+      - name: Compare all training and scoring outputs against jaxlib
+        run: python check_direct.py --pjrt-plugin "$PLUGIN" --compare-jax
       - name: Compare the baseline and the Blood-only edit
         run: python verify.py --through sweep --control '{"compute":"fp32"}' --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
       - name: Run CPU regression tests

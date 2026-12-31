@@ -1,4 +1,4 @@
-"""Validate a dense edit in stages and emit one JSON record per completed stage."""
+"""Validate a decoder edit in stages and emit one JSON record per completed stage."""
 
 import argparse
 import json
@@ -81,6 +81,21 @@ def reject(reason):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--through", choices=STAGES, default="cpu")
+    parser.add_argument(
+        "--steps", type=int, help="updates per standalone trial (default 8)"
+    )
+    parser.add_argument(
+        "--files",
+        type=Path,
+        nargs=2,
+        metavar=("TRAIN", "VALIDATION"),
+        help="two local byte streams",
+    )
+    parser.add_argument(
+        "--pjrt-plugin",
+        type=Path,
+        help="trusted CPU PJRT library for standalone validation",
+    )
     parser.add_argument("--config", type=json.loads, help="standalone candidate JSON")
     parser.add_argument(
         "--control", type=json.loads, help="standalone baseline JSON for sweep"
@@ -90,6 +105,16 @@ def main():
     )
     args = parser.parse_args()
     through = args.through
+    if (args.steps is not None or args.files) and through not in (
+        "cpu",
+        "gpu",
+        "sweep",
+    ):
+        parser.error("--steps and --files require a standalone cpu, gpu or sweep run")
+    if args.steps is not None and args.steps <= 0:
+        parser.error("--steps must be positive")
+    if args.pjrt_plugin and through in ("gpu", "belay"):
+        parser.error("--pjrt-plugin runs standalone CPU checks only")
     if through == "belay":
         if (
             args.config is not None
@@ -115,7 +140,7 @@ def main():
     stage("check", ["blood", "check"])
     if through == "check":
         return
-    stage("properties", ["blood", "test"])
+    stage("properties", ["blood", "test", "--engine", "native"])
     if through == "properties":
         return
     stage("build", ["blood", "build", "--release"])
@@ -135,23 +160,20 @@ def main():
         if candidate["graph_id"] == control["graph_id"]:
             reject("control and candidate emit identical training graphs")
 
-    stage(
-        "numerics",
-        [
-            PYTHON,
-            "-m",
-            "unittest",
-            "test_properties",
-            "test_runtime.RuntimeTests.test_cosine_and_decay_mask",
-            "test_standalone.StandaloneTests.test_heldout_score_uses_plain_cross_entropy",
-        ],
+    flags = (
+        ["--pjrt-plugin", str(args.pjrt_plugin.resolve())] if args.pjrt_plugin else []
     )
-    trial = [PYTHON, "standalone.py", "--config", spec]
+    stage("numerics", [PYTHON, "check_numerics.py", *flags])
+    if args.steps is not None:
+        flags.extend(["--steps", str(args.steps)])
+    if args.files:
+        flags.extend(["--files", *(str(p.resolve()) for p in args.files)])
+    trial = [PYTHON, "standalone.py", "--config", spec, *flags]
     if through == "sweep":
         seeds = ["--seed", "31", "--seed", "17", "--seed", "37"]
         baseline = stage(
             "control",
-            [PYTHON, "standalone.py", "--config", control_spec, *seeds],
+            [PYTHON, "standalone.py", "--config", control_spec, *flags, *seeds],
             show=True,
         )
         edited = stage("candidate", [*trial, *seeds], show=True)

@@ -6,8 +6,8 @@ import unittest
 import jax
 import numpy as np
 
+from check_numerics import sample
 from host import jit
-from test_runtime import sample
 
 
 def stack(x, up, down):

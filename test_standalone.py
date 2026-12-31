@@ -7,6 +7,7 @@ import unittest
 
 import numpy as np
 
+from check_numerics import check_score
 from host import emit, jit
 from standalone import batch, examples, experiment, initial_state, parameters
 
@@ -16,15 +17,7 @@ class StandaloneTests(unittest.TestCase):
         spec = '{"compute":"fp32","z_loss":0.2,"model":{"vocab":4}}'
         evaluate = jit("score", spec)
         train = jit("train", spec)
-        state = initial_state(train, seed=2, scan=False)
-        state["lm_head.weight"].fill(0)
-        data = batch(np.arange(16, dtype=np.int32).reshape(2, 8) % 4)
-        plain = float(evaluate(parameters(state, False) | data)["loss"])
-        penalized = float(train(state | data)["loss"])
-        np.testing.assert_allclose(plain, np.log(4), rtol=1e-6)
-        np.testing.assert_allclose(
-            penalized, np.log(4) + 0.2 * np.log(4) ** 2, rtol=1e-6
-        )
+        check_score(train, evaluate)
 
     def test_scale_inserts_identity_and_learns_under_scan(self):
         variants = dict(layer_scale=True)

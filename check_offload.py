@@ -9,8 +9,8 @@ from jax._src.interpreters import mlir
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import stablehlo
 
+from check_numerics import sample
 from host import Runtime, bytecode, emit, load_module
-from test_runtime import sample
 
 
 MOMENTS = (

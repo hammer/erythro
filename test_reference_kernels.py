@@ -6,9 +6,9 @@ import unittest
 from ml_dtypes import bfloat16
 import numpy as np
 
+from check_numerics import sample
 from host import Runtime, emit, jit, load_module
 from reference_kernels import link_reference
-from test_runtime import sample
 
 
 def _linked(program, recipe):

@@ -9,25 +9,8 @@ import numpy as np
 from jax._src.interpreters import mlir
 from jaxlib.mlir import ir
 
+from check_numerics import check_schedule, sample
 from host import Runtime, bytecode, emit, jit, load_module
-
-
-def sample(fn):
-    rng = np.random.default_rng(47)
-    feed = {}
-    for p in fn.inputs:
-        if p.name == "tokens":
-            data = rng.integers(0, 32, size=p.shape, dtype=np.int32)
-        elif p.name == "segments":
-            data = np.zeros(p.shape, np.int32)
-        elif p.name == "weights":
-            data = np.ones(p.shape, np.float32)
-        elif p.name.startswith(("mu/", "nu/")) or p.name == "step":
-            data = np.zeros(p.shape, np.float32)
-        else:
-            data = rng.normal(0, 0.2, size=p.shape).astype(np.float32)
-        feed[p.name] = data
-    return feed
 
 
 class RuntimeTests(unittest.TestCase):
@@ -209,25 +192,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_cosine_and_decay_mask(self):
         fn = jit("train", '{"compute":"fp32"}')
-        feed = sample(fn)
-        feed["weights"].fill(0)
-        peak = 0.002287682214301563
-        for index in (0, 1, 7, 360, 719, 720):
-            feed["step"] = np.array(index, np.float32)
-            result = fn(feed)
-            scale = (
-                index / 7
-                if index < 7
-                else 0.1 + 0.45 * (1 + np.cos(np.pi * (index - 7) / 713))
-            )
-            np.testing.assert_allclose(result["lr"], peak * scale, rtol=1e-6)
-            np.testing.assert_array_equal(
-                result["model.norm.weight"], feed["model.norm.weight"]
-            )
-            name = "model.embed_tokens.weight"
-            np.testing.assert_allclose(
-                result[name], feed[name] * (1 - 0.1 * peak * scale), rtol=2e-7
-            )
+        check_schedule(fn)
 
     def test_output_projection_transpose_precision(self):
         module = json.loads(emit("train", '{"head_backward":"compute"}'))["mlir"]
