@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SHAPE = (2, 3, 8)
+CASE_COUNT = 25
 TASKS = {
     "blend": "Set g = sigmoid(y). Return g*x + (1-g)*y.",
     "center": "Return (x - mean(x))*y.",
@@ -162,6 +164,40 @@ def attempts(folder):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def submission_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def verify(folder, task, seed, timeout):
+    """Require completion of the numerical checks and bound the compiler's lifetime."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = Path(tmp) / "heldout.npz"
+        done = Path(tmp) / "completed"
+        fixture(cases, task, seed, count=CASE_COUNT)
+        with subprocess.Popen(
+            [sys.executable, "smoke.py", str(cases), str(done)],
+            cwd=folder,
+            env=dict(
+                os.environ,
+                JAX_PLATFORMS="cpu",
+                JAX_NUM_CPU_DEVICES="1",
+                JAX_ENABLE_COMPILATION_CACHE="false",
+            ),
+            stdout=sys.stderr,
+            start_new_session=True,
+        ) as worker:
+            try:
+                status = worker.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid, signal.SIGKILL)
+                print(f"verification exceeded {timeout} seconds", file=sys.stderr)
+                return 124
+        if status == 0 and (not done.is_file() or done.read_text() != str(CASE_COUNT)):
+            print("checker exited without completing all cases", file=sys.stderr)
+            return 1
+        return status
+
+
 def check(folder, seed, timeout=120):
     """Record failures as well as the wall time through a successful check."""
     meta = workspace(folder)
@@ -169,33 +205,19 @@ def check(folder, seed, timeout=120):
     if previous and (previous[-1]["passed"] or previous[-1]["seed"] != seed):
         raise ValueError("use a fresh trial after success or when changing seed")
     start = time.perf_counter()
-    source = (folder / meta["edit"]).read_bytes()
-    with tempfile.TemporaryDirectory() as tmp:
-        cases = Path(tmp) / "heldout.npz"
-        fixture(cases, meta["task"], seed, count=25)
-        try:
-            status = subprocess.run(
-                [sys.executable, "smoke.py", str(cases)],
-                cwd=folder,
-                env=dict(
-                    os.environ,
-                    JAX_PLATFORMS="cpu",
-                    JAX_NUM_CPU_DEVICES="1",
-                    JAX_ENABLE_COMPILATION_CACHE="false",
-                ),
-                stdout=sys.stderr,
-                timeout=timeout,
-            ).returncode
-        except subprocess.TimeoutExpired:
-            print(f"verification exceeded {timeout} seconds", file=sys.stderr)
-            status = 124
+    digest = submission_hash(folder / meta["edit"])
+    if digest is None:
+        print(f"missing submission {meta['edit']}", file=sys.stderr)
+        status = 1
+    else:
+        status = verify(folder, meta["task"], seed, timeout)
     entry = dict(
         seed=seed,
         passed=status == 0,
         status=status,
         verification=time.perf_counter() - start,
         elapsed=time.time() - meta["start"],
-        sha256=hashlib.sha256(source).hexdigest(),
+        sha256=digest,
     )
     with (folder / "checks.jsonl").open("a") as f:
         f.write(json.dumps(entry) + "\n")
@@ -209,10 +231,7 @@ def trial(folder):
     if not history:
         raise ValueError(f"{folder} has no checked submission")
     last = history[-1]
-    if (
-        hashlib.sha256((folder / meta["edit"]).read_bytes()).hexdigest()
-        != last["sha256"]
-    ):
+    if submission_hash(folder / meta["edit"]) != last["sha256"]:
         raise ValueError(f"{folder} changed after its last check")
     usage_file = folder / "usage.json"
     usage = json.loads(usage_file.read_text()) if usage_file.exists() else {}

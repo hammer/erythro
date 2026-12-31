@@ -46,6 +46,26 @@ class AgentBenchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 bench.trial(folder)
 
+    def test_early_successful_exit_and_missing_submission_are_both_failures(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "candidate"
+            bench.prepare(folder, "jax", "center")
+            candidate = folder / "edit.py"
+            candidate.write_text(
+                bench.JAX.replace("return x + y", "raise SystemExit(0)")
+            )
+            command = [sys.executable, bench.__file__, "check", folder]
+            exited = subprocess.run(command, text=True, capture_output=True)
+            self.assertNotEqual(exited.returncode, 0)
+            self.assertIn("without completing all cases", exited.stderr)
+            candidate.unlink()
+            missing = subprocess.run(command, text=True, capture_output=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing submission", missing.stderr)
+            row = bench.trial(folder)
+            self.assertFalse(row["passed"])
+            self.assertEqual(row["failures"], 2)
+
     def test_cost_per_pass_charges_failed_trials(self):
         a = dict(
             elapsed=3.0, verification=1.0, failures=2, passed=False, usage=dict(usd=1.5)

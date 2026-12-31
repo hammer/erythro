@@ -29,7 +29,7 @@ python agentbench/bench.py check "$work/jax" --seed 41
 python agentbench/bench.py report "$work/blood" "$work/jax"
 ```
 
-The checker exits nonzero on failure and records the attempt in `checks.jsonl`. Check even an unfinished stub when a budget expires. The verification subprocess has a 120 second timeout by default, adjustable with `--timeout`. If the protocol permits repairs, keep the same workspace and seed until the first success. The agent can learn from any failures you disclose. Report first-attempt success separately. A fresh measurement needs a new directory.
+A pass requires a successful exit and a fresh completion record for all 25 cases. Check even an unfinished stub or missing edit file when a budget expires. The checker exits nonzero on failure and records each attempt in `checks.jsonl`. On Linux it terminates the verification process group, including child compilers, after 120 seconds by default. Adjust this with `--timeout`. If the protocol permits repairs, keep the same workspace and seed until the first success. The agent can learn from any failures you disclose. Report first-attempt success separately. A fresh measurement needs a new directory.
 
 ## What the result measures
 

@@ -23,4 +23,7 @@ with np.load(sys.argv[1] if len(sys.argv) > 1 else "example.npz") as cases:
                 value, cases[name][i], atol=2e-5, rtol=2e-5,
                 equal_nan=False, err_msg=f"case {i} {name}",
             )
-    print(f"passed {len(cases['inputs'])} forward and gradient checks")
+    count = len(cases["inputs"])
+    print(f"passed {count} forward and gradient checks")
+    if len(sys.argv) == 3:
+        Path(sys.argv[2]).write_text(str(count))
