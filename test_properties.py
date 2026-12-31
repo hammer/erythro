@@ -128,6 +128,45 @@ def check_cases(seed, cases):
     )
 
 
+# These operations need separate programs, for example an FFI registration,
+# mesh or linked kernel. This mapping is a test index, never a trace counter.
+BOUNDARIES = {
+    "test_indexing.IndexingTests.test_bitcast_and_compare_signed_and_unsigned": [
+        "Bitcast"
+    ],
+    "test_partition.PartitionTests.test_sharded_update_loop": ["Constraint"],
+    "test_ffi.ForeignCallTests.test_masked_gate_and_parameter_pullback": ["CustomCall"],
+    "test_runtime.RuntimeTests.test_layer_loop_matches_unrolled_gradients_and_updates": [
+        "LoopValue"
+    ],
+    "test_mx_product.ProductTests.test_mixed_experts_and_shared_projection": [
+        "MxProduct"
+    ],
+    "test_reference_kernels.ReferenceTests.test_complete_update": [
+        "Custom",
+        "Pullback",
+        "Packed",
+        "PackedGrad",
+    ],
+    "test_reference_kernels.ReferenceTests.test_low_precision_loss_and_both_partials": [
+        "Objective"
+    ],
+}
+
+
+def check_boundaries():
+    """Run CPU numerical tests for operations outside the generated vmap probe."""
+    suite = unittest.defaultTestLoader.loadTestsFromNames(list(BOUNDARIES))
+    results = unittest.TextTestRunner().run(suite)
+    if not results.wasSuccessful():
+        raise SystemExit(1)
+    skipped = {case.id(): why for case, why in results.skipped}
+    return {
+        name: dict(targets=tags, passed=name not in skipped, skipped=skipped.get(name))
+        for name, tags in BOUNDARIES.items()
+    }
+
+
 class PrimitiveProperties(unittest.TestCase):
     def test_generated_transforms(self):
         check_cases(0, 4)
@@ -137,5 +176,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=4)
+    parser.add_argument(
+        "--boundaries",
+        action="store_true",
+        help="also run the separate numerical tests. Use at least four CPU devices for the sharding check",
+    )
     args = parser.parse_args()
-    print(json.dumps(check_cases(args.seed, args.cases)))
+    result = check_cases(args.seed, args.cases)
+    if args.boundaries:
+        result["boundary_checks"] = check_boundaries()
+    print(json.dumps(result))
