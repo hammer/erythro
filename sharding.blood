@@ -1,6 +1,7 @@
 namespace erythro
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Axis { name: str, size: u64 }
 
 /// One named mesh axis per partitioned dimension. Empty names mean replication.

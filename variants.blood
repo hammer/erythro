@@ -2,7 +2,9 @@ namespace erythro
 
 /// Architecture edits on Grug's dense attention stack.
 @derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Variants {
+    layer_scale: bool = false
     attn_xsa: bool = false
     attn_output_gate: bool = false
     qk_norm: bool = true

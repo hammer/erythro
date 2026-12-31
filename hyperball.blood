@@ -2,6 +2,7 @@ namespace erythro
 
 /// Grug's three optimizer groups for dense Belay candidates.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Hyperball {
     adam_lr: f32
     momentum: f32 = 0.95
@@ -18,7 +19,7 @@ priv fn optimizer_group(name: str) -> HyperballGroup {
     if name.contains(".attn_res_query_") { return .Query }
     if name is "lm_head.weight" { return .AdamH }
     if name.ends_with(".attn_gate.weight") { return .Gate }
-    if name is "model.embed_tokens.weight" || name.ends_with("norm.weight") || name.contains(".sconv_") {
+    if name is "model.embed_tokens.weight" || name.ends_with("norm.weight") || name.ends_with("_scale.weight") || name.contains(".sconv_") {
         return .Adam
     }
     assert name.contains("_gated_norm.") || name.ends_with("_proj.weight")

@@ -2,6 +2,7 @@ namespace erythro
 
 /// Static configuration for the dense, untied, bias-free decoder.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Llama {
     batch: u64 = 2
     length: u64 = 8
@@ -116,6 +117,12 @@ priv fn gate_heads(mut bank: Parameters, path: str, z: Tensor, context: Tensor) 
     scale.along(context, context.last()).mul(context)
 }
 
+/// Learn a per-channel change from the identity scale for each residual branch.
+priv fn scale_branch(mut bank: Parameters, path: str, delta: Tensor) -> Tensor needs { Trace } {
+    let gain = bank.weight(path, [delta.shape()[2]])
+    delta.mul(gain.shift(1.0).expand(delta.shape(), [2]))
+}
+
 priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor, segments: Tensor) -> Tensor needs { Trace } {
     let path = if bank.depth > 0 { "model.layers" } else { "model.layers.$index" }
     let dim = c.width / c.heads
@@ -179,6 +186,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
         let taps = bank.weight("$path.sconv_attn", [edits.sconv_kernel, c.width])
         branch = branch.short_conv(taps, segments)
     }
+    if edits.layer_scale { branch = scale_branch(mut bank, "$path.attn_scale", branch) }
     let residual = bank.residual(x, branch)
     let mid = bank.weight("$path.post_attention_layernorm", [c.width])
     let h = bank.norm(residual, mid)
@@ -191,19 +199,19 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
         let taps = bank.weight("$path.sconv_mlp", [edits.sconv_kernel, c.width])
         mlp = mlp.short_conv(taps, segments)
     }
+    if edits.layer_scale { mlp = scale_branch(mut bank, "$path.mlp_scale", mlp) }
     bank.residual(residual, mlp)
 }
 
-priv struct Pass {
+priv struct Forward {
     bank: Parameters
-    layers: Option<LayerLoop> = .None
-    grads: Vec<Tensor>
+    loop_plan: Option<LayerForward>
     logits: Option<Tensor>
     loss: Tensor
     weights: Tensor
 }
 
-priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pass needs { Trace } {
+priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Forward needs { Trace } {
     if recipe is .Llama { assert c.variants == Variants {} }
     let shape: Vec<u64> = [c.batch, c.length]
     let tokens = input("tokens", shape, .I32)
@@ -270,26 +278,50 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         logits = .Some(scores.cast(compute))
         cross_entropy(scores, next_position(tokens), weights, z_loss)
     }
-    if forward is .Some(f) {
-        let back = differentiate_layers(f, loss, bank.values, bank.rows)
-        return Pass { bank, grads: back.0, layers: .Some(back.1), logits, loss, weights }
+    Forward { bank, loop_plan: forward, logits, loss, weights }
+}
+
+priv struct Pass {
+    model: Forward
+    layers: Option<LayerLoop> = .None
+    grads: Vec<Tensor>
+}
+
+priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pass needs { Trace } {
+    let model = forward_pass(c, precision, recipe, z_loss)
+    if model.loop_plan is .Some(f) {
+        let back = differentiate_layers(f, model.loss, model.bank.values, model.bank.rows)
+        return Pass { model, grads: back.0, layers: .Some(back.1) }
     }
-    let grads = grad(loss, bank.values)
-    Pass { bank, grads, logits, loss, weights }
+    let grads = grad(model.loss, model.bank.values)
+    Pass { model, grads }
+}
+
+/// Score an unrolled decoder with the same forward math and no training z-loss.
+pub fn Training.score(c: Training) -> Artifact needs { Trace } {
+    assert c.validation_error() is .None
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
+        linked: false, linked_loss: false, linked_embedding: false, audit: false }
+    let forward = forward_pass(c.model, compute, .Vanilla(v), 0.0)
+    let p = freeze([forward.loss.named("loss")])
+    p.precision = c.precision.clone()
+    p.lower()
 }
 
 pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Trace } {
     let run = train(c, precision, .Llama, 0.0)
-    assert run.logits is .Some(_)
-    let logits = run.logits ?? run.loss
-    let out: Vec<Output> = [logits.named("logits"), run.loss.named("loss"), run.weights.named("mask")]
-    for i in 0..run.grads.len() { out.push(run.grads[i].named("grad/${run.bank.names[i]}")) }
+    assert run.model.logits is .Some(_)
+    let logits = run.model.logits ?? run.model.loss
+    let out: Vec<Output> = [logits.named("logits"), run.model.loss.named("loss"), run.model.weights.named("mask")]
+    for i in 0..run.grads.len() { out.push(run.grads[i].named("grad/${run.model.bank.names[i]}")) }
     freeze(out)
 }
 
 /// AdamW uses the incoming update index for the schedule and the incremented
 /// index for bias correction. The defaults are for Belay vanilla-d512.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Adam {
     hyperball: Option<Hyperball> = .None
     lr: f32 = 0.002287682214301563
@@ -333,7 +365,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     assert a.b1 >= 0.0 && a.b1 < 1.0 && a.b2 >= 0.0 && a.b2 < 1.0
     assert a.eps > 0.0 && a.decay >= 0.0 && a.clip >= 0.0
     if a.hyperball is .Some(h) {
-        return hyperball_step(run.bank.names, run.bank.values, run.grads, a, h)
+        return hyperball_step(run.model.bank.names, run.model.bank.values, run.grads, a, h)
     }
     let index = input("step", [], .F32)
     let step = index.shift(1.0)
@@ -347,19 +379,19 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     }
     let norm = total.sqrt()
     let keep = norm.lt(scalar(a.clip))
-    if run.bank.recipe is .Vanilla(_) {
+    if run.model.bank.recipe is .Vanilla(_) {
         out.push(rate.named("lr"))
         if a.clip > 0.0 { out.push(norm.named("grad_norm")) }
     }
     for i in 0..run.grads.len() {
         let g = run.grads[i]
-        let name = run.bank.names[i]
-        if run.bank.recipe is .Vanilla(cfg) {
+        let name = run.model.bank.names[i]
+        if run.model.bank.recipe is .Vanilla(cfg) {
             if cfg.audit && name == "model.embed_tokens.weight" {
                 out.push(g.mul(g).total().sqrt().named("embedding_grad"))
             }
         }
-        let param = run.bank.values[i]
+        let param = run.model.bank.values[i]
         let shape = param.shape()
         if a.clip > 0.0 {
             let clipped = g.div(norm.expand(shape, [])).scale(a.clip)
@@ -367,7 +399,7 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
         }
         let d = adam_direction(a, name, g, bc1, bc2)
         let update = d.update
-        if !name.ends_with("norm.weight") || run.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
+        if !name.ends_with("norm.weight") || run.model.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
         out.push(param.sub(update.mul(rate.expand(shape, []))).named(name))
         out.push(d.first.named("mu/$name"))
         out.push(d.second.named("nu/$name"))
@@ -385,7 +417,7 @@ pub fn Llama.update(c: Llama) -> Program needs { Trace } {
 
 priv fn with_loss(run: Pass, a: Adam) -> Program needs { Trace } {
     let out = adam_state(run, a)
-    out.push(run.loss.named("loss"))
+    out.push(run.model.loss.named("loss"))
     let p = freeze(out)
     p.layers = run.layers.clone()
     p
@@ -401,7 +433,7 @@ priv fn vanilla_step(c: Llama, precision: Precision, config: Vanilla, z_loss: f3
     let p = with_loss(run, a)
     if count > 1 {
         let sums = run.grads.clone()
-        sums.push(run.loss)
+        sums.push(run.model.loss)
         p.accumulation = .Some(Accumulation { count, end, sums })
     }
     p

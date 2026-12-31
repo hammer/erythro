@@ -3,6 +3,7 @@ namespace erythro
 /// Per-program layout. The dense decoder partitions batches over one named
 /// axis, with optional storage sharding of the large projection matrices.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Training {
     model: Llama = Llama {}
     compute: str = "bf16"
@@ -72,32 +73,16 @@ priv fn training_layout(c: Training, p: Program) -> Mesh {
 }
 
 pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
+    assert c.validation_error() is .None
     let m = c.model.clone()
-    assert m.batch > 0 && m.length > 0 && m.vocab > 0 && m.layers > 0
-    assert m.width > 0 && m.hidden > 0 && m.heads > 0 && m.kv_heads > 0
-    assert m.width % (2 * m.heads) == 0 && m.heads % m.kv_heads == 0
-    if m.variants.sliding_window > 0 {
-        assert !c.scan_layers && m.variants.global_every > 1
-        assert m.variants.local_kv_heads == 0 || m.kv_heads % m.variants.local_kv_heads == 0
-    }
-    assert c.compute is "bf16" | "fp32"
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
-    assert c.z_loss >= 0.0
-    assert c.microbatches > 0 && m.batch % c.microbatches == 0
     m.batch = m.batch / c.microbatches
-    assert c.head_backward is "fp32" | "compute"
     let backward: DType = if c.head_backward is "compute" && compute is .Mixed { .BF16 } else { .F32 }
     let scale = if c.runtime_scale { input("qk_mult", [], .F32) } else { scalar(c.qk_mult) }
-    assert !c.remat_layers || !c.scan_layers
-    assert c.model.variants.attn_res_blocks == 0 || (!c.scan_layers && !c.remat_layers)
     let config = Vanilla { mult: scale, backward, scan: c.scan_layers, remat: c.remat_layers, linked: c.linked_attention, linked_loss: c.linked_loss, linked_embedding: c.linked_embedding, audit: c.audit }
     let p = vanilla_step(m, compute, config, c.z_loss, c.optimizer, c.microbatches)
     p.donate = c.donate
     p.precision = c.precision.clone()
-    if c.axes.is_empty() {
-        assert !c.fsdp
-        return p.lower()
-    }
-    assert !c.batch_axis.is_empty()
+    if c.axes.is_empty() { return p.lower() }
     p.partition(training_layout(c, p))
 }

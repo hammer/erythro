@@ -1,0 +1,64 @@
+namespace erythro
+
+priv fn expect_error(c: Training, field: str) needs { std.test.Asserts } {
+    let reason = c.validation_error() ?? ""
+    std.test.assert_msg(reason.contains(field), "expected $field, got '$reason'")
+}
+
+test "half RoPE requires even rotated pairs on local layers only when present" {
+    let cfg = Training { model: Llama { width: 24, variants: Variants {
+        rope_full_head: false, rope_global_layers: false, global_every: 2, sliding_window: 3
+    } } }
+    expect_error(cfg, "half RoPE")
+    cfg.model.layers = 1
+    assert cfg.validation_error() is .None
+    cfg.model.variants.rope_global_layers = true
+    expect_error(cfg, "half RoPE")
+    cfg.model.width = 32
+    assert cfg.validation_error() is .None
+}
+
+test "accumulation splits the batch before the mesh and FSDP also splits convolution channels" {
+    let cfg = Training {
+        axes: [Axis { name: "replica", size: 2 }, Axis { name: "data", size: 8 }],
+        microbatches: 2, fsdp: true, scan_layers: true,
+        model: Llama { batch: 24, kv_heads: 1, variants: Variants { sconv_k: true } }
+    }
+    expect_error(cfg, "microbatches")
+    cfg.model.batch = 16
+    expect_error(cfg, "sconv_k")
+    cfg.model.kv_heads = 2
+    assert cfg.validation_error() is .None
+    cfg.axes.push(Axis { name: "data", size: 1 })
+    expect_error(cfg, "distinct")
+}
+
+test "reject a bias correction denominator that rounds to zero" {
+    let cfg = Training { optimizer: Adam { b2: 0.999999999 } }
+    expect_error(cfg, "optimizer.b2")
+    cfg.optimizer.b2 = 0.999
+    assert cfg.validation_error() is .None
+    cfg.optimizer.hyperball = .Some(Hyperball { adam_lr: 0.001 })
+    expect_error(cfg, "clip")
+    cfg.optimizer.clip = 0.0
+    cfg.optimizer.decay = 0.0
+    assert cfg.validation_error() is .None
+}
+
+test "reject impossible or ambiguous decoder combinations before tracing" {
+    expect_error(Training { model: Llama { heads: 0 } }, "model.heads")
+    expect_error(Training { model: Llama { kv_heads: 0 } }, "model.kv_heads")
+    expect_error(Training { model: Llama { variants: Variants { mla_latent: 8 } } }, "model.kv_heads")
+    expect_error(Training { model: Llama { variants: Variants { sliding_window: 8, global_every: 0 } } }, "global_every")
+    expect_error(Training { model: Llama { variants: Variants { attn_res_blocks: 1 } }, scan_layers: true }, "scan_layers")
+    expect_error(Training { microbatches: 0 }, "microbatches")
+    expect_error(Training { compute: "fp16" }, "compute")
+    expect_error(Training { linked_loss: true, head_backward: "compute" }, "head_backward")
+}
+
+test "a misspelled training edit does not silently select the baseline" {
+    let invalid = try std.json.decode<Training>(r#"{"scan_layer":true}"#)
+    assert invalid.is_err()
+    let cfg = std.json.decode<Training>(r#"{"scan_layers":true}"#)?
+    assert cfg.scan_layers && cfg.validation_error() is .None
+}
