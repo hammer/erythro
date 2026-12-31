@@ -109,7 +109,7 @@ priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u
     feed
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct PipelineStep {
     step: u64
     loss: f32 = 0.0
