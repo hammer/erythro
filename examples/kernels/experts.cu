@@ -2,9 +2,9 @@
 // execution stream. No host read of a histogram, capacities or atomics.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cuda_pipeline_primitives.h>
 #include <mma.h>
 
-#include <climits>
 #include <cstdint>
 #include <type_traits>
 
@@ -151,6 +151,135 @@ __global__ void grouped(const T* left, const T* right, const int32_t* labels,
   }
 }
 
+// For sorted labels, each lane tests the last element of one of 32
+// adjacent ranges. Repeat the search inside the first unfinished range.
+__device__ int warp_boundary(const int32_t* labels, int m, int group) {
+  int lo = 0, hi = m;
+  const int lane = threadIdx.x % 32;
+  while (lo < hi) {
+    const int span = (hi - lo + 31) / 32;
+    const int edge = min(hi, lo + (lane + 1) * span);
+    int before = __popc(__ballot_sync(0xffffffffu, labels[edge - 1] < group));
+    lo = min(hi, lo + before * span);
+    if (span == 1) break;
+    hi = min(hi, lo + span);
+  }
+  return lo;
+}
+
+// Wide BF16 projections reuse each fragment across two output fragments
+// and overlap the next global read with the current tensor-core operations.
+// Every thread copies one 16-byte vector per operand. Widths divisible by
+// 64 guarantee alignment even when the first token of a group is ragged.
+constexpr int wide = 64;
+
+template <int width>
+__device__ void prefetch(B* dst, const B* src, int stride, int live) {
+  const int i = threadIdx.x / (width / 8), j = (threadIdx.x * 8) % width;
+  __pipeline_memcpy_async(dst + i * (width + 8) + j,
+                          i < live ? src + i * stride + j : src,
+                          16, i < live ? 0 : 16);
+}
+
+template <Product op>
+__global__ void grouped_wide(const B* left, const B* right, const int32_t* labels,
+                             B* dest, int m, int e, int n, int d) {
+  constexpr bool outer = op == Product::WeightGrad;
+  constexpr bool transposed = op == Product::Forward;
+  constexpr int wa = outer ? wide : step, wb = transposed ? step : wide;
+  constexpr int sa = wa + 8, sb = wb + 8;
+  using ALayout = std::conditional_t<outer, wmma::col_major, wmma::row_major>;
+  using BLayout = std::conditional_t<transposed, wmma::col_major, wmma::row_major>;
+  constexpr int stages = 4;
+  struct Inputs {
+    B a[stages][wide * step / wa * sa];
+    B b[stages][wide * step / wb * sb];
+  };
+  __shared__ __align__(32) union {
+    Inputs data;
+    float reduced[wide][wide];
+  } scratch;
+
+  const int row = blockIdx.y * wide, col = blockIdx.x * wide;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int wi = (warp / 2) * 32, wj = (warp % 2) * 32;
+  const int cols = outer ? d : n;
+  const int last = min(outer ? n : m, row + wide);
+  for (int first = row; first < last;) {
+    const int group = outer ? int(blockIdx.z) : labels[first];
+    int live = last - first;
+    if (!outer && labels[last - 1] != group)
+      live = warp_boundary(labels + first, last - first, group + 1);
+    if (group < 0 || group >= e) {
+      for (int i = warp; i < live; i += 4) {
+        B* out = dest + int64_t(first + i) * cols + col;
+        reinterpret_cast<__nv_bfloat162*>(out)[lane] = __float2bfloat162_rn(0.0f);
+      }
+      first += live;
+      continue;
+    }
+
+    const int lo = outer ? warp_boundary(labels, m, group) : 0;
+    const int hi = outer ? warp_boundary(labels, m, group + 1) : d;
+    const int64_t bank = int64_t(group) * n * d;
+    auto issue = [&](int k, int buf) {
+      const B* lhs = outer ? left + int64_t(k) * n + first
+                           : left + int64_t(first) * d + k;
+      const B* rhs = outer ? right + int64_t(k) * d + col
+                      : transposed ? right + bank + int64_t(col) * d + k
+                                   : right + bank + int64_t(k) * n + col;
+      prefetch<wa>(scratch.data.a[buf], lhs, outer ? n : d, outer ? hi - k : live);
+      prefetch<wb>(scratch.data.b[buf], rhs, transposed || outer ? d : n, transposed ? wide : hi - k);
+      __pipeline_commit();
+    };
+
+    #pragma unroll
+    for (int buf = 0; buf < stages - 1; ++buf) {
+      int k = lo + step * buf;
+      if (k < hi) issue(k, buf);
+      else __pipeline_commit();
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    for (int k = lo, buf = 0; k < hi; k += step, buf = (buf + 1) % stages) {
+      __pipeline_wait_prior(stages - 2);
+      __syncthreads();
+      const int next = k + step * (stages - 1);
+      if (next < hi) issue(next, (buf + stages - 1) % stages);
+      else __pipeline_commit();
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, B, ALayout> af[2];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, B, BLayout> bf[2];
+      #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        wmma::load_matrix_sync(af[i], scratch.data.a[buf] + (wi + i * 16) * (outer ? 1 : sa), sa);
+        wmma::load_matrix_sync(bf[i], scratch.data.b[buf] + (wj + i * 16) * (transposed ? sb : 1), sb);
+      }
+      #pragma unroll
+      for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], af[i], bf[j], acc[i][j]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 2; ++j)
+        wmma::store_matrix_sync(&scratch.reduced[wi + 16 * i][wj + 16 * j], acc[i][j],
+                                wide, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = warp; i < live; i += 4) {
+      B* out = dest + (outer ? bank : 0) + int64_t(first + i) * cols + col;
+      reinterpret_cast<__nv_bfloat162*>(out)[lane] =
+          __floats2bfloat162_rn(scratch.reduced[i][2 * lane], scratch.reduced[i][2 * lane + 1]);
+    }
+    __syncthreads();
+    first += live;
+  }
+}
+
 bool same(Buffer a, Buffer b) {
   auto x = a.dimensions(), y = b.dimensions();
   if (a.element_type() != b.element_type() || x.size() != y.size()) return false;
@@ -178,6 +307,15 @@ void launch(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
   int e = outer ? out.dimensions()[0] : b.dimensions()[0];
   int n = out.dimensions()[1];
   int d = outer ? out.dimensions()[2] : a.dimensions()[1];
+  if constexpr (std::is_same_v<T, B>) {
+    if (n % wide == 0 && d % wide == 0 && n >= 128 && d >= 128) {
+      dim3 dims((outer ? d : n) / wide, ((outer ? n : m) + wide - 1) / wide, outer ? e : 1);
+      grouped_wide<op><<<dims, threads, 0, stream>>>(
+          static_cast<const B*>(a.untyped_data()), static_cast<const B*>(b.untyped_data()),
+          ids.typed_data(), static_cast<B*>(out.untyped_data()), m, e, n, d);
+      return;
+    }
+  }
   dim3 grid(((outer ? d : n) + tile - 1) / tile,
             ((outer ? n : m) + tile - 1) / tile, outer ? e : 1);
   grouped<T, op><<<grid, threads, 0, stream>>>(

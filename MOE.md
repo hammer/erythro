@@ -65,7 +65,7 @@ To include routing, attention, the loss and AdamW, time a full BF16 update in Ri
 
 ### Use the CUDA projection kernels
 
-[experts.cu](examples/kernels/experts.cu) assigns each 32×32 output tile to one thread block. The BF16 path uses tensor cores with FP32 accumulation. The FP32 path uses full-precision multiply-adds. A block that spans multiple experts processes each segment separately. The weight gradient reduces all rows for one expert before rounding. No route counts move to the host.
+[experts.cu](examples/kernels/experts.cu) assigns each output tile to one thread block. BF16 projections with both widths at least 128 and divisible by 64 use 64×64 tiles and four stages of asynchronous copies. Other projections use 32×32 tiles. The BF16 path uses tensor cores with FP32 accumulation. The FP32 path uses full-precision multiply-adds. A block that spans multiple experts processes each segment separately. The weight gradient reduces all rows for one expert before rounding. No route counts move to the host.
 
 After the [CUDA setup](rill/README.md#measure-gpu-performance), set `include` to the [XLA header directory](FFI.md#register-a-kernel-through-pjrt). On H100 with CUDA 13, build the library, review it and authorize it explicitly.
 
@@ -82,7 +82,7 @@ The recipe helper sets `training.linked_experts` and binds `expert_expand` for t
 
 ### Split a bank between two owners
 
-The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
+The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
 
 This scheme sends the full token batch to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
 
