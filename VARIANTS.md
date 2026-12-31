@@ -9,7 +9,7 @@ export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
 .venv/bin/python check_variants.py
 ```
 
-All layers use global attention. The defaults retain the vanilla model. Each architecture change builds a new graph and requires a new checkpoint.
+The defaults retain the vanilla model with global attention in every layer. Each architecture change builds a new graph and requires a new checkpoint.
 
 | Flag | What changes |
 | --- | --- |
@@ -23,6 +23,20 @@ All layers use global attention. The defaults retain the vanilla model. Each arc
 | `--sconv-sites k attn mlp --sconv-kernel 3` | Apply a causal convolution at any subset of keys, attention output and MLP output. Segments bound the taps. The key width must divide evenly over devices. |
 
 [The gradient check](check_variants.py) changes initially neutral gates and taps, then compares loss, the recovered Grug parameters and every raw gradient on a packed batch. It covers selected scanned and unrolled configurations in FP32 and BF16. Small arithmetic differences can accumulate over many independent updates. Use `--replay` to measure one matched incoming step separately.
+
+### Mix local and global layers
+
+```sh
+.venv/bin/python check_windows.py
+.venv/bin/python belay.py --tiny --batch 16 --compute fp32 --steps 3 --warmup 1 --fresh \
+  --sliding-window 2 --global-every 3 --local-kv-heads 1 --rope local-half --reference-window-bounds
+```
+
+The window counts the current token. Every third layer in this example and always the last layer see all preceding tokens in the same document. The default interval with a window is four. Local GQA can use a prefix of the stored KV heads. Its count must divide the stored count. `--rope local-half` and `--rope local-full` rotate only local layers. Start with unrolled, materialized attention.
+
+The [pinned Grug scan](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/model.py#L1984-L1998) passes a full mask plus per-token FA4 lower bounds. The [reference kernel](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/lib/levanter/src/levanter/grug/attention/_core.py#L103-L144) ignores those bounds. For uniform attention over positions 0 through 3 and a window of two it returns 1.5. The correct answer is the mean of 2 and 3, or 2.5.
+
+For matched reference runs, explicitly pass `--reference-window-bounds`. This [policy](windows.py) applies the scan's selected bounds during reference computation and evaluation. The test compares it and a static local mask to independent means for four windows, then checks loss and gradients with a periodic and a forced final global layer. FA4 consumes the bounds directly and runs unchanged. Use contiguous packed documents with distinct segment IDs within each row.
 
 ### Reproduce an MLA precision discrepancy
 

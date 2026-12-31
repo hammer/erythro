@@ -98,6 +98,8 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     let norm = bank.weight("$path.input_layernorm", [c.width])
     let z = bank.norm(x, norm)
     let edits = c.variants
+    let local = local_layer(edits, index, c.layers)
+    if local { edits.rope_global_layers = true }
     if edits.sublayer_gated_norm { z = gated_norm(mut bank, "$path.attn_gated_norm", z) }
     let attn = "$path.self_attn"
     let wq = bank.weight("$attn.q_proj", [c.width, c.width])
@@ -124,6 +126,10 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     k = k.reshape([c.batch, c.length, c.kv_heads, dim])
     if edits.mla_key_offset { k = offset_keys(k, segments) }
     let v = linear(source, wv).reshape(k.shape())
+    if local && edits.local_kv_heads > 0 && edits.local_kv_heads < c.kv_heads {
+        k = align_heads(k.slice(2, 0, edits.local_kv_heads, 1), c.kv_heads)
+        v = align_heads(v.slice(2, 0, edits.local_kv_heads, 1), c.kv_heads)
+    }
     let ctx = match bank.recipe {
         .Llama => {
             let rq = rotary(q, pos, 10000.0).cast(bank.scores)
@@ -136,7 +142,8 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             if config.linked {
                 packed_attention(rq, rk, v, allowed)
             } else {
-                attention(rq, align_heads(rk, c.heads), align_heads(v, c.heads), allowed, .F32)
+                let mask = if local { causal_mask(segments, edits.sliding_window) } else { allowed }
+                attention(rq, align_heads(rk, c.heads), align_heads(v, c.heads), mask, .F32)
             }
         }
     }

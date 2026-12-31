@@ -11,6 +11,7 @@ import jmp
 import numpy as np
 
 import belay
+import windows
 from host import jit
 
 GATES = (
@@ -21,7 +22,7 @@ GATES = (
 )
 
 
-def check(mesh, flags, compute, seed, scan, *, strict=False):
+def check(mesh, flags, compute, seed, scan, *, strict=False, layers=2):
     options = belay.parse_args(
         ["--batch", "16", "--tiny", "--fresh", "--seed", str(seed), *flags]
     )
@@ -30,7 +31,7 @@ def check(mesh, flags, compute, seed, scan, *, strict=False):
         hidden_dim=16,
         head_dim=4,
         intermediate_dim=48,
-        num_layers=2,
+        num_layers=layers,
         vocab_size=32,
         initializer_std=0.125,
         max_seq_len=8,
@@ -38,7 +39,8 @@ def check(mesh, flags, compute, seed, scan, *, strict=False):
     )
     optimizer = belay.AdamConfig(learning_rate=0.001).build(belay.STEPS)
     dtype = jnp.float32 if compute == "fp32" else jnp.bfloat16
-    mp = jmp.Policy(jnp.float32, dtype, dtype)
+    policy = windows.WindowPolicy if options.reference_window_bounds else jmp.Policy
+    mp = policy(jnp.float32, dtype, dtype)
     state = jax.jit(
         lambda key: belay.train.initial_state(
             model, optimizer=optimizer, mp=mp, key=key
@@ -91,6 +93,7 @@ def check(mesh, flags, compute, seed, scan, *, strict=False):
         model=dict(
             batch=options.batch,
             hidden=model.intermediate_dim,
+            layers=model.num_layers,
             kv_heads=model.num_kv_heads,
             **belay.variant_fields(model),
         ),

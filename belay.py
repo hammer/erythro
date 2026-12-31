@@ -28,6 +28,7 @@ from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 
 import hyperball
+import windows
 from audit import audit_step, restore_adam
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
@@ -70,13 +71,17 @@ def configure_variants(model, options):
         if options.mla_latent
         else options.kv_heads or model.num_kv_heads
     )
+    if options.local_kv_heads and kv_heads % options.local_kv_heads:
+        raise ValueError("Local KV heads must divide stored KV heads")
     if model.num_heads % kv_heads:
         raise ValueError("KV heads must divide the number of query heads")
     return dataclasses.replace(
         model,
         num_kv_heads=kv_heads,
         global_kv_heads=kv_heads,
-        local_kv_heads=kv_heads,
+        local_kv_heads=options.local_kv_heads or kv_heads,
+        sliding_window=options.sliding_window or model.sliding_window,
+        global_every=(options.global_every or 4) if options.sliding_window else 1,
         intermediate_dim=options.hidden or model.intermediate_dim,
         attn_xsa=options.attn_xsa,
         attn_output_gate=options.attn_output_gate,
@@ -86,8 +91,8 @@ def configure_variants(model, options):
         mla_key_offset=options.mla_key_offset,
         mla_q_norm=options.mla_norm == "query",
         mla_k_norm=options.mla_norm == "key",
-        rope_global_layers=options.rope != "none",
-        rope_full_head=options.rope != "half",
+        rope_global_layers=options.rope in ("full", "half"),
+        rope_full_head=options.rope not in ("half", "local-half"),
         embed_gated_norm=options.embed_gated_norm,
         sublayer_gated_norm=options.sublayer_gated_norm,
         final_gated_norm=options.final_gated_norm,
@@ -104,6 +109,12 @@ def variant_fields(model):
         for key, default in VANILLA_VARIANTS.items()
         if getattr(model, key) != default
     }
+    if model.global_every > 1:
+        variants.update(
+            sliding_window=model.sliding_window,
+            global_every=model.global_every,
+            local_kv_heads=model.local_kv_heads,
+        )
     if model.mla:
         variants.update(
             mla_latent=model.mla_kv_latent_dim,
@@ -610,6 +621,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     if options.optimizer == "muonh":
         experiment["optimizer_config"] = config["optimizer"]
         experiment["replicated_grug_stacks"] = mesh.size == 1
+    if options.sliding_window:
+        experiment["reference_window_bounds"] = options.reference_window_bounds
     report(**experiment)
     if options.compile_only:
         compile_erythro(config, runtime, mesh, options.attention)
@@ -620,7 +633,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         )
     start = perf_counter()
     dtype = jnp.float32 if options.compute == "fp32" else jnp.bfloat16
-    mp = jmp.Policy(jnp.float32, dtype, dtype)
+    policy = windows.WindowPolicy if options.reference_window_bounds else jmp.Policy
+    mp = policy(jnp.float32, dtype, dtype)
     optimizer = (
         hyperball.reference(optimizer_config, STEPS, mesh)
         if options.optimizer == "muonh"
@@ -1041,7 +1055,7 @@ def parse_args(argv=None):
         choices=("query", "key"),
         help="normalize only one side of MLA attention",
     )
-    parser.add_argument("--rope", choices=("full", "half", "none"), default="full")
+    windows.add_arguments(parser)
     parser.add_argument("--embed-gated-norm", action="store_true")
     parser.add_argument("--sublayer-gated-norm", action="store_true")
     parser.add_argument("--final-gated-norm", action="store_true")
@@ -1080,6 +1094,7 @@ def parse_args(argv=None):
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args(argv)
+    windows.validate(parser, options)
     if options.optimizer == "muonh":
         if options.audit or options.replay not in (None, "current"):
             parser.error(

@@ -1,6 +1,6 @@
 namespace erythro
 
-/// Architecture edits on Grug's dense, all-global attention stack.
+/// Architecture edits on Grug's dense attention stack.
 @derive(Copy, Eq, std.Json)
 pub struct Variants {
     attn_xsa: bool = false
@@ -11,6 +11,9 @@ pub struct Variants {
     embed_gated_norm: bool = false
     sublayer_gated_norm: bool = false
     final_gated_norm: bool = false
+    sliding_window: u64 = 0
+    global_every: u64 = 1
+    local_kv_heads: u64 = 0
     mla_latent: u64 = 0
     mla_key_offset: bool = false
     mla_k_norm: bool = false
@@ -42,4 +45,9 @@ priv fn offset_keys(keys: Tensor, segments: Tensor) -> Tensor needs { Trace } {
     let ids = segments.pad(1, 1, 0, 0).slice(1, 0, s[1], 1)
     let same = ids.equal(segments).expand(first.shape(), [0, 1])
     same.choose(previous, first.fill(0.0)).concat(rest, 3)
+}
+
+/// Every Nth layer and the last layer use global context in Grug.
+priv fn local_layer(edits: Variants, index: u64, depth: u64) -> bool {
+    edits.sliding_window > 0 && index + 1 < depth && (index + 1) % edits.global_every != 0
 }
