@@ -7,7 +7,7 @@ if [[ $# != 2 ]]; then
 fi
 plugin=$(realpath -- "$1")
 include=$(realpath -- "$2")
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"

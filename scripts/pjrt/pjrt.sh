@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Discover only plugins in the trusted directory supplied by the caller.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-source "$root/pjrt_cache.sh"
-source "$root/cuda_runtime.sh"
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$dir/../.." && pwd -P)
+source "$dir/pjrt_cache.sh"
+source "$dir/cuda_runtime.sh"
 
 usage() {
     echo "usage: $0 list DIR
@@ -93,8 +94,8 @@ visible() {
 [[ $# -ge 2 && -n $2 ]] || usage
 if [[ $1 == install && $# == 3 ]]; then
     case $3 in
-        cpu) exec "$root/build_native.sh" "$2" ;;
-        cuda) exec "$root/install_cuda.sh" "$2" ;;
+        cpu) exec "$dir/build_native.sh" "$2" ;;
+        cuda) exec "$dir/install_cuda.sh" "$2" ;;
     esac
 fi
 case $1 in

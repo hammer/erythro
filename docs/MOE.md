@@ -1,6 +1,6 @@
 # Train a mixture of experts
 
-The [Blood decoder](rill/model/llama.blood) can replace a dense feed-forward layer with a router and a bank of SwiGLU experts. [Build Rill](rill/README.md#first-run) and install a CPU plugin first. Run the following from the repository root.
+The [Blood decoder](../rill/model/llama.blood) can replace a dense feed-forward layer with a router and a bank of SwiGLU experts. [Build Rill](../rill/README.md#first-run) and install a CPU plugin first. Run the following from the repository root.
 
 ## Compare a dense and a sparse decoder
 
@@ -13,7 +13,7 @@ moe='{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts
 ./rill/run compare .pjrt "{\"baseline\":$dense,\"candidate\":$moe,\"trial\":{\"steps\":8,\"seeds\":[31,17,37]}}"
 ```
 
-Inspect each pair’s `loss_delta` and update times. A negative delta favors the sparse model on the held-out batch. For a byte-level trial on local data, follow [the two-file example](PJRT.md#train-a-mixture-of-experts-on-two-files). To vary the balancing penalty alone, use [the paired routing experiment](README.md#try-it-on-cpu).
+Inspect each pair’s `loss_delta` and update times. A negative delta favors the sparse model on the held-out batch. For a byte-level trial on local data, follow [the two-file example](PJRT.md#train-a-mixture-of-experts-on-two-files). To vary the balancing penalty alone, use [the paired routing experiment](../README.md#try-it-on-cpu).
 
 ## Set the routing policy
 
@@ -26,27 +26,27 @@ Inspect each pair’s `loss_delta` and update times. A negative delta favors the
 
 `model.hidden` sets the width of each expert and of any leading dense layer. Router weights have shape `[experts, width]`. Expert weights have shape `[experts, out, in]`. Scanning stacks a leading layer dimension. AdamW updates the whole bank, so a weight can change through momentum or weight decay even when no token selects that expert. With Hyperball, the router uses Adam and each expert projection keeps its own Frobenius norm.
 
-The [default router](rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
+The [default router](../rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
 
-Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.layers.N.mlp.counts` on the forward-only `score` graph. N is the zero-based layer number including any dense prefix. Routes have shape `[batch, length, k]`. Counts include every position that executed the block, even ones with zero loss weight. They sum to `batch × length × k` per routed layer. Rill reports the final validation histograms under `runs[].expert_counts` in train mode. To inspect each training batch, [save route archives](rill/README.md#observe-expert-routing). Inspect these histograms across batches to find unused experts.
+Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.layers.N.mlp.counts` on the forward-only `score` graph. N is the zero-based layer number including any dense prefix. Routes have shape `[batch, length, k]`. Counts include every position that executed the block, even ones with zero loss weight. They sum to `batch × length × k` per routed layer. Rill reports the final validation histograms under `runs[].expert_counts` in train mode. To inspect each training batch, [save route archives](../rill/README.md#observe-expert-routing). Inspect these histograms across batches to find unused experts.
 
 ## What the checks establish
 
-Run `./erythro native-check .pjrt` after `blood build --release` to exercise top-1, top-2, tie breaking and counts in Blood. The [optional comparison environment](integrations/levanter/VALIDATION.md) adds independent tests.
+Run `./erythro native-check .pjrt` after `blood build erythro.main --release -o erythro` to exercise top-1, top-2, tie breaking and counts in Blood. The [optional comparison environment](../integrations/levanter/VALIDATION.md) adds independent tests.
 
-[The tests](integrations/levanter/test_moe.py) compare a complete one-layer model with its attention output zeroed against a float64 NumPy calculation that evaluates **all** experts. They check top-1 and top-2 routes, counts, loss and finite differences for every router, expert and embedding entry. Other checks exercise shared branches, tied logits, scanned layers, microbatch accumulation, expert norms and partitioning of the width across two logical CPU devices.
+[The tests](../integrations/levanter/test_moe.py) compare a complete one-layer model with its attention output zeroed against a float64 NumPy calculation that evaluates **all** experts. They check top-1 and top-2 routes, counts, loss and finite differences for every router, expert and embedding entry. Other checks exercise shared branches, tied logits, scanned layers, microbatch accumulation, expert norms and partitioning of the width across two logical CPU devices.
 
 ## Group expert rows
 
-For small projections the decoder gathers the selected weights. Once `tokens × k × width × hidden` reaches 1,048,576 elements per projection it [groups rows by expert](rill/model/snowball.blood) instead. Each row carries its original slot so the sum still follows top-k order. The [grouped dot](core/grouped.blood) processes at most 32 consecutive rows from the same expert at once. The reverse pass recomputes the hidden activations and adds each tile’s weight gradients into an FP32 bank. This bounds storage for expanded activations by `tokens × k × (width + hidden)` and removes the expansion of expert weights per token.
+For small projections the decoder gathers the selected weights. Once `tokens × k × width × hidden` reaches 1,048,576 elements per projection it [groups rows by expert](../rill/model/snowball.blood) instead. Each row carries its original slot so the sum still follows top-k order. The [grouped dot](../core/grouped.blood) processes at most 32 consecutive rows from the same expert at once. The reverse pass recomputes the hidden activations and adds each tile’s weight gradients into an FP32 bank. This bounds storage for expanded activations by `tokens × k × (width + hidden)` and removes the expansion of expert weights per token.
 
 The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./erythro expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
 
-The `balance` setting adds a training penalty for uneven routing. No token is dropped to meet a capacity limit. The [optional expert-parallel comparison](integrations/levanter/EXPERTS.md) explores capacity limits and other transports.
+The `balance` setting adds a training penalty for uneven routing. No token is dropped to meet a capacity limit. The [optional expert-parallel comparison](../integrations/levanter/EXPERTS.md) explores capacity limits and other transports.
 
 ### Time the local expert bank
 
-Build both commands as above and install NumPy. The [comparison](benchmarks/experts/compare.py) runs 2,048 tokens with 64 experts and six selections per token. It checks the output and five gradients against an independent FP32 calculation for normal, skewed and heavily concentrated loads. In the third case 58 idle experts must have exactly zero gradients. The native check separately exercises groups of 1, 31, 32, 33 and 97 rows.
+Build both commands as above and install NumPy. The [comparison](../benchmarks/experts/compare.py) runs 2,048 tokens with 64 experts and six selections per token. It checks the output and five gradients against an independent FP32 calculation for normal, skewed and heavily concentrated loads. In the third case 58 idle experts must have exactly zero gradients. The native check separately exercises groups of 1, 31, 32, 33 and 97 rows.
 
 ```sh
 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py --bf16 --gather
@@ -65,9 +65,9 @@ To include routing, attention, the loss and AdamW, time a full BF16 update in Ri
 
 ### Use the CUDA projection kernels
 
-[experts.cu](examples/kernels/experts.cu) assigns each output tile to one thread block. BF16 projections with both widths at least 128 and divisible by 64 use 64×64 tiles and four stages of asynchronous copies. Other projections use 32×32 tiles. The BF16 path uses tensor cores with FP32 accumulation. The FP32 path uses full-precision multiply-adds. A block that spans multiple experts processes each segment separately. The weight gradient reduces all rows for one expert before rounding. No route counts move to the host.
+[experts.cu](../examples/kernels/experts.cu) assigns each output tile to one thread block. BF16 projections with both widths at least 128 and divisible by 64 use 64×64 tiles and four stages of asynchronous copies. Other projections use 32×32 tiles. The BF16 path uses tensor cores with FP32 accumulation. The FP32 path uses full-precision multiply-adds. A block that spans multiple experts processes each segment separately. The weight gradient reduces all rows for one expert before rounding. No route counts move to the host.
 
-After the [CUDA setup](rill/README.md#measure-gpu-performance), set `include` to the [XLA header directory](FFI.md#register-a-kernel-through-pjrt). On H100 with CUDA 13, build the library, review it and authorize it explicitly.
+After the [CUDA setup](../rill/README.md#measure-gpu-performance), set `include` to the [XLA header directory](FFI.md#register-a-kernel-through-pjrt). On H100 with CUDA 13, build the library, review it and authorize it explicitly.
 
 ```sh
 nvcc -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 --shared -Xcompiler=-fPIC \
@@ -124,7 +124,7 @@ During stream capture, `cudaMallocAsync` and `cudaFreeAsync` create graph-owned 
 
 ### Split a bank between two owners
 
-The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
+The [stage mesh](../rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](../core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
 
 This scheme sends the full token batch to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
 
@@ -139,7 +139,7 @@ The first two commands include sorting and exchange in the timing. The third use
 
 ### Time a full-width bank without a host copy of every gradient
 
-After checking the same library on smaller random inputs, use [the resident-input benchmark](benchmarks/experts/speed.py). A separate device program initializes a deterministic batch with 2,048 tokens, width 2,048, expert width 1,408, 64 experts and six selected per token. The timed executable receives ordinary input buffers. It performs routing by supplied IDs, all three projections and the full pullback. Use `--tokens 4096` to double the token count, `--load skew` to pin half the selections to a few experts, or `--load starve` to leave one owner idle.
+After checking the same library on smaller random inputs, use [the resident-input benchmark](../benchmarks/experts/speed.py). A separate device program initializes a deterministic batch with 2,048 tokens, width 2,048, expert width 1,408, 64 experts and six selected per token. The timed executable receives ordinary input buffers. It performs routing by supplied IDs, all three projections and the full pullback. Use `--tokens 4096` to double the token count, `--load skew` to pin half the selections to a few experts, or `--load starve` to leave one owner idle.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pjrt/experts.so
@@ -148,7 +148,7 @@ CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pj
 
 Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage and compiler temporaries tracked by PJRT. The default CUDA handler uses no global device workspace. The optional Hopper build uses CUDA's stream-ordered allocator for scratch, outside PJRT's memory metrics. Measure total device memory separately when comparing these builds. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
 
-Use [the eager grouped-mm control](benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. By default the PyTorch control exchanges BF16 slots. Add `--exchange tokens` to gather the scale factors, combine the slots locally and exchange FP32 token outputs as in Blood. The compiled graph may also fuse casts and collectives.
+Use [the eager grouped-mm control](../benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. By default the PyTorch control exchanges BF16 slots. Add `--exchange tokens` to gather the scale factors, combine the slots locally and exchange FP32 token outputs as in Blood. The compiled graph may also fuse casts and collectives.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=1 torchrun --standalone --nproc-per-node=2 \

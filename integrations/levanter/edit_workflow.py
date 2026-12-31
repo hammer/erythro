@@ -26,7 +26,10 @@ def change(path, old, new):
 def build(root):
     start = perf_counter()
     subprocess.run(
-        ["blood", "build", "--release"], cwd=root, check=True, stdout=sys.stderr
+        ["blood", "build", "erythro.main", "--release", "-o", "erythro"],
+        cwd=root,
+        check=True,
+        stdout=sys.stderr,
     )
     return perf_counter() - start
 
@@ -67,8 +70,9 @@ def trial(root, edit, iteration, engine, depth, rebuild):
 
 
 def benchmark(root, repeats):
-    for package in [".", "core", "rill", "rill/model"]:
-        (root / package).mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "workspace.blood", root / "workspace.blood")
+    for package in ["core", "cli", "rill", "rill/model"]:
+        (root / package).mkdir(parents=True, exist_ok=True)
         for source in (ROOT / package).glob("*.blood"):
             shutil.copyfile(source, root / package / source.name)
     (root / EDIT_STEP.parent).mkdir(parents=True)

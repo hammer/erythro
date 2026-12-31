@@ -12,16 +12,16 @@ With Erythro and Rill, you can follow one update from the model definition to th
 
 ## What’s in the repository
 
-Erythro traces tensor operations in Blood, differentiates the graph and lowers it to [StableHLO](https://openxla.org/stablehlo/spec). Rill uses Erythro to compile the training update and the held-out scorer. Both call XLA through the [PJRT C API](PJRT.md) directly from Blood. **The native training path runs on CPUs and NVIDIA GPUs without Python or JAX.**
+Erythro traces tensor operations in Blood, differentiates the graph and lowers it to [StableHLO](https://openxla.org/stablehlo/spec). Rill uses Erythro to compile the training update and the held-out scorer. Both call XLA through the [PJRT C API](docs/PJRT.md) directly from Blood. **The native training path runs on CPUs and NVIDIA GPUs without Python or JAX.**
 
 | Component | What you’ll find |
 | --- | --- |
-| [Erythro core](core/) | [Array operations and gradients](ARRAYS.md), graph transformations, sharding and the PJRT runtime. You can [use it without Rill](VALIDATION.md#use-erythro-without-the-decoder). |
-| [Erythro CLI](main.blood) | Commands to inspect graphs, check numerical results and probe devices. |
-| [Rill models](rill/model/) | [Dense and mixture-of-experts decoders](MOE.md), attention, routing, objectives and optimizers. [Follow one update through the source](rill/README.md#follow-an-update). |
+| [Erythro core](core/) | [Array operations and gradients](docs/ARRAYS.md), graph transformations, sharding and the PJRT runtime. You can [use it without Rill](docs/VALIDATION.md#use-erythro-without-the-decoder). |
+| [Erythro CLI](cli/main.blood) | Commands to inspect graphs, check numerical results and probe devices. |
+| [Rill models](rill/model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives and optimizers. [Follow one update through the source](rill/README.md#follow-an-update). |
 | [Rill trainer](rill/README.md) | Run planning, [paired comparisons](rill/README.md#compare-two-training-recipes), [routing traces](rill/README.md#observe-expert-routing) and [checkpoint recovery](rill/README.md#a-reproducible-edit). |
-| [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions or [typed native handlers](FFI.md). |
-| [Validation tools](VALIDATION.md) | Tools to [locate the first differing tensor](rill/README.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](rill/README.md#compare-two-builds-across-four-updates). |
+| [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions or [typed native handlers](docs/FFI.md). |
+| [Validation tools](docs/VALIDATION.md) | Tools to [locate the first differing tensor](rill/README.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](rill/README.md#compare-two-builds-across-four-updates). |
 | [Benchmarks](benchmarks/) | Experiments on [expert load balancing](benchmarks/balance/README.md) and [coding agent effort](benchmarks/ate/SUITE.md). |
 | [Marin comparisons](integrations/levanter/README.md) | Optional Python comparisons with NumPy, JAX, Levanter and Grug, including [Belay architecture experiments](integrations/levanter/BELAY.md). |
 
@@ -37,7 +37,7 @@ Rill supports two ways to train across devices on one host. [Data parallelism](r
 
 ## Try it on CPU
 
-On Linux x86-64, install [Blood 0.0.28, Clang 18 and the build tools](PJRT.md#build-and-run-on-linux-x86-64). You can inspect the full DeepSeek recipe without downloading weights or installing a device plugin.
+On Linux x86-64, install [Blood 0.0.28, Clang 18 and the build tools](docs/PJRT.md#build-and-run-on-linux-x86-64). You can inspect the full DeepSeek recipe without downloading weights or installing a device plugin.
 
 ```sh
 git clone https://github.com/hammer/erythro.git
@@ -51,13 +51,13 @@ The plan reports 15,706,484,224 parameters. The FP32 weights and Adam state alon
 To try training, run the same small model with and without a penalty for uneven expert use. The first command downloads and verifies the CPU plugin. The second uses two source files from this repository as training and validation data.
 
 ```sh
-./build_native.sh .pjrt
+./scripts/pjrt/build_native.sh .pjrt
 ./rill/run compare .pjrt benchmarks/balance/code.json
 ```
 
 The [walkthrough](benchmarks/balance/README.md) explains how to read the expert counts and held-out loss.
 
-[Standalone tensor program](check_core.sh) · [Train on your own files](PJRT.md#train-a-mixture-of-experts-on-two-files) · [Run on NVIDIA GPUs](PLUGINS.md#nvidia)
+[Standalone tensor program](scripts/checks/check_core.sh) · [Train on your own files](docs/PJRT.md#train-a-mixture-of-experts-on-two-files) · [Run on NVIDIA GPUs](docs/PLUGINS.md#nvidia)
 
 ## Origins
 

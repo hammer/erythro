@@ -60,7 +60,7 @@ The report separates compilation by stage, synchronized forward and backward gro
 
 ## Use GPUs and save results
 
-Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](../PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
+Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](../docs/PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
 
 For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Rill writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
 

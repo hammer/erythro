@@ -1,9 +1,9 @@
 # Reference checks for array programs
 
-Start with [the array operations](../../ARRAYS.md) and install the [JAX CPU environment](VALIDATION.md#install-the-jax-cpu-environment). Run from the repository root with the environment active.
+Start with [the array operations](../../docs/ARRAYS.md) and install the [JAX CPU environment](VALIDATION.md#install-the-jax-cpu-environment). Run from the repository root with the environment active.
 
 ```sh
-blood build --release
+blood build erythro.main --release -o erythro
 JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 python -m unittest discover -s integrations/levanter -p 'test_indexing.py'
 JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 python -m unittest discover -s integrations/levanter -p 'test_partition.py'
 JAX_PLATFORMS=cpu python -m unittest discover -s integrations/levanter -p 'test_remat.py'

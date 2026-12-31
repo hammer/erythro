@@ -7,20 +7,20 @@ if [[ $# != 1 || -z $1 ]]; then
     exit 2
 fi
 plugin=$(realpath -m -- "$1")
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$root"
 blood check
 blood lint
 blood test
 blood test --engine native
-blood build --release
+blood build erythro.main --release -o erythro
 blood build rill.main --release -o rill/run
 ./rill/run plan rill/examples/trace.json
-./build_native.sh "$plugin"
-./check_pjrt_cache.sh "$plugin"
-./check_plugins.sh "$plugin"
-./check_core.sh "$plugin"
-./check_kernels.sh "$plugin"
+./scripts/pjrt/build_native.sh "$plugin"
+./scripts/checks/check_pjrt_cache.sh "$plugin"
+./scripts/checks/check_plugins.sh "$plugin"
+./scripts/checks/check_core.sh "$plugin"
+./scripts/checks/check_kernels.sh "$plugin"
 
 # A child process has no interpreter, external compiler or library search path.
 native() {

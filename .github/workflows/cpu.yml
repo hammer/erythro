@@ -22,10 +22,10 @@ jobs:
       - name: Train from an isolated source tree
         run: |
           mkdir "$RUNNER_TEMP/native"
-          git archive HEAD -- '*.blood' '*.sh' '*.json' 'examples/kernels/*.mlir' cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
+          git archive HEAD -- '*.blood' '*.sh' '*.json' 'examples/kernels/*.mlir' scripts/pjrt/cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
           cd "$RUNNER_TEMP/native"
           git init -q
-          ./check_native.sh "$RUNNER_TEMP/pjrt"
+          ./scripts/checks/check_native.sh "$RUNNER_TEMP/pjrt"
 
   reference:
     name: ${{ matrix.suite }}
@@ -50,15 +50,15 @@ jobs:
           python-version: "3.12"
       - name: Build the reference workload
         run: |
-          blood build --release
-          ./build_native.sh "$RUNNER_TEMP/pjrt"
+          blood build erythro.main --release -o erythro
+          ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt"
           echo "PLUGIN=$RUNNER_TEMP/pjrt/pjrt_cpu.so" >> "$GITHUB_ENV"
       - name: Verify graph diagnostics and generated bindings
         if: matrix.suite == 'NumPy and tools'
         run: |
           python -m unittest discover -s tools
           python "$REF/verify.py" --through graph --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
-          ./pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
+          ./scripts/pjrt/pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
           python tools/generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
       - name: Exercise the Python worker and Rill without JAX
         if: matrix.suite == 'NumPy and tools'
@@ -87,8 +87,8 @@ jobs:
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/ffi/ffi_gate.cc -o "$RUNNER_TEMP/libgate.so"
           blood build rill.main --release -o rill/run
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o "$RUNNER_TEMP/embedding.so"
-          ./check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
-          ./check_linker.sh "$RUNNER_TEMP/pjrt" "$include"
+          ./scripts/checks/check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
+          ./scripts/checks/check_linker.sh "$RUNNER_TEMP/pjrt" "$include"
           env -i PATH=/nonexistent ./erythro native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
       - name: Compare a decoder edit and run the reference suite
         if: matrix.suite == 'JAX comparisons'

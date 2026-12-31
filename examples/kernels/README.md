@@ -1,6 +1,6 @@
 # Replace a training kernel
 
-The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Erythro](../../PJRT.md#build-and-run-on-linux-x86-64) and [Rill](../../rill/README.md#first-run) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
+The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Erythro](../../docs/PJRT.md#build-and-run-on-linux-x86-64) and [Rill](../../rill/README.md#first-run) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
 
 ## Compare a StableHLO function with the built-in gradient
 
@@ -9,10 +9,10 @@ When a token appears twice, both occurrences must contribute to its embedding gr
 ```sh
 ./erythro kernels '{"compute":"fp32","linked_embedding":true}'
 ./rill/run compare .pjrt rill/examples/kernels.json
-./check_kernels.sh .pjrt
+./scripts/checks/check_kernels.sh .pjrt
 ```
 
-Expect two ties on CPU. The [check](../../check_kernels.sh) then substitutes [a deliberately wrong gradient](zero.mlir) at the same path. This must change the result and invalidate an earlier checkpoint.
+Expect two ties on CPU. The [check](../../scripts/checks/check_kernels.sh) then substitutes [a deliberately wrong gradient](zero.mlir) at the same path. This must change the result and invalidate an earlier checkpoint.
 
 For a single FP32 run, put the binding in the training object. For Erythro’s default BF16 setting use [embedding_bf16.mlir](embedding_bf16.mlir) instead. It adds repeated rows in FP32 and rounds once at the end.
 
@@ -32,24 +32,24 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 | `linked_attention` | `packed` computes attention. `packed_vjp` returns query, key and value gradients. Bind the matching `packed_window_N` and `packed_window_N_vjp` for each requested local window. |
 | `linked_loss` | `objective` returns the scalar loss and gradients for the hidden states and output projection. |
 
-Each StableHLO file defines one entry named `@main` or the requested symbol. Inside `module { ... }`, add `func.func private` helpers with static tensor signatures and use `func.call` or `call` between them. [This BF16 example](embedding_helpers.mlir) calls a private scatter function that accumulates in FP32. The two-device check in `./check_kernels.sh` compares its held-out loss with the built-in gradient.
+Each StableHLO file defines one entry named `@main` or the requested symbol. Inside `module { ... }`, add `func.func private` helpers with static tensor signatures and use `func.call` or `call` between them. [This BF16 example](embedding_helpers.mlir) calls a private scatter function that accumulates in FP32. The two-device check in `./scripts/checks/check_kernels.sh` compares its held-out loss with the built-in gradient.
 
 The [importer](../../core/kernel_text.blood) checks the entry signature and gives each helper a binding-specific name. Use simple ASCII identifiers. Calls may refer to later definitions. Duplicate names, recursion, external references, sharding directives and custom calls fail at import. The caller owns the mesh. XLA verifies the operations and types at each call site at compile time. With Rill’s `check_finite`, a nonfinite kernel output is reported at the call boundary. Verify each function separately to locate errors inside it.
 
 ## Try a typed CPU handler
 
-[embedding.cc](embedding.cc) implements the same pullback in a shared library. Set `include` to the [XLA FFI header directory](../../FFI.md#register-a-kernel-through-pjrt) and compile the example with a C++17 compiler.
+[embedding.cc](embedding.cc) implements the same pullback in a shared library. Set `include` to the [XLA FFI header directory](../../docs/FFI.md#register-a-kernel-through-pjrt) and compile the example with a C++17 compiler.
 
 ```sh
 g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o .pjrt/embedding.so
 model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./.pjrt/embedding.so","handler":"erythro_embedding_vjp"}}]}'
 ./rill/run train .pjrt "{\"training\":$model}" --allow-ffi
-./check_kernels.sh .pjrt .pjrt/embedding.so
+./scripts/checks/check_kernels.sh .pjrt .pjrt/embedding.so
 ```
 
 Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./erythro native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
 
-Use a matching platform. The gate accepts a single device. See the sharding rules below for embeddings and expert projections. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
+Use a matching platform. The gate accepts a single device. See the sharding rules below for embeddings and expert projections. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../cli/native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
 
 ```json
 {
@@ -62,7 +62,7 @@ Use a matching platform. The gate accepts a single device. See the sharding rule
 }
 ```
 
-List minor-to-major permutations for each input and then each result. Attributes use F32 and I64. An alias requires one result of the same shape, dtype and layout as the specified input. Declare the backward handler separately. For this gate the pullback uses the same attributes, layouts `[[0,1],[0],[0],[0,1],[0,1],[0]]` and no alias. It takes the three original inputs and a matrix cotangent, then returns the matrix and weight gradients. Run [the FFI checks](../../FFI.md#register-a-kernel-through-pjrt) to exercise the gate through both call paths.
+List minor-to-major permutations for each input and then each result. Attributes use F32 and I64. An alias requires one result of the same shape, dtype and layout as the specified input. Declare the backward handler separately. For this gate the pullback uses the same attributes, layouts `[[0,1],[0],[0],[0,1],[0,1],[0]]` and no alias. It takes the three original inputs and a matrix cotangent, then returns the matrix and weight gradients. Run [the FFI checks](../../docs/FFI.md#register-a-kernel-through-pjrt) to exercise the gate through both call paths.
 
 ## Reuse after a rebuild
 
@@ -85,7 +85,7 @@ For a dynamically linked handler, list each dependency that can change the calcu
 To measure restart costs on CPU, build Rill, then run the following with the same XLA headers used for the example handler.
 
 ```sh
-./check_linker.sh .pjrt "$include"
+./scripts/checks/check_linker.sh .pjrt "$include"
 ```
 
 This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Rill’s combined trace and compile time in milliseconds. Linked StableHLO can reuse the executable cache. Registering an FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
@@ -101,13 +101,13 @@ let g = grad(y.total().scale(3.0), [x, w])
 let caller = freeze([y.named("y"), g[0].named("dx"), g[1].named("dw")]).lower()
 ```
 
-Here `product` takes `x` and `w` and returns one tensor. The pullback receives `x`, `w` and the output cotangent. It returns one gradient per floating input in order. Each name has one static signature per program. Only functions used by the trace require bindings. See [the runnable product check](../../native.blood) and [packed attention](../../core/packed.blood). For a custom derivative of an existing operation use `Tensor.custom_vjp`.
+Here `product` takes `x` and `w` and returns one tensor. The pullback receives `x`, `w` and the output cotangent. It returns one gradient per floating input in order. Each name has one static signature per program. Only functions used by the trace require bindings. See [the runnable product check](../../cli/native.blood) and [packed attention](../../core/packed.blood). For a custom derivative of an existing operation use `Tensor.custom_vjp`.
 
 For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target, FfiOptions {})` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../core/kernel_files.blood) handle linking and registration.
 
 ## Compare embedding implementations on H100
 
-Build Erythro and Rill in release mode, install the [CUDA plugin](../../PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
+Build Erythro and Rill in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
 
 ~~~sh
 nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
@@ -123,6 +123,6 @@ The timing command starts with the paired recipe, tests the MoE mesh and forces 
 | Built-in or linked StableHLO embedding | One device or a data mesh | Specialize to global microbatch shapes. |
 | Example CUDA embedding FFI | One device with FP32 or BF16, data mesh with FP32 | The CPU example accepts FP32. No explicit layouts, aliases or attributes on the mesh. |
 | Linked gate and pullback | One device | Explicit layouts and attributes, forward alias. |
-| [Linked expert projections](../../MOE.md) | Local or two owners per DeepSeek stage | Use the matching expert library. Ordinary replicated training binds the library on one device. |
+| [Linked expert projections](../../docs/MOE.md) | Local or two owners per DeepSeek stage | Use the matching expert library. Ordinary replicated training binds the library on one device. |
 
 With P data partitions, a microbatch of B sequences of length L and hidden width W gives the FFI handler local IDs [B/P,L] and cotangents [B/P,L,W]. Each rank sums repeated rows into a complete FP32 table. The caller sums the partial tables across ranks before the optimizer update. The [CUDA example](embedding_cuda.cu) scans all token positions for each table entry. Use it for small-vocabulary validation. Its cost grows with vocabulary size even when a batch touches very few rows.

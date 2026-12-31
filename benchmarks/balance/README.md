@@ -4,15 +4,15 @@ Use Rill to test how a load-balancing penalty changes training. The optional Pit
 
 ## Test the effect on training
 
-From the workspace root on Linux x86-64, use [Blood 0.0.28 and the CPU plugin](../../PJRT.md). This experiment runs without Python.
+From the workspace root on Linux x86-64, use [Blood 0.0.28 and the CPU plugin](../../docs/PJRT.md). This experiment runs without Python.
 
 ```sh
-./build_native.sh .pjrt
+./scripts/pjrt/build_native.sh .pjrt
 blood build rill.main --release -o rill/run
 ./rill/run compare .pjrt benchmarks/balance/code.json
 ```
 
-Use `compare-cuda` for a single NVIDIA GPU with the [CUDA plugin](../../PLUGINS.md#nvidia). The [paired recipe](code.json) switches the balance coefficient from zero to 0.01, holding the rest of training fixed. This uses the first 12,288 bytes of `rill/model/llama.blood` for training and 256 bytes of `core/scan.blood` for scoring. Pin the repository revision when comparing results. No external downloads are needed after installation.
+Use `compare-cuda` for a single NVIDIA GPU with the [CUDA plugin](../../docs/PLUGINS.md#nvidia). The [paired recipe](code.json) switches the balance coefficient from zero to 0.01, holding the rest of training fixed. This uses the first 12,288 bytes of `rill/model/llama.blood` for training and 256 bytes of `core/scan.blood` for scoring. Pin the repository revision when comparing results. No external downloads are needed after installation.
 
 For each seed and routed layer, divide the largest final expert count by that layer's mean count. A value of 1 indicates equal load. Average those ratios across layers and seeds. Check held-out loss separately. The counts include all 256 positions. The loss covers the 252 next-token targets after row ends are masked. This is a small integration experiment on related source files. The held-out sample is too small to choose a production coefficient.
 
@@ -33,7 +33,7 @@ python benchmarks/balance/compare.py --pith ../pith-train --pjrt-dir .pjrt --sca
 - PithTrain runs eagerly by default. Also report `--compile` when comparing compiled execution. This requires `torch.compile(fullgraph=True)` with a separate autograd call and enables dynamic output shape tracing for the pinned implementation's `bincount`. A compiler failure stops the run. The full PithTrain model compiles larger regions than this isolated loss.
 - Use `--scatter` to measure [3110943](https://github.com/mlc-ai/pith-train/blob/3110943ec2366365fd8d7a73f3b15ecc075b4374/pithtrain/modules/load_balance.py), which removes a GPU synchronization in counting. For the strongest control, include softmax and use `--joint` to compile the loss and derivative together with `torch.func.grad_and_value`. This changes how the harness executes the unmodified PithTrain function. The standalone Rill probe uses HIGHEST dot precision. Training recipes can select other precisions.
 - On CUDA, replace `--joint` with `--replay` to capture this joint implementation into a CUDA graph on a side stream. This needs `--scatter --cuda`. The wrapper warms the joint function three times and captures it once before timing replay. The capture cost is part of `first_ns`. Both inputs and outputs now keep fixed addresses across calls for PithTrain. Rill still dispatches through PJRT with fresh outputs. The driver reads the loss and gradient after a real replay. This is an additional optimized control, independent of the training framework's default execution mode.
-- The CPU experiment restricts both children to the same logical core. To run on NVIDIA hardware, install the [CUDA PJRT plugin](../../PLUGINS.md#nvidia), use a CUDA build of PyTorch, set `CUDA_VISIBLE_DEVICES` to one device and add `--cuda`. For a bundled CUDA runtime, follow the [shell setup](../../rill/README.md#measure-gpu-performance) before running the driver. Both workers wait for every dispatch before issuing the next call.
+- The CPU experiment restricts both children to the same logical core. To run on NVIDIA hardware, install the [CUDA PJRT plugin](../../docs/PLUGINS.md#nvidia), use a CUDA build of PyTorch, set `CUDA_VISIBLE_DEVICES` to one device and add `--cuda`. For a bundled CUDA runtime, follow the [shell setup](../../rill/README.md#measure-gpu-performance) before running the driver. Both workers wait for every dispatch before issuing the next call.
 
 ## Interpret the JSON
 

@@ -2,7 +2,7 @@
 # Pass an optional prebuilt example library for the typed CPU handler check.
 set -euo pipefail
 plugin=$(realpath -- "${1:?usage: check_kernels.sh PJRT_DIR [HANDLER_LIBRARY]}")
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 runner=$root/rill/run

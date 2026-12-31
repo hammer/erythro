@@ -7,5 +7,5 @@ if [[ $# != 1 || -z $1 ]]; then
     exit 2
 fi
 
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-exec "$root/pjrt_artifacts.sh" --cpu "$1" >/dev/null
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+exec "$dir/pjrt_artifacts.sh" --cpu "$1" >/dev/null

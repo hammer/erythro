@@ -2,10 +2,10 @@
 
 Start with [the two-layer example](examples/deepseek-tiny.json). It runs a dense block and a routed block on synthetic examples and checks held-out loss before and after four updates. Use this path to catch shape, label, gradient and restart mistakes before paying for GPUs.
 
-From the workspace root, after [installing Blood and the CPU plugin](../PJRT.md), run
+From the workspace root, after [installing Blood and the CPU plugin](../docs/PJRT.md), run
 
 ```sh
-blood build --release
+blood build erythro.main --release -o erythro
 blood build rill.main --release -o rill/run
 ./rill/run train .pjrt rill/examples/deepseek-tiny.json
 ./rill/run plan rill/examples/deepseek-v2-lite.json

@@ -145,7 +145,7 @@ def main():
     stage("properties", ["blood", "test", "--engine", "native"])
     if through == "properties":
         return
-    stage("build", ["blood", "build", "--release"])
+    stage("build", ["blood", "build", "erythro.main", "--release", "-o", "erythro"])
     candidate = stage("graph", [PYTHON, QUERY, "--config", spec], show=True)
     if through == "graph":
         return

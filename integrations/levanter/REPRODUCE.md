@@ -22,7 +22,7 @@ blood check
 blood lint
 blood test
 blood test --engine native
-blood build --release
+blood build erythro.main --release -o erythro
 
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r "$drivers/marin-requirements.txt"

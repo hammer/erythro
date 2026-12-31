@@ -115,8 +115,9 @@ def diagnose(plugin, work, seed, case, timing):
 
 def benchmark(plugin, work, seeds):
     subprocess.run(["git", "init", "-q", work], check=True)
-    for folder in [".", "core", "rill", "rill/model"]:
-        (work / folder).mkdir(exist_ok=True)
+    shutil.copy(ROOT / "workspace.blood", work / "workspace.blood")
+    for folder in ["core", "cli", "rill", "rill/model"]:
+        (work / folder).mkdir(parents=True, exist_ok=True)
         for path in (ROOT / folder).glob("*.blood"):
             shutil.copy(path, work / folder)
     recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())

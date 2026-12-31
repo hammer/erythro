@@ -1,6 +1,6 @@
 # Compare architecture decisions
 
-A useful speedup gets the same promising candidates to the next stage sooner. [Issue #9](https://github.com/hammer/erythro/issues/9) tracks end-to-end trials. [Belay setup](BELAY.md#install) pins the reference code and dependencies. Run the commands in Bash from the Erythro repository root. Run `blood build --release` again after editing Blood.
+A useful speedup gets the same promising candidates to the next stage sooner. [Issue #9](https://github.com/hammer/erythro/issues/9) tracks end-to-end trials. [Belay setup](BELAY.md#install) pins the reference code and dependencies. Run the commands in Bash from the Erythro repository root. Run `blood build erythro.main --release -o erythro` again after editing Blood.
 
 ## Check the harness
 

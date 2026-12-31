@@ -1,6 +1,6 @@
 # Validate a decoder edit
 
-For a trial without Python, use [the Blood FFI runner](../../PJRT.md). The optional [Python PJRT host](README.md#optional-python-host-without-jax) also works without JAX. The examples below use Blood for the model, derivatives and optimizer. Python provides inputs and calls JAX and XLA to execute the program. You can run the whole CPU path without Grug or a Marin checkout.
+For a trial without Python, use [the Blood FFI runner](../../docs/PJRT.md). The optional [Python PJRT host](README.md#optional-python-host-without-jax) also works without JAX. The examples below use Blood for the model, derivatives and optimizer. Python provides inputs and calls JAX and XLA to execute the program. You can run the whole CPU path without Grug or a Marin checkout.
 
 ## Install the JAX CPU environment
 
@@ -9,7 +9,7 @@ Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag
 ```sh
 blood check && blood lint
 blood test && blood test --engine native
-blood build --release
+blood build erythro.main --release -o erythro
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r integrations/levanter/requirements.txt
 source .venv/bin/activate
@@ -84,7 +84,7 @@ The last command runs only seeded tests. It complements the ordinary suite. Use 
 | Is the model configuration valid? | [Blood recipe checks](../../rill/model/contracts_tests.blood) and [MoE constraints](../../rill/model/moe_tests.blood) |
 | Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](../../core/trace_tests.blood), [mapped derivatives](../../core/properties_tests.blood) and [MoE gradient and placement tests](../../rill/model/moe_tests.blood) |
 | Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](../../rill/model/native_inputs_tests.blood) |
-| Does the compiled program return known values on a CPU? | [Blood checks](../../native.blood) via `./erythro native-check .pjrt` after the [native build](../../PJRT.md) |
+| Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./erythro native-check .pjrt` after the [native build](../../docs/PJRT.md) |
 | Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
 | Do the plugin, JAX and device collectives execute the same update? | [Blood trials against jaxlib](check_native.py), [all Python PJRT outputs](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
 
@@ -94,7 +94,7 @@ For example, a Blood test traces repeated expert selection and inspects the accu
 
 For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation, StableHLO lowering and PJRT bindings. To reuse Rill's decoder and optimizer, add [`erythro_model`](../../rill/model/package.blood). Both packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
 
-After [installing PJRT](../../PJRT.md), run `./check_core.sh .pjrt`. The [script](../../check_core.sh) creates a separate workspace containing only `core/` and a tiny program. It differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
+After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing only `core/` and a tiny program. It differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
 
 ## Inspect derivatives and loops
 

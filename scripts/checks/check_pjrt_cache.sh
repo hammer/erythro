@@ -3,10 +3,10 @@
 set -euo pipefail
 
 if [[ $# != 1 ]]; then
-    echo "usage: $0 DIR (from ./build_native.sh)" >&2
+    echo "usage: $0 DIR (from ./scripts/pjrt/build_native.sh)" >&2
     exit 2
 fi
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 inputs=$(cd -- "$1" && pwd -P)
@@ -32,7 +32,7 @@ chmod +x "$work/curl"
 archive=pjrt_cpu_linux_amd64.tar.gz
 mkdir "$work/broken"
 echo damaged > "$work/broken/$archive"
-if PJRT_FIXTURE="$work/broken" "$root/pjrt_artifacts.sh" --cpu "$work/first" 2>"$work/error"; then
+if PJRT_FIXTURE="$work/broken" "$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/first" 2>"$work/error"; then
     echo "Accepted invalid download" >&2
     exit 1
 fi
@@ -41,9 +41,9 @@ test ! -e "$work/first/pjrt_cpu.so"
 : > "$XDG_CACHE_HOME/downloads"
 
 # Both installers start cold. Only one should fetch any given digest.
-"$root/build_native.sh" "$work/first" &
+"$root/scripts/pjrt/build_native.sh" "$work/first" &
 first=$!
-"$root/build_native.sh" "$work/second" &
+"$root/scripts/pjrt/build_native.sh" "$work/second" &
 second=$!
 wait "$first"
 wait "$second"
@@ -57,32 +57,32 @@ done
 
 # No more downloads available. Modifying one checkout must leave the cache intact.
 echo damaged > "$work/first/$archive"
-if "$root/pjrt_artifacts.sh" --cpu "$work/first" 2>"$work/error"; then
+if "$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/first" 2>"$work/error"; then
     echo "Accepted damaged local CPU archive" >&2
     exit 1
 fi
 grep -q SHA256 "$work/error"
 export PJRT_FIXTURE="$work/missing"
-plugin=$("$root/pjrt_artifacts.sh" --cpu "$work/third")
+plugin=$("$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/third")
 cmp "$plugin" "$work/second/pjrt_cpu.so"
 cached=("$XDG_CACHE_HOME"/erythro/pjrt/*/"$archive")
 echo damaged > "${cached[0]}"
-if "$root/pjrt_artifacts.sh" --cpu "$work/rejected" 2>"$work/error"; then
+if "$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/rejected" 2>"$work/error"; then
     echo "Accepted damaged shared archive" >&2
     exit 1
 fi
 grep -q SHA256 "$work/error"
 test ! -e "$work/rejected/$archive"
-"$root/pjrt_artifacts.sh" --cpu "$work/second" >/dev/null
+"$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/second" >/dev/null
 
 # Regeneration has an independent, optional download.
 export PJRT_FIXTURE="$inputs"
 if [[ -f $inputs/pjrt_c_api.h ]]; then
-    "$root/pjrt_artifacts.sh" --header "$work/header"
-    "$root/pjrt_artifacts.sh" --check-header "$work/header"
+    "$root/scripts/pjrt/pjrt_artifacts.sh" --header "$work/header"
+    "$root/scripts/pjrt/pjrt_artifacts.sh" --check-header "$work/header"
     test ! -e "$work/header/pjrt_cpu.so"
     echo damaged > "$work/header/pjrt_c_api.h"
-    if "$root/pjrt_artifacts.sh" --check-header "$work/header" 2>"$work/error"; then
+    if "$root/scripts/pjrt/pjrt_artifacts.sh" --check-header "$work/header" 2>"$work/error"; then
         echo "Accepted damaged header" >&2
         exit 1
     fi
@@ -91,12 +91,12 @@ fi
 
 # CUDA can install into its own empty directory.
 if compgen -G "$PJRT_FIXTURE/jax_cuda13_pjrt-*.whl" >/dev/null; then
-    "$root/install_cuda.sh" "$work/gpu"
+    "$root/scripts/pjrt/install_cuda.sh" "$work/gpu"
     export PJRT_FIXTURE="$work/missing"
-    "$root/install_cuda.sh" "$work/second"
+    "$root/scripts/pjrt/install_cuda.sh" "$work/second"
     cmp "$work/gpu/pjrt_cuda.so" "$work/second/pjrt_cuda.so"
     echo damaged > "$work/second/pjrt_cuda.so"
-    if "$root/install_cuda.sh" --check "$work/second" 2>"$work/error"; then
+    if "$root/scripts/pjrt/install_cuda.sh" --check "$work/second" 2>"$work/error"; then
         echo "Accepted damaged installed GPU plugin" >&2
         exit 1
     fi

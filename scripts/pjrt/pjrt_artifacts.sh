@@ -2,8 +2,8 @@
 # Training needs the plugin only. Regeneration uses its exact XLA header.
 set -euo pipefail
 
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-source "$root/pjrt_cache.sh"
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$dir/pjrt_cache.sh"
 
 revision=571b44e57674194ab441648fa3feb3f43e43ef2a
 release=v0.117.2

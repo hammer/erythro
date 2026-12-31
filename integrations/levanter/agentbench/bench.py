@@ -122,17 +122,19 @@ def prepare(folder, engine, task):
     folder.mkdir()
     if engine == "blood":
         subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
-        for package in [".", "core", "rill", "rill/model"]:
-            (folder / package).mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "workspace.blood", folder / "workspace.blood")
+        for package in ["core", "rill", "rill/model"]:
+            (folder / package).mkdir(parents=True, exist_ok=True)
             for path in (ROOT / package).glob("*.blood"):
-                if path != ROOT / "main.blood":
-                    shutil.copyfile(path, folder / path.relative_to(ROOT))
+                shutil.copyfile(path, folder / path.relative_to(ROOT))
+        (folder / "cli").mkdir()
+        shutil.copyfile(ROOT / "cli/package.blood", folder / "cli/package.blood")
         (folder / INTEGRATION).mkdir(parents=True)
         for name in ("host.py", "artifact.py"):
             shutil.copyfile(ROOT / INTEGRATION / name, folder / INTEGRATION / name)
         shutil.copyfile(ROOT / "AGENTS.md", folder / "AGENTS.md")
-        shutil.copyfile(HERE / "blood.in", folder / "main.blood")
-        edit = "edit.blood"
+        shutil.copyfile(HERE / "blood.in", folder / "cli/main.blood")
+        edit = "cli/edit.blood"
         (folder / edit).write_text(BLOOD)
     else:
         edit = "edit.py"

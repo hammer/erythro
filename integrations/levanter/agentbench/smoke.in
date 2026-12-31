@@ -7,8 +7,12 @@ from pathlib import Path
 import numpy as np
 from runner import execute
 
-if Path("edit.blood").is_file():
-    for command in (["blood", "check"], ["blood", "test"], ["blood", "build", "--release"]):
+if Path("cli/edit.blood").is_file():
+    for command in (
+        ["blood", "check"],
+        ["blood", "test"],
+        ["blood", "build", "erythro.main", "--release", "-o", "erythro"],
+    ):
         subprocess.run(command, check=True, stdout=sys.stderr)
 
 

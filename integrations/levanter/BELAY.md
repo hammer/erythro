@@ -15,7 +15,7 @@ git -C ../marin-belay checkout --detach FETCH_HEAD
 export BELAY="$(realpath ../marin-belay)"
 export PYTHONPATH="$BELAY:$(printf '%s:' "$BELAY"/lib/*/src)"
 blood check && blood lint && blood test && blood test --engine native
-blood build --release
+blood build erythro.main --release -o erythro
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r integrations/levanter/belay-requirements.txt
 ```

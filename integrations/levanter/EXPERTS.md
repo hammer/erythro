@@ -2,7 +2,7 @@
 
 The [expert-parallel block](experts.py) runs with just the [core CPU setup](VALIDATION.md#install-the-jax-cpu-environment). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](../../rill/model/expert_update.blood) inside the same executable.
 
-Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](../../MOE.md) trains a separate single-device model.
+Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](../../docs/MOE.md) trains a separate single-device model.
 
 ## Run without Marin or Grug
 

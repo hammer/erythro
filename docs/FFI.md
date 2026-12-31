@@ -1,19 +1,19 @@
 # Call a custom kernel from Blood
 
-Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Erythro and Rill builds skip this step. See the [CPU gate](examples/ffi/ffi_gate.cc), [CUDA gate](examples/ffi/ffi_gate_cuda.cu) and [Blood caller](native_ffi.blood).
+Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Erythro and Rill builds skip this step. See the [CPU gate](../examples/ffi/ffi_gate.cc), [CUDA gate](../examples/ffi/ffi_gate_cuda.cu) and [Blood caller](../cli/native_ffi.blood).
 
-To substitute a kernel in an existing training recipe, use the [native linker](examples/kernels/README.md). The examples below show how to define a new operation and its gradient in the Blood trace.
+To substitute a kernel in an existing training recipe, use the [native linker](../examples/kernels/README.md). The examples below show how to define a new operation and its gradient in the Blood trace.
 
 ## Register a kernel through PJRT
 
-Start with [the native setup](PJRT.md#build-and-run-on-linux-x86-64). Set `include` to a header directory containing `xla/ffi/api/ffi.h` compatible with your plugin. One source is the optional [JAX installation](integrations/levanter/VALIDATION.md#install-the-jax-cpu-environment), with `include=$(.venv/bin/python -c 'import jax.ffi; print(jax.ffi.include_dir())')`. Only the example kernel needs those headers and a C++17 compiler.
+Start with [the native setup](PJRT.md#build-and-run-on-linux-x86-64). Set `include` to a header directory containing `xla/ffi/api/ffi.h` compatible with your plugin. One source is the optional [JAX installation](../integrations/levanter/VALIDATION.md#install-the-jax-cpu-environment), with `include=$(.venv/bin/python -c 'import jax.ffi; print(jax.ffi.include_dir())')`. Only the example kernel needs those headers and a C++17 compiler.
 
 ```sh
 g++ -std=c++17 -shared -fPIC -isystem "$include" examples/ffi/ffi_gate.cc -o .pjrt/libgate.so
 ./erythro native-ffi .pjrt "$PWD/.pjrt/libgate.so"
 ```
 
-For an H100, activate the [CUDA runtime](rill/README.md#measure-gpu-performance) and use the CUDA toolkit compiler.
+For an H100, activate the [CUDA runtime](../rill/README.md#measure-gpu-performance) and use the CUDA toolkit compiler.
 
 ```sh
 /usr/local/cuda/bin/nvcc -O2 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 \
@@ -21,13 +21,13 @@ For an H100, activate the [CUDA runtime](rill/README.md#measure-gpu-performance)
 CUDA_VISIBLE_DEVICES=0 ./erythro native-ffi-cuda .pjrt "$PWD/.pjrt/libgate_cuda.so"
 ```
 
-Both commands register the functions through the [PJRT FFI extension](core/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
+Both commands register the functions through the [PJRT FFI extension](../core/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
 
 ## Bind a handler
 
 1. Export typed forward and backward handlers with ASCII names. Check dimensions before reading or writing any buffer.
 2. Call `p.register_ffi(library, name, target)?` for each symbol before compiling. Use a trusted library. XLA retains the handlers for the process lifetime.
-3. Provide the two target names and result type in [the trace](core/ffi.blood).
+3. Provide the two target names and result type in [the trace](../core/ffi.blood).
 
 ```blood
 let norm = FfiCall { target: "erythro_norm2", backward: "erythro_norm2_vjp" }
@@ -41,7 +41,7 @@ The optional `layouts` field gives one minor-to-major permutation per input and 
 
 ## Independent checks
 
-[The optional JAX test](integrations/levanter/test_ffi.py) compares the residual output, scalar loss and both gradients against independent expressions with mixed, disabled and fully enabled masks. The gate checks input aliasing. Run with the [reference environment](integrations/levanter/README.md) installed and use matching headers.
+[The optional JAX test](../integrations/levanter/test_ffi.py) compares the residual output, scalar loss and both gradients against independent expressions with mixed, disabled and fully enabled masks. The gate checks input aliasing. Run with the [reference environment](../integrations/levanter/README.md) installed and use matching headers.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python -m unittest discover -s integrations/levanter -p test_ffi.py

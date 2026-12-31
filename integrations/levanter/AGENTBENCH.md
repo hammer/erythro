@@ -15,7 +15,7 @@ work=$(mktemp -d)
 python integrations/levanter/agentbench/bench.py prepare blood "$work/blood" --task softmix
 ```
 
-The timer starts when preparation completes. Ask the agent to read `TASK.md`, change only the function body in `edit.blood` and run `python smoke.py` inside the prepared `$work/blood` directory. The harness copies the Blood workspace and the two Python modules it needs into this directory, preserving the `integrations/levanter/` layout. The same public example is available to both agents. Once the agent finishes, run the first check yourself, then prepare the second arm.
+The timer starts when preparation completes. Ask the agent to read `TASK.md`, change only the function body in `cli/edit.blood` and run `python smoke.py` inside the prepared `$work/blood` directory. The harness copies the Blood workspace and the two Python modules it needs into this directory, preserving the `integrations/levanter/` layout. The same public example is available to both agents. Once the agent finishes, run the first check yourself, then prepare the second arm.
 
 ```sh
 python integrations/levanter/agentbench/bench.py check "$work/blood" --seed 41

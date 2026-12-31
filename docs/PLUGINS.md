@@ -8,30 +8,30 @@ On Linux x86-64, install the [native build prerequisites](PJRT.md#build-and-run-
 
 ```sh
 blood build rill.main --release -o rill/run
-./pjrt.sh install .pjrt cpu
-./pjrt.sh list .pjrt
-./pjrt.sh run .pjrt auto train rill/examples/moe.json
-./pjrt.sh run .pjrt cpu compare rill/examples/compare.json
+./scripts/pjrt/pjrt.sh install .pjrt cpu
+./scripts/pjrt/pjrt.sh list .pjrt
+./scripts/pjrt/pjrt.sh run .pjrt auto train rill/examples/moe.json
+./scripts/pjrt/pjrt.sh run .pjrt cpu compare rill/examples/compare.json
 ```
 
-The CPU install runs `./build_native.sh .pjrt`. It checks the CPU archive digest and publishes `pjrt_cpu.so`. Blood loads the plugin directly. You can install any backend in an empty directory, with no C++ compilation or header download. Only developers regenerating the bindings need `./pjrt_artifacts.sh --header .pjrt`.
+The CPU install runs `./scripts/pjrt/build_native.sh .pjrt`. It checks the CPU archive digest and publishes `pjrt_cpu.so`. Blood loads the plugin directly. You can install any backend in an empty directory, with no C++ compilation or header download. Only developers regenerating the bindings need `./scripts/pjrt/pjrt_artifacts.sh --header .pjrt`.
 
 `list` reports plugins, visibility hints and paths. It checks device files, visibility variables and, for NVIDIA, optionally `nvidia-smi`. It does not open a PJRT client. `auto` prefers one visible accelerator backend and otherwise chooses CPU. If multiple accelerator backends look available, choose one explicitly. For scheduled jobs, name the backend so missing devices fail the job. Once selected, a backend failure stops the trial.
 
-The launcher writes the selection to stderr and leaves stdout for Rill's JSON. Pass a recipe path or inline JSON as the last argument. Expose exactly as many accelerator devices as the recipe has [local partitions](rill/README.md#local-data-parallelism). The example uses one.
+The launcher writes the selection to stderr and leaves stdout for Rill's JSON. Pass a recipe path or inline JSON as the last argument. Expose exactly as many accelerator devices as the recipe has [local partitions](../rill/README.md#local-data-parallelism). The example uses one.
 
 ## NVIDIA
 
-If the machine already has a compatible CUDA 13 toolkit, cuDNN 9 and NCCL, run `./pjrt.sh install .pjrt cuda`. To install the user-space libraries locally instead, review [NVIDIA's terms](https://docs.nvidia.com/cuda/eula/) and use
+If the machine already has a compatible CUDA 13 toolkit, cuDNN 9 and NCCL, run `./scripts/pjrt/pjrt.sh install .pjrt cuda`. To install the user-space libraries locally instead, review [NVIDIA's terms](https://docs.nvidia.com/cuda/eula/) and use
 
 ```sh
-./install_cuda.sh --with-runtime .pjrt
+./scripts/pjrt/install_cuda.sh --with-runtime .pjrt
 export CUDA_VISIBLE_DEVICES=0
-./install_cuda.sh --check .pjrt
-./pjrt.sh run .pjrt cuda train rill/examples/moe.json
+./scripts/pjrt/install_cuda.sh --check .pjrt
+./scripts/pjrt/pjrt.sh run .pjrt cuda train rill/examples/moe.json
 ```
 
-Keep at least 8 GB free for a fresh install and its download cache. The [CUDA lockfile](cuda13.lock) pins the Linux x86-64 wheels and SHA-256 digests for the [CUDA 13 plugin dependencies](https://pypi.org/pypi/jax-cuda13-plugin/0.12.2/json). The installer preserves the wheel layout and license notices. It stages a versioned directory and switches the `cuda-runtime` link after extraction and checks. Previous versions remain available to running jobs.
+Keep at least 8 GB free for a fresh install and its download cache. The [CUDA lockfile](../scripts/pjrt/cuda13.lock) pins the Linux x86-64 wheels and SHA-256 digests for the [CUDA 13 plugin dependencies](https://pypi.org/pypi/jax-cuda13-plugin/0.12.2/json). The installer preserves the wheel layout and license notices. It stages a versioned directory and switches the `cuda-runtime` link after extraction and checks. Previous versions remain available to running jobs.
 
 The launcher and `--check` set `PATH`, `LD_LIBRARY_PATH` and the XLA CUDA data directory for their own processes. Use an installation path without spaces or colons and remove any existing `--xla_gpu_cuda_data_dir` from `XLA_FLAGS`. Direct invocations of `rill/run` use your shell's environment. To return to system CUDA, unlink only the `.pjrt/cuda-runtime` symlink.
 
@@ -43,10 +43,10 @@ These are experimental single-host paths. The pins follow [JAX 0.12.2's platform
 
 | Backend | Install command | Host requirements |
 | --- | --- | --- |
-| AMD | `./pjrt.sh install .pjrt rocm` | [ROCm 7 PJRT](https://pypi.org/project/jax-rocm7-pjrt/0.12.2/) needs compatible ROCm libraries, including RCCL, MIOpen and the profiler SDK, on the loader path. |
-| TPU | `./pjrt.sh install .pjrt tpu` | [libtpu 0.0.55](https://pypi.org/project/libtpu/0.0.55/) requires a configured TPU host. Use explicit selection if the device files are hidden. |
+| AMD | `./scripts/pjrt/pjrt.sh install .pjrt rocm` | [ROCm 7 PJRT](https://pypi.org/project/jax-rocm7-pjrt/0.12.2/) needs compatible ROCm libraries, including RCCL, MIOpen and the profiler SDK, on the loader path. |
+| TPU | `./scripts/pjrt/pjrt.sh install .pjrt tpu` | [libtpu 0.0.55](https://pypi.org/project/libtpu/0.0.55/) requires a configured TPU host. Use explicit selection if the device files are hidden. |
 
-Try `./pjrt.sh run .pjrt rocm train rill/examples/moe.json` or substitute `tpu`. Before comparing throughput, verify the platform, loss and device count on the intended hardware. Plugin extraction and CPU tests alone cannot validate accelerator execution.
+Try `./scripts/pjrt/pjrt.sh run .pjrt rocm train rill/examples/moe.json` or substitute `tpu`. Before comparing throughput, verify the platform, loss and device count on the intended hardware. Plugin extraction and CPU tests alone cannot validate accelerator execution.
 
 ## Offline installs and verification
 
@@ -55,9 +55,9 @@ Pinned downloads use the [shared cache](PJRT.md#build-and-run-on-linux-x86-64) u
 To supply your own plugin, get its digest from a trusted source and run
 
 ```sh
-./pjrt.sh install .pjrt rocm /path/to/plugin.so "$SHA256"
+./scripts/pjrt/pjrt.sh install .pjrt rocm /path/to/plugin.so "$SHA256"
 ```
 
 Use a shared library for any backend or a wheel containing one `xla_cuda_plugin.so`, `xla_rocm_plugin.so` or `libtpu.so` for that platform. The installer checks the supplied file's digest and the plugin's `GetPjrtApi` export before replacing the installed file. Blood checks the PJRT ABI and platform at runtime. The CUDA `--check` command is specific to the pinned CUDA release.
 
-Run `./check_core.sh .pjrt` to verify gradients and round-trip all supported element types across two logical CPU devices in a fresh Blood package. Run `./check_plugins.sh .pjrt` for offline CPU training and backend rejection tests. If CUDA artifacts are present, it also tests rejection of a damaged runtime wheel and checks bundled toolkit paths. Run `./check_pjrt_cache.sh .pjrt` for concurrent installer checks.
+Run `./scripts/checks/check_core.sh .pjrt` to verify gradients and round-trip all supported element types across two logical CPU devices in a fresh Blood package. Run `./scripts/checks/check_plugins.sh .pjrt` for offline CPU training and backend rejection tests. If CUDA artifacts are present, it also tests rejection of a damaged runtime wheel and checks bundled toolkit paths. Run `./scripts/checks/check_pjrt_cache.sh .pjrt` for concurrent installer checks.

@@ -2,9 +2,9 @@
 # Stage on any Linux x86-64 host. Run --check on the actual GPU host.
 set -euo pipefail
 
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-source "$root/pjrt_cache.sh"
-source "$root/cuda_runtime.sh"
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$dir/pjrt_cache.sh"
+source "$dir/cuda_runtime.sh"
 
 action=install
 case ${1:-} in
@@ -26,19 +26,19 @@ payload=jax_plugins/xla_cuda13/xla_cuda_plugin.so
 
 if [[ $action == --check ]]; then
     if [[ ! -f "$wheel" || ! -f pjrt_cuda.so ]]; then
-        echo "Missing CUDA plugin or wheel. Run ./install_cuda.sh DIR first." >&2
+        echo "Missing CUDA plugin or wheel. Run ./scripts/pjrt/install_cuda.sh DIR first." >&2
         exit 1
     fi
     verify_pjrt_file "$wheel" "$checksum"
     if ! unzip -p "$wheel" "$payload" | cmp -s - pjrt_cuda.so; then
-        echo "CUDA plugin differs from the pinned wheel. Rerun ./install_cuda.sh DIR." >&2
+        echo "CUDA plugin differs from the pinned wheel. Rerun ./scripts/pjrt/install_cuda.sh DIR." >&2
         exit 1
     fi
     if [[ -d cuda-runtime ]]; then
         (cd cuda-runtime && sha256sum --quiet -c SHA256SUMS)
     fi
     activate_cuda_runtime .
-    "$root/check_cuda.sh" .
+    "$dir/check_cuda.sh" .
     exit
 fi
 
@@ -48,7 +48,7 @@ fetch_pjrt_file "$wheel" "$checksum" "$base/$wheel"
 unzip -p "$wheel" "$payload" > "$stage/$plugin"
 test -s "$stage/$plugin"
 if [[ $action == --with-runtime ]]; then
-    install_cuda_runtime "$root/cuda13.lock"
+    install_cuda_runtime "$dir/cuda13.lock"
 fi
 ln -s -- "$plugin" "$stage/pjrt_cuda.so"
 mv -fT -- "$stage/$plugin" "$plugin"

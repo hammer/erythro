@@ -4,25 +4,25 @@
 
 ## CPU reference and grouped products
 
-Use [Blood 0.0.28 and Clang 18](../../VALIDATION.md) on Linux x86-64. Run from the repository root.
+Use [Blood 0.0.28 and Clang 18](../../docs/VALIDATION.md) on Linux x86-64. Run from the repository root.
 
 ```sh
 blood check && blood lint && blood test
-blood build --release
+blood build erythro.main --release -o erythro
 uv venv --python 3.12 .venv-pjrt
 uv pip install --python .venv-pjrt/bin/python -r integrations/levanter/pjrt-requirements.txt
 .venv-pjrt/bin/python -m unittest discover -s integrations/levanter -p test_nvfp4.py
-./build_native.sh .pjrt
+./scripts/pjrt/build_native.sh .pjrt
 .venv-pjrt/bin/python integrations/levanter/check_nvfp4.py .pjrt
 ```
 
-The [scalar Blood program](../../nvfp4_reference.blood) reads one JSON request on stdin per expert. [The fixture](nvfp4_fixture.py) supplies flat FP32 values, positive outer multipliers and explicit unsigned 16-bit draws. Store weights and their gradients in bank order `[output, input]`. The products are `X @ W.T`, `dY @ W` and `dY.T @ X`.
+The [scalar Blood program](../../cli/nvfp4_reference.blood) reads one JSON request on stdin per expert. [The fixture](nvfp4_fixture.py) supplies flat FP32 values, positive outer multipliers and explicit unsigned 16-bit draws. Store weights and their gradients in bank order `[output, input]`. The products are `X @ W.T`, `dY @ W` and `dY.T @ X`.
 
 * NVFP4 groups 16 features per row. Try the block maximum absolute value divided by the outer multiplier and then by 6 or 4. Round each scale to E4M3, multiply by the outer multiplier, then multiply each input by the reciprocal and round to nearest-even E2M1. Choose the smaller sequential FP32 squared error, preferring 6 on ties. The choice of outer multipliers and the order of the error reduction are explicit fixture assumptions.
 * The backward pass decodes saved codes and scales or recomputes them. Both must reproduce the forward operands bitwise before MX rounding. The 32-value MXFP8 blocks follow each reduction axis. Each expert starts a new token block for the weight gradient. Missing lanes count as zero and consume no draws. Each direction has its own rounded cotangent.
 * [The NumPy oracle](nvfp4_oracle.py) uses ml_dtypes and padded arrays. It checks codes and scale bytes, decoded FP32 bits and the three products. With unit scales, the off-diagonal witness gives 1.5 for the input gradient and 1 for the weight gradient. Reusing the original weight or input gives 1.625 and 1.125 respectively.
 
-[The PJRT check](check_nvfp4.py) passes decoded operands to the [grouped and linked StableHLO products](../../nvfp4_products.blood). Both paths sort 194 assignments from 97 tokens, bypassing the small-bank gather. The fixture checks six expert loads of 1, 31, 32, 33, 97 and 0, widths 15, 16 and 17 and an output width of 33. Each activation draw address is the sorted row times the number of 16-lane tiles plus the tile index. The host checks those addresses against the draw table independently. A within-expert row swap followed by the inverse swap preserves the products but fails the trace check. Shifting a counter must also fail.
+[The PJRT check](check_nvfp4.py) passes decoded operands to the [grouped and linked StableHLO products](../../cli/nvfp4_products.blood). Both paths sort 194 assignments from 97 tokens, bypassing the small-bank gather. The fixture checks six expert loads of 1, 31, 32, 33, 97 and 0, widths 15, 16 and 17 and an output width of 33. Each activation draw address is the sorted row times the number of 16-lane tiles plus the tile index. The host checks those addresses against the draw table independently. A within-expert row swap followed by the inverse swap preserves the products but fails the trace check. Shifting a counter must also fail.
 
 This replay checks sorting, the linker, the two pullbacks and capture on already quantized inputs. The compiled graph uses FP32 products. The host checks codes and scales. The graph reports the draw addresses implied by its sort order. Verifying which random words the production packer actually consumed requires a device capture.
 

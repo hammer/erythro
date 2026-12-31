@@ -65,7 +65,7 @@ C_TYPES = {
 }
 
 # The FFI extension ships separately. Keep the prefix ending at registration
-# from pjrt_c_api_ffi_extension.h at the XLA revision pinned by pjrt_artifacts.sh.
+# from pjrt_c_api_ffi_extension.h at the XLA revision pinned by scripts/pjrt/pjrt_artifacts.sh.
 FFI = """
 struct PJRT_FfiRegisterHandler {
   size_t struct_size;
@@ -349,7 +349,8 @@ def main():
     if header.name != "pjrt_c_api.h":
         parser.error("expected pjrt_c_api.h from the pinned install")
     subprocess.run(
-        [ROOT / "pjrt_artifacts.sh", "--check-header", header.parent], check=True
+        [ROOT / "scripts/pjrt/pjrt_artifacts.sh", "--check-header", header.parent],
+        check=True,
     )
     contents = generate(header)
     output = ROOT / "core" / "pjrt_bindings.blood"

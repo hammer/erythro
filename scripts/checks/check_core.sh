@@ -2,7 +2,7 @@
 # Build and run a new package with just the Erythro graph and runtime library.
 set -euo pipefail
 
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 plugin=$(realpath -- "${1:?usage: check_core.sh PJRT_DIR}")
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT

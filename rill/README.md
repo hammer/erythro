@@ -4,14 +4,14 @@ Rill is a Blood training library for dense and mixture-of-experts language model
 
 ## First run
 
-On Linux x86-64, follow the [Blood 0.0.28 setup](../PJRT.md) and run these commands from the workspace root. You can build Rill, resolve recipes and plan experiments before installing a plugin. Training loads PJRT directly from Blood and runs without Python or JAX.
+On Linux x86-64, follow the [Blood 0.0.28 setup](../docs/PJRT.md) and run these commands from the workspace root. You can build Rill, resolve recipes and plan experiments before installing a plugin. Training loads PJRT directly from Blood and runs without Python or JAX.
 
 ```sh
 blood check && blood test
 blood build rill.main --release -o rill/run
 ./rill/run resolve rill/examples/moe.json
 ./rill/run plan rill/examples/moe.json
-./build_native.sh .pjrt
+./scripts/pjrt/build_native.sh .pjrt
 ./rill/run train .pjrt rill/examples/moe.json
 ```
 
@@ -23,20 +23,20 @@ blood build rill.main --release -o rill/run
 
 ## One NVIDIA GPU
 
-For a host with an NVIDIA driver and no CUDA toolkit, follow [the plugin guide](../PLUGINS.md#nvidia) to install the runtime locally with `./install_cuda.sh --with-runtime .pjrt` and launch via `./pjrt.sh`.
+For a host with an NVIDIA driver and no CUDA toolkit, follow [the plugin guide](../docs/PLUGINS.md#nvidia) to install the runtime locally with `./scripts/pjrt/install_cuda.sh --with-runtime .pjrt` and launch via `./scripts/pjrt/pjrt.sh`.
 
 The system CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check uses Git, Blood and `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
 
 ```sh
-./install_cuda.sh .pjrt
+./scripts/pjrt/install_cuda.sh .pjrt
 export CUDA_VISIBLE_DEVICES=0
 export PATH="/usr/local/cuda/bin:$PATH"
 export XLA_FLAGS="--xla_gpu_cuda_data_dir=/usr/local/cuda"
-./install_cuda.sh --check .pjrt
+./scripts/pjrt/install_cuda.sh --check .pjrt
 ./rill/run train-cuda .pjrt rill/examples/moe.json
 ```
 
-The check verifies the wheel and extracted plugin, probes the driver and shared libraries, and looks for `ptxas` and `libdevice`. Run it on the training host. See [installation and caching](../PJRT.md#build-and-run-on-linux-x86-64) for offline use.
+The check verifies the wheel and extracted plugin, probes the driver and shared libraries, and looks for `ptxas` and `libdevice`. Run it on the training host. See [installation and caching](../docs/PJRT.md#build-and-run-on-linux-x86-64) for offline use.
 
 The default recipe requires one visible GPU. Blood requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
 
@@ -64,10 +64,10 @@ Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha
 The following checks require a dedicated host. The optional Python drivers use the standard library, select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
 
 ```sh
-blood build --release
+blood build erythro.main --release -o erythro
 blood build rill.main --release -o rill/run
 # When using the optional bundled runtime, activate it once in this shell.
-source ./cuda_runtime.sh
+source ./scripts/pjrt/cuda_runtime.sh
 activate_cuda_runtime "$PWD/.pjrt"
 export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
 CUDA_VISIBLE_DEVICES=0 ./erythro fmha-check-cuda .pjrt
@@ -77,7 +77,7 @@ python rill/check_mesh.py --pjrt-dir .pjrt --cuda --prefetch
 
 The [benchmark](bench_attention.py) alternates execution order. Check accuracy, synchronized update times and allocator peaks together. A top-level `"profile_memory": true` requests the peak bytes reported by PJRT for each device over the client lifetime. A tool such as `nvidia-smi` also sees the runtime’s reserved memory. Plugins without memory statistics reject this option.
 
-For transfer experiments, use `python rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
+For transfer experiments, use `python rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../docs/PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
 
 ## Find a nonfinite value
 
@@ -199,6 +199,6 @@ The step report includes `gradient_norm` before clipping and `clip_scale`, the f
 
 Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-To use Rill in a separate workspace, copy `core/` and `rill/` and list `core`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). The core and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares both dependencies. The native trainer also needs a [PJRT installation](../PJRT.md).
+To use Rill in a separate workspace, copy `core/` and `rill/` and list `core`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). The core and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares both dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
 
 Rill runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.
