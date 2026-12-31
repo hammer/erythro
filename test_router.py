@@ -32,8 +32,19 @@ def reference(logits, bias, cot):
     ds = (cot - scale) * sigmoid * (1 - sigmoid) * 2.5 / denom
     grads = np.zeros_like(logits)
     np.put_along_axis(grads, ids, ds, axis=1)
+    counts = np.bincount(ids.ravel(), minlength=len(bias))
+    probs = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs /= probs.sum(axis=1, keepdims=True)
+    load = len(bias) * (counts / len(logits)) @ probs.mean(axis=0)
     return dict(
-        bias=-np.array(beta), min=lo, max=hi, routes=ids, weights=weights, dlogits=grads
+        counts=counts,
+        load=load,
+        bias=-np.array(beta),
+        min=lo,
+        max=hi,
+        routes=ids,
+        weights=weights,
+        dlogits=grads,
     )
 
 

@@ -81,7 +81,9 @@ def validate(fn, feed, keep):
                 value, target, atol=1e-5, rtol=1e-5, equal_nan=False, err_msg=key
             )
         errors[key] = float(np.max(abs(value - target)))
-    return dict(max_abs=errors, drops=dropped)
+    counts = np.bincount(result["routes"].ravel(), minlength=feed["router"].shape[-1])
+    np.testing.assert_array_equal(result["counts"], counts)
+    return dict(max_abs=errors, drops=dropped, load=float(result["load"]))
 
 
 def overloaded_mask(implementation, devices, tokens, experts, k, capacity):

@@ -13,6 +13,10 @@ from experiments.grug.fast_track.model import (
     _small_top_k,
 )
 from experiments.grug.fast_track.qb_balancing import qb_beta_hist
+from experiments.grug.fast_track.router_metrics import (
+    local_routing_stats,
+    reduce_router_stats,
+)
 from jax.sharding import NamedSharding, PartitionSpec as P
 from levanter.grug.sharding import compact_grug_mesh
 
@@ -45,8 +49,19 @@ def oracle(experts, k, mesh):
         def combine(x):
             return mlp._combine_weights(jnp.take_along_axis(x, ids, axis=1))
 
+        partial = local_routing_stats(
+            ids, logits, mesh.abstract_mesh, num_experts=experts, batch_axes=("data",)
+        )
+        stats = reduce_router_stats(
+            jax.tree.map(lambda x: x[None, ...], dict(**partial, qb_beta=beta)),
+            num_experts=experts,
+            num_experts_per_token=k,
+            num_tokens=logits.shape[0],
+        )
         weights, back = jax.vjp(combine, logits)
         return dict(
+            counts=stats["routing_counts"][0].astype(jnp.int32),
+            load=stats["load_balancing_loss"][0],
             bias=-beta,
             min=lo,
             max=hi,
@@ -90,7 +105,7 @@ def compare(tokens, experts, k):
             bias, expected_bias = result["bias"], expected["bias"]
             for name, ref in jax.device_get(expected).items():
                 value = np.asarray(result[name])
-                if name == "routes":
+                if name in ("routes", "counts"):
                     np.testing.assert_array_equal(value, ref)
                 else:
                     np.testing.assert_allclose(

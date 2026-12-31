@@ -58,6 +58,19 @@ priv fn balance(c: Router, margins: Tensor) -> Vec<Output> needs { Trace } {
     [beta.neg().named("bias"), lo.named("min"), hi.named("max")]
 }
 
+/// Count assignments before capacity clipping. Grug weights their token
+/// fractions by the mean probability of each expert on the unbiased logits.
+priv fn load_metrics(mut out: Vec<Output>, c: Router, logits: Tensor, ids: Tensor) needs { Trace } {
+    let ones = scalar(1.0).cast(.I32).expand([c.tokens, c.k, 1], [])
+    let counts = bind(.Scatter(ones, ids), [c.experts, 1], .I32).reshape([c.experts])
+    let histogram = counts.cast(.F32)
+    let fraction = histogram.div(histogram.total().expand([c.experts], [])).scale(c.k.to_f32())
+    let probs = logits.softmax().sum(0).div(histogram.fill(c.tokens.to_f32()))
+    let loss = fraction.mul(probs).total().scale(c.experts.to_f32())
+    out.push(counts.named("counts"))
+    out.push(loss.named("load"))
+}
+
 priv fn check_router(c: Router) {
     assert c.devices > 0 && c.tokens > 0 && c.tokens % c.devices == 0
     // Histogram counts must remain exact when converting i32 to f32.
@@ -72,6 +85,7 @@ pub fn Router.compile(c: Router) -> Artifact needs { Trace } {
     let (selected, alpha, weights) = routing(logits, bias, c.k, c.renorm)
     let dx = vjp(weights, cot, [logits])[0]
     let outputs = balance(c, logits.stop().sub(alpha.along(logits, 1)))
+    load_metrics(mut outputs, c, logits, selected)
     outputs.push(selected.named("routes"))
     outputs.push(weights.named("weights"))
     outputs.push(dx.named("dlogits"))
@@ -82,6 +96,8 @@ pub fn Router.compile(c: Router) -> Artifact needs { Trace } {
     mesh.inputs.insert("bias", [""])
     mesh.inputs.insert("cot", ["data", ""])
     mesh.outputs.insert("bias", [""])
+    mesh.outputs.insert("counts", [""])
+    mesh.outputs.insert("load", [])
     mesh.outputs.insert("min", [])
     mesh.outputs.insert("max", [])
     mesh.outputs.insert("routes", ["data", ""])
