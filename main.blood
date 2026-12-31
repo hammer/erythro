@@ -44,6 +44,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name == "train" {
             let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()
+        } else if name == "embedding-vjp" {
+            let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
+            embedding_vjp_probe(config)
         } else if name == "objective" {
             let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
             loss_probe(config)

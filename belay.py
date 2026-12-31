@@ -332,7 +332,11 @@ def compile_erythro(config, runtime, mesh, backend):
     start = perf_counter()
     blob = emit("train", json.dumps(config))
     emitted = perf_counter()
-    if config.get("linked_attention") or config.get("linked_loss"):
+    if (
+        config.get("linked_attention")
+        or config.get("linked_loss")
+        or config.get("linked_embedding")
+    ):
         spec = link_kernels(json.loads(blob), config, backend, mesh)
         lowered = perf_counter()
         blood = load_module(spec, runtime)
@@ -453,6 +457,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         microbatches=options.microbatches,
         optimizer=dict(lr=peak),
     )
+    if options.link_embedding:
+        config["linked_embedding"] = True
     if options.link_loss:
         config["linked_loss"] = True
         config["vocab_tile"] = options.vocab_tile
@@ -490,6 +496,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         scan_layers=options.scan_layers,
         link_attention=options.link_attention,
         link_loss=options.link_loss,
+        link_embedding=options.link_embedding,
         vocab_tile=options.vocab_tile if options.link_loss else None,
     )
 
@@ -834,6 +841,11 @@ def parse_args(argv=None):
     parser.add_argument("--embed-gated-norm", action="store_true")
     parser.add_argument("--sublayer-gated-norm", action="store_true")
     parser.add_argument("--final-gated-norm", action="store_true")
+    parser.add_argument(
+        "--link-embedding",
+        action="store_true",
+        help="reduce embedding scatter gradients in Grug order",
+    )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)

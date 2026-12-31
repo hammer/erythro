@@ -61,6 +61,10 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let result = types[id]
     let body = match eq.op {
         .Input(_) | .LoopValue => return ""
+        .Custom(x, _, _, _) => "reshape %v${x.id} : ($result) -> $result"
+        .Pullback(saved, g, symbol) => {
+            return "%v$id = func.call @$symbol(%v${saved.id}, %v${g.id}) : (${types[saved.id]}, ${types[g.id]}) -> $result"
+        }
         .Objective(x, head, tokens, weights) => {
             let signature = "${types[x.id]}, ${types[head.id]}"
             let s = "%partial$id:3 = func.call @objective(%v${x.id}, %v${head.id}, %v${tokens.id}, %v${weights.id}) : ($signature, ${types[tokens.id]}, ${types[weights.id]}) -> ($result, $signature)\n"
@@ -232,6 +236,14 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
     let declarations = packed_declarations(p, types)
+    let seen: Set<str> = Set.new()
+    for i in 0..p.equations.len() {
+        if p.equations[i].op is .Pullback(saved, g, symbol) {
+            if seen.insert(symbol.clone()) {
+                declarations.push("  func.func private @$symbol(${types[saved.id]}, ${types[g.id]}) -> ${types[i]}\n")
+            }
+        }
+    }
     for eq in p.equations {
         if eq.op is .Objective(x, head, tokens, weights) {
             let sig = "${types[x.id]}, ${types[head.id]}"

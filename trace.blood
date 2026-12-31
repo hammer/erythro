@@ -15,6 +15,8 @@ pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 pub enum Primitive {
     Input(str)
     LoopValue
+    Custom(Tensor, Tensor, Tensor, str)
+    Pullback(Tensor, Tensor, str)
     Objective(Tensor, Tensor, Tensor, Tensor)
     Packed(Tensor, Tensor, Tensor, Tensor)
     PackedGrad(Tensor, Tensor, Tensor, Tensor, Tensor)
@@ -247,6 +249,13 @@ pub fn Tensor.pick(x: Tensor, ids: Tensor) -> Tensor needs { Trace } {
     assert ids.dtype() is .I32 && x.is_float() && x.rank() >= 2
     assert without(x.shape(), [x.last()]) == ids.shape()
     bind(.Pick(x, ids), ids.shape(), x.dtype())
+}
+
+/// Replace the first-order pullback of a single-source computation.
+/// The linker supplies symbol(saved, cotangent) -> source gradient.
+pub fn Tensor.custom_vjp(y: Tensor, source: Tensor, saved: Tensor, symbol: str) -> Tensor needs { Trace } {
+    assert y.is_float() && source.is_float() && !symbol.is_empty()
+    bind(.Custom(y, source, saved, symbol.clone()), y.shape(), y.dtype())
 }
 
 /// Row gather. Indices must lie in [0, table.shape[0]).

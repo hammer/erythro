@@ -23,6 +23,17 @@ priv fn packed_declarations(p: Program, types: Vec<str>) -> str {
     ""
 }
 
+priv fn embedding_vjp_probe(c: Training) -> Artifact needs { Trace } {
+    let m = c.model
+    let table = input("table", [m.vocab, m.width], .BF16)
+    let ids = input("tokens", [m.batch, m.length], .I32)
+    let y = table.rows(ids).custom_vjp(table, ids, "embedding_vjp")
+    let dx = vjp(y, input("hidden", y.shape(), .BF16), [table])[0]
+    let p = freeze([y.named("dx"), dx.named("dw")])
+    if c.axes.is_empty() { return p.lower() }
+    p.partition(training_layout(c, p))
+}
+
 priv fn loss_probe(c: Training) -> Artifact needs { Trace } {
     let m = c.model
     let d: DType = if c.compute is "bf16" { .BF16 } else { .F32 }

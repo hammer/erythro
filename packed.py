@@ -4,7 +4,11 @@ from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
-from experiments.grug.fast_track.model import _CE_BLOCK_SIZES, BlockSizes
+from experiments.grug.fast_track.model import (
+    _CE_BLOCK_SIZES,
+    BlockSizes,
+    _embedding_gather_bwd,
+)
 from jax._src.interpreters import mlir
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -90,6 +94,16 @@ def _objective(z_loss, tile):
     return jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))
 
 
+@lru_cache(maxsize=8)
+def _embedding_vjp(vocab, width):
+    def scatter(ids, cot):
+        # Grug adds in FP32 on each shard and rounds before the collective.
+        shape_only = jnp.zeros((0, vocab, width), dtype=cot.dtype)
+        return _embedding_gather_bwd((ids, shape_only), cot)[0]
+
+    return jax.jit(scatter)
+
+
 def link_kernels(spec, config, backend, mesh):
     """Resolve only requested declarations in the training program."""
     shape = config["model"]
@@ -112,6 +126,15 @@ def link_kernels(spec, config, backend, mesh):
         forward, backward = _attention_pair(backend)
         kernels["packed"] = forward.lower(q, k, k, seg)
         kernels["packed_vjp"] = backward.lower(q, k, k, seg, q)
+    if config.get("linked_embedding"):
+        cot = jax.ShapeDtypeStruct(
+            (batch, length, shape["width"]),
+            dtype,
+            sharding=NamedSharding(mesh, P("data", None, None)),
+        )
+        kernels["embedding_vjp"] = _embedding_vjp(shape["vocab"], shape["width"]).lower(
+            seg, cot
+        )
     if config.get("linked_loss"):
         x = jax.ShapeDtypeStruct(
             (batch, length, shape["width"]),

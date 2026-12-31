@@ -25,6 +25,7 @@ priv struct Vanilla {
     scan: bool
     linked: bool
     linked_loss: bool
+    linked_embedding: bool
 }
 
 @derive(Copy)
@@ -159,8 +160,12 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     let x = if recipe is .Llama {
         embeddings.rows(tokens)
     } else {
-        // A wide gather makes the transpose add repeated token gradients in FP32.
-        let hidden = embeddings.cast(.F32).rows(tokens).cast(compute)
+        let local = match recipe { .Vanilla(config) => config.linked_embedding, .Llama => false }
+        let hidden = if local {
+            embeddings.rows(tokens).custom_vjp(embeddings, tokens, "embedding_vjp")
+        } else {
+            embeddings.cast(.F32).rows(tokens).cast(compute)
+        }
         let gain = bank.weight("model.embed_norm", [c.width])
         bank.norm(hidden, gain)
     }
