@@ -12,6 +12,6 @@ pub fn balance_objective(scores: Tensor, ids: Tensor) -> Tensor needs { Trace } 
     assert k > 0 && k <= experts
     let counts = assignment_counts(ids, experts).cast(.F32).stop()
     let fraction = counts.scale(1.0 / (tokens * k).to_f32())
-    let probabilities = scores.sum(0).scale(1.0 / tokens.to_f32())
-    fraction.mul(probabilities).total().scale(experts.to_f32())
+    // Contract over contiguous expert rows before reducing the token axis.
+    scores.dot(fraction.reshape([experts, 1])).total().scale(experts.to_f32() / tokens.to_f32())
 }

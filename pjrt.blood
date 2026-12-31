@@ -62,6 +62,15 @@ priv fn pjrt_check(id: u64, error: u64) -> u64 needs { PjrtLib, std.sys.Stdio } 
 /// Open the versioned adapter and its CPU plugin from a trusted installation.
 /// The caller must consume the linear client with close_pjrt, normally via defer.
 pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, c"ep1_open", "pjrt_cpu.so")?
+}
+
+/// Require one visible CUDA device. The CPU plugin cannot satisfy this request.
+pub fn open_cuda_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, c"ep1_open_cuda", "pjrt_cuda.so")?
+}
+
+priv fn open_plugin(dir: str, entry: std.ffi.CStr, plugin: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
     if dir.is_empty() { fail PjrtError.Loader }
     let path = "$dir/liberythro_pjrt.so"
     // RTLD_NOW resolves the adapter before we open a client.
@@ -71,7 +80,7 @@ pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena
         fail PjrtError.Loader
     }
     errdefer PjrtLib.unload(lib)
-    let open = symbol(lib, c"ep1_open")?
+    let open = symbol(lib, entry)?
     let reason = symbol(lib, c"ep1_error")?
     let close = symbol(lib, c"ep1_close")?
     let compile = symbol(lib, c"ep1_compile")?
@@ -80,7 +89,7 @@ pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena
     let validate = symbol(lib, c"ep1_validate")?
     let run = symbol(lib, c"ep1_run")?
     let retain = symbol(lib, c"ep1_retain")?
-    let client = pjrt_check(PjrtLib.open(open, "$dir/pjrt_cpu.so"), reason)?
+    let client = pjrt_check(PjrtLib.open(open, "$dir/$plugin"), reason)?
     Pjrt { library: lib, client, reason, close, compile, put, read, validate, run, retain }
 }
 

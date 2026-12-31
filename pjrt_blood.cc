@@ -12,14 +12,28 @@ using Id = uint64_t;
 thread_local char reason[2048];
 std::atomic<Id> next_id{1};
 
+enum class Platform { Cpu, Cuda };
+
 struct Session {
   Runtime runtime;
   std::map<Id, Program> programs;
   std::map<Id, Buffer> buffers;
 
-  explicit Session(std::string path) : runtime(path) {
-    if (runtime.platform != "cpu")
-      throw std::invalid_argument("the Blood runner requires a CPU plugin");
+  Session(std::string path, Platform target) : runtime(path) {
+    if (target == Platform::Cpu) {
+      if (runtime.platform != "cpu")
+        throw std::invalid_argument("expected CPU PJRT, got " + runtime.platform);
+      return;
+    }
+    if (runtime.platform != "cuda" && runtime.platform != "gpu")
+      throw std::invalid_argument("expected CUDA PJRT, got " + runtime.platform);
+    PJRT_Client_AddressableDevices_Args devices{};
+    devices.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+    devices.client = runtime.client.get();
+    check(runtime.api, runtime.api->PJRT_Client_AddressableDevices(&devices));
+    if (devices.num_addressable_devices != 1)
+      throw std::invalid_argument(
+          "select one GPU with CUDA_VISIBLE_DEVICES before launching");
   }
 
   Id save(Buffer buffer) {
@@ -78,17 +92,34 @@ PJRT_Buffer_Type type(std::string_view name) {
   throw std::invalid_argument("unknown Blood port dtype");
 }
 
-// Single replica, one partition, SPMD and strict FP precision. Field 7
-// in xla.CompileOptionsProto maps the debug flag to bool_field=false.
-std::string strict_options() {
-  const std::string flag = "xla_allow_excess_precision";
-  std::string field = "\x0a";
-  field.push_back(static_cast<char>(flag.size()));
-  field += flag;
-  field.append("\x12\x02\x10\x00", 4);
-  std::string options = "\x1a\x06\x20\x01\x28\x01\x30\x01\x3a";
-  options.push_back(static_cast<char>(field.size()));
-  return options + field;
+// CompileOptionsProto field 7 maps flag names to OptionOverrideProto. The
+// only payloads here are one-byte varints with short, fixed ASCII keys.
+enum class Override : char { Boolean = 0x10, Integer = 0x18 };
+
+void set_option(std::string& options, std::string_view key, Override type,
+                char value) {
+  if (key.size() + 6 >= 128 || value < 0)
+    throw std::invalid_argument("invalid short PJRT option");
+  options.push_back(0x3a);
+  options.push_back(static_cast<char>(key.size() + 6));
+  options.push_back(0x0a);
+  options.push_back(static_cast<char>(key.size()));
+  options.append(key);
+  options.append("\x12\x02", 2);
+  options.push_back(static_cast<char>(type));
+  options.push_back(value);
+}
+
+std::string strict_options(const std::string& platform) {
+  // Single replica, one partition, SPMD.
+  std::string options = "\x1a\x06\x20\x01\x28\x01\x30\x01";
+  set_option(options, "xla_allow_excess_precision", Override::Boolean, 0);
+  // Recompilation on resume must keep the order of repeated expert updates.
+  if (platform != "cpu") {
+    set_option(options, "xla_gpu_deterministic_ops", Override::Boolean, 1);
+    set_option(options, "xla_gpu_autotune_level", Override::Integer, 0);
+  }
+  return options;
 }
 }  // namespace
 
@@ -96,13 +127,21 @@ std::string strict_options() {
 // failure. The diagnostic is valid until the next failure on this thread.
 extern "C" const char* ep1_error() noexcept { return reason; }
 
-extern "C" Id ep1_open(const char* path, size_t len) noexcept {
+static Id open_session(const char* path, size_t len, Platform target) noexcept {
   return checked([&] {
     if (!len) throw std::invalid_argument("missing PJRT library path");
     const Id id = next_id++;
-    sessions.try_emplace(id, std::string(path, len));
+    sessions.try_emplace(id, std::string(path, len), target);
     return id;
   });
+}
+
+extern "C" Id ep1_open(const char* path, size_t len) noexcept {
+  return open_session(path, len, Platform::Cpu);
+}
+
+extern "C" Id ep1_open_cuda(const char* path, size_t len) noexcept {
+  return open_session(path, len, Platform::Cuda);
 }
 
 extern "C" void ep1_close(Id session) noexcept { sessions.erase(session); }
@@ -112,7 +151,7 @@ extern "C" Id ep1_compile(Id session, const char* ir, size_t length,
   return checked([&] {
     if (!length) throw std::invalid_argument("empty MLIR program");
     auto& s = sessions.at(session);
-    auto program = s.runtime.compile(std::string(ir, length), strict_options());
+    auto program = s.runtime.compile(std::string(ir, length), strict_options(s.runtime.platform));
     if (program.outputs != outputs)
       throw std::invalid_argument("wrong number of PJRT results");
     const Id id = next_id++;

@@ -18,6 +18,20 @@ blood build rill.main --release -o rill/run
 
 `train` accepts a JSON file or an inline object. One invocation compiles the update and scorer once. The [example](examples/moe.json) pairs three initializations on the same examples. Inspect the held-out `initial_loss` and `loss` for each seed, then inspect per-step training loss, learning rate, gradient norm when clipping is enabled and optional validation. Training can include z-loss and a microbatch expert balancing term. Validation always uses ordinary next-token cross-entropy.
 
+## One NVIDIA GPU
+
+The optional CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
+
+```sh
+./install_cuda.sh .pjrt
+export CUDA_VISIBLE_DEVICES=0
+export PATH="/usr/local/cuda/bin:$PATH"
+export XLA_FLAGS="--xla_gpu_cuda_data_dir=/usr/local/cuda"
+./rill/run train-cuda .pjrt rill/examples/moe.json
+```
+
+The adapter requires one visible GPU, requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
+
 ## A reproducible edit
 
 ```sh

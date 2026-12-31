@@ -15,15 +15,17 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         return
     }
     let dir = std.sys.Env.arg(1) ?? ""
-    if !(command is "train" | "balance-probe") || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
-        std.sys.Stdio.eprintln("usage: run plan [RECIPE] or run train PJRT_DIR [RECIPE]")
+    let probe = command is "balance-probe" | "balance-probe-cuda"
+    let gpu = command is "train-cuda" | "balance-probe-cuda"
+    if (!probe && !(command is "train" | "train-cuda")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
+        std.sys.Stdio.eprintln("usage: run plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE]")
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"
     provide { std.mem.Arena, std.Unsafe, erythro.PjrtLib, std.sys.Clock.Live } {
-        let p = erythro.open_pjrt(dir)?
+        let p = if gpu { erythro.open_cuda_pjrt(dir)? } else { erythro.open_pjrt(dir)? }
         defer erythro.close_pjrt(move p)
-        if command == "balance-probe" {
+        if probe {
             std.sys.Stdio.write_out(balance_probe(p, path)?)?
             return
         }

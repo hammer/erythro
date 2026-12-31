@@ -33,7 +33,10 @@ jobs:
         run: |
           blood check
           blood build --release
+          blood build rill.main --release -o rill/run
+          ./rill/run plan rill/examples/trace.json
           ./build_native.sh "$RUNNER_TEMP/pjrt"
+          env -i PATH=/nonexistent ./rill/run train "$RUNNER_TEMP/pjrt" rill/examples/moe.json
           env -i PATH=/nonexistent ./erythro native-check "$RUNNER_TEMP/pjrt"
           env -i PATH=/nonexistent ./erythro native "$RUNNER_TEMP/pjrt" \
             '{"compute":"fp32","donate":true,"audit":true,"model":{"variants":{"moe_experts":4,"moe_top_k":2}}}' \
@@ -53,6 +56,8 @@ jobs:
           plugin=$(python build_pjrt.py --cpu "$RUNNER_TEMP/pjrt")
           echo "PLUGIN=$plugin" >> "$GITHUB_ENV"
           python check_direct.py --pjrt-plugin "$plugin"
+          python rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python -m unittest discover -s benchmarks/ate
           python verify.py --through sweep --pjrt-plugin "$plugin" \
             --control '{"compute":"fp32","model":{"hidden":24}}' \
             --config '{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'

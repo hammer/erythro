@@ -32,7 +32,7 @@ blood check && blood build --release
 ./erythro native .pjrt '{"compute":"fp32","donate":true}' '{"steps":8,"seeds":[31,17,37]}'
 ```
 
-The [native runner](native_trial.blood) compiles once per graph and reports the initial and final held-out losses for each seed. Start with these synthetic sequences to check an edit. Then [train an MoE on local bytes](PJRT.md#train-a-mixture-of-experts-on-two-files) or [call the binding from Blood](PJRT.md#use-pjrt-in-a-blood-workload).
+For GPU experiments with the native runtime see [Rill on one NVIDIA GPU](rill/README.md#one-nvidia-gpu). The [CPU runner](native_trial.blood) compiles once per graph and reports the initial and final held-out losses for each seed. Start with these synthetic sequences to check an edit. Then [train an MoE on local bytes](PJRT.md#train-a-mixture-of-experts-on-two-files) or [call the binding from Blood](PJRT.md#use-pjrt-in-a-blood-workload).
 
 ## Can it pick the right architecture sooner?
 
@@ -120,7 +120,7 @@ Look for two `stablehlo.while` operations. The first walks the layers forward, s
 flowchart TD
   A["Blood model and optimizer"] --> B["Typed equations and derivatives"]
   B --> C["StableHLO with mesh layouts"]
-  C -->|Blood FFI| P["PJRT C API on CPU"]
+  C -->|Blood FFI| P["PJRT C API on CPU or a single GPU"]
   P --> D["XLA compilation"]
   C -->|Python host| H["PJRT C API or JAX runtime"]
   H --> D

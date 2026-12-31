@@ -97,7 +97,7 @@ The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on th
 
 ## Runtime boundaries
 
-- The native runner requires the CPU plugin, fixed query scaling, built-in kernels and an unpartitioned graph. Both adapters target the first local device. GPU throughput, device memory and driver behavior require separate validation.
+- The Erythro native CLI uses the CPU plugin. [Rill also supports a CUDA client](rill/README.md#one-nvidia-gpu) on a single visible device. Both use fixed query scaling, built-in kernels and unpartitioned graphs.
 - For Python trials, read results with `np.asarray(value)`. The same donation and lifetime rules apply.
 - The direct runner uses built-in Blood kernels. The optional [reference kernels](reference_kernels.py), [distributed expert block](EXPERTS.md) and existing [fused Belay comparison](BELAY.md) still use JAX. Only the last of these requires Grug.
 - A different plugin can mean a different XLA build. Timing this path measures the installed runtimes end to end. It cannot isolate the cost of Python dispatch or predict the runtime of a production GPU job.

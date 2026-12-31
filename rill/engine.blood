@@ -116,7 +116,7 @@ pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: V
 }
 
 priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64) -> Run needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
-    let key = identity(r, e.plan.graph, batches, seed)
+    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, batches, seed) }
     let (start, state) = if r.resume.is_empty() {
         (0u64, erythro.native_state(p, e.update, r.training, seed)?)
     } else {
