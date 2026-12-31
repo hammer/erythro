@@ -38,6 +38,10 @@ def compare(runs):
     anchor = next(iter(base.values()))
     groups = {"jax": [], "erythro": []}
     for run in runs:
+        if any(
+            row.get("candidate_count", len(run)) != len(run) for row in run.values()
+        ):
+            raise ValueError("incomplete candidate sweep")
         if list(run) != list(base):
             raise ValueError("candidate order differs or a sweep is incomplete")
         engine = next(iter(run.values()))["engine"]
@@ -91,7 +95,24 @@ def compare(runs):
             median_seconds=median(seconds),
         )
 
+    # A screen should retain the best Grug design. Report the largest missed
+    # improvement over all pairings of repeats, keeping exact ties at the cutoff.
+    def regret(screen, control, k):
+        cutoff = sorted(row["loss"] for row in screen.values())[k - 1]
+        selected = [name for name in base if screen[name]["loss"] <= cutoff]
+        best = min(row["loss"] for row in control.values())
+        return min(control[name]["loss"] for name in selected) - best
+
+    worst_regret = {
+        k: max(
+            regret(screen, control, k)
+            for screen in groups["erythro"]
+            for control in groups["jax"]
+        )
+        for k in range(1, len(base) + 1)
+    }
     return dict(
+        worst_grug_loss_missed=worst_regret,
         seed=anchor["seed"],
         data_hash=anchor["data_hash"],
         repeated=all(len(trials) >= 2 for trials in groups.values()),

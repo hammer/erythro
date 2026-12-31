@@ -34,6 +34,19 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(result["agreed"], 1)
         self.assertEqual(result["jax"]["possible_winners"], ["gate"])
         self.assertFalse(result["repeated"])
+        self.assertEqual(result["worst_grug_loss_missed"], {1: 2, 2: 0, 3: 0})
+
+    def test_cutoff_ties_keep_both_candidates(self):
+        result = compare([trial("jax", [2, 1, 4]), trial("erythro", [1, 1, 3])])
+        self.assertEqual(result["worst_grug_loss_missed"][1], 0)
+
+    def test_both_logs_truncated_to_the_same_prefix(self):
+        runs = [trial(name, [1, 2, 4]) for name in ("jax", "erythro")]
+        for run in runs:
+            for row in run.values():
+                row["candidate_count"] = 4
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            compare(runs)
 
     def test_candidate_data_or_recipe_changed(self):
         for field in ("data_hash", "recipe", "model"):

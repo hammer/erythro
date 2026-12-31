@@ -328,7 +328,12 @@ def main():
             )
             print(
                 json.dumps(
-                    dict(candidate=name, data_hash=fingerprint.hexdigest(), **row)
+                    dict(
+                        candidate=name,
+                        candidate_count=len(args.candidate),
+                        data_hash=fingerprint.hexdigest(),
+                        **row,
+                    )
                 ),
                 flush=True,
             )
