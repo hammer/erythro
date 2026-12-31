@@ -38,8 +38,15 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if c.axes.len() > 1 || c.fsdp {
         return .Some("native training supports one batch axis with replicated model and optimizer state")
     }
-    if c.runtime_scale || c.linked_attention || c.linked_loss || c.linked_embedding {
-        return .Some("native trials require fixed scaling and built-in kernels")
+    if c.runtime_scale { return .Some("native trials require fixed scaling") }
+    if kernel_binding_error(c.kernels) is .Some(msg) { return .Some(msg.clone()) }
+    if c.kernels.is_empty() && (c.linked_attention || c.linked_loss || c.linked_embedding) {
+        return .Some("missing kernel bindings for the requested linked operations")
+    }
+    if c.local_partitions() > 1 {
+        for b in c.kernels {
+            if b.ffi is .Some(_) { return .Some("FFI kernels require a single device") }
+        }
     }
     if t.steps < 1 || t.steps > c.optimizer.steps { return .Some("expected 1..optimizer.steps updates") }
     if c.model.length < 2 || c.model.vocab < 2 || c.model.vocab > 2147483648 {
@@ -210,7 +217,8 @@ priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training,
 pub fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs { std.Unsafe, std.mem.Arena, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     let batches = native_batches(c.model, t)?
     let begin = std.sys.Clock.now()
-    let train = provide { Trace.Local } { p.prepare(c.compile())? }
+    let a = provide { Trace.Local } { c.compile() }
+    let train = p.prepare_linked(link_files(move a, c.kernels)?)?
     let score = provide { Trace.Local } { p.prepare(c.score())? }
     let trace_compile_ns = std.sys.Clock.now() - begin
     let trials: Vec<NativeResult> = []

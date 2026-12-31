@@ -71,30 +71,14 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let result = types[id]
     let body = match eq.op {
         .Input(_) | .LoopValue => return ""
-        .CustomCall(kernel, args, cot) => return ffi_text(p, id, types, kernel.view(), args, cot)
+        .CustomCall(kernel, args, cot) => match kernel.view() {
+            .Ffi(k) => return ffi_text(p, id, types, k, args, cot)
+            .Linked(_) => return call_text(p, id, types)
+        }
         .Fmha(_, _, _) => return fmha_text(p, id, id, .None)
         .FmhaGrad(y, g) => return fmha_text(p, id, y.id, .Some(g))
         .Custom(x, _, _, _) => "reshape %v${x.id} : ($result) -> $result"
-        .Pullback(saved, g, symbol) => {
-            return "%v$id = func.call @$symbol(%v${saved.id}, %v${g.id}) : (${types[saved.id]}, ${types[g.id]}) -> $result"
-        }
-        .Objective(x, head, tokens, weights) => {
-            let signature = "${types[x.id]}, ${types[head.id]}"
-            let s = "%partial$id:3 = func.call @objective(%v${x.id}, %v${head.id}, %v${tokens.id}, %v${weights.id}) : ($signature, ${types[tokens.id]}, ${types[weights.id]}) -> ($result, $signature)\n"
-            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
-            return s
-        }
-        .Packed(q, k, v, seg, window) => {
-            let symbol = packed_symbol(window)
-            return "%v$id = func.call @$symbol(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
-        }
-        .PackedGrad(q, k, v, seg, g, window) => {
-            let symbol = packed_symbol(window)
-            let signature = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
-            let s = "%partial$id:3 = func.call @${symbol}_vjp(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}, %v${g.id}) : ($signature, ${types[seg.id]}, ${types[g.id]}) -> ($signature)\n"
-            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
-            return s
-        }
+        .Pullback(_, _, _) | .Objective(_, _, _, _) => return call_text(p, id, types)
         .Sibling(first, slot) => return "%v$id = stablehlo.reshape %partial${first.id}#$slot : ($result) -> $result"
         .Fill(a) => "constant dense<0x${std.text.fmt_hex_u64_upper(a.to_bits().to_u64(), 8)}> : $result"
         .Iota(k) => "iota dim = $k : $result"
@@ -200,7 +184,14 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
 pub struct Port { name: str, shape: Vec<u64>, dtype: str, axes: Vec<str> = [] }
 
 @derive(std.Json)
-pub struct Artifact { inputs: Vec<Port>, outputs: Vec<Port>, mlir: str, mesh: Vec<Axis> = [] }
+pub struct Artifact {
+    inputs: Vec<Port>
+    outputs: Vec<Port>
+    mlir: str
+    mesh: Vec<Axis> = []
+    @std.Json(omit_empty)
+    declarations: Vec<KernelSignature> = []
+}
 
 priv fn port(name: str, eq: Equation) -> Port {
     Port { name: name.clone(), shape: eq.shape.clone(), dtype: spelling(eq.dtype) }
@@ -275,30 +266,24 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
     if !probes.is_empty() { bare.push("tensor<i32>") }
-    let declarations = packed_declarations(p, types)
+    let declarations: Vec<KernelSignature> = []
     let seen: Set<str> = Set.new()
     for i in 0..p.equations.len() {
-        if p.equations[i].op is .Pullback(saved, g, symbol) {
-            if seen.insert(symbol.clone()) {
-                declarations.push("  func.func private @$symbol(${types[saved.id]}, ${types[g.id]}) -> ${types[i]}\n")
-            }
-        }
-    }
-    for eq in p.equations {
-        if eq.op is .Objective(x, head, tokens, weights) {
-            let sig = "${types[x.id]}, ${types[head.id]}"
-            declarations.push("  func.func private @objective($sig, ${types[tokens.id]}, ${types[weights.id]}) -> (tensor<f32>, $sig)\n")
-            break
+        if declared_call(p, i) is .Some(c) {
+            let sig = call_signature(c, types)
+            if seen.insert(sig.declaration()) { declarations.push(move sig) }
         }
     }
     let invoke = ""
     if call is .Some(kernel) {
         assert p.layers is .None && p.accumulation is .None
         let (decl, op) = kernel_text(kernel, p, types)
-        declarations.push(decl)
+        if seen.insert(decl.declaration()) { declarations.push(move decl) }
         invoke = op
     }
-    let mlir = "${declarations}  func.func $signature_name($signature) -> ($results) {\n"
+    let mlir = ""
+    for k in declarations { mlir.push(k.declaration()) }
+    mlir.push("  func.func $signature_name($signature) -> ($results) {\n")
     let start: u64 = 0
     if p.accumulation is .Some(fold) {
         accumulate_batches(mut mlir, p, fold, types, slices)
@@ -313,7 +298,7 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     emit_range(mut mlir, p, types, start, p.equations.len())
     if !probes.is_empty() { finite_status(mut mlir, p, types, probes) }
     mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")
-    Artifact { inputs, outputs, mlir }
+    Artifact { inputs, outputs, mlir, declarations }
 }
 
 pub fn Program.lower(p: Program) -> Artifact {

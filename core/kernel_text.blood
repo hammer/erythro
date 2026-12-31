@@ -1,0 +1,155 @@
+namespace erythro
+
+// Parse only the interface of a self-contained textual kernel. The PJRT
+// compiler verifies the instructions, including any nested StableHLO regions.
+priv struct KernelReader {
+    text: str
+    pos: u64 = 0
+}
+
+priv fn mlir_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c is '_' | '.' | '$'
+}
+
+priv fn KernelReader.token(mut r: KernelReader) -> Result<str, str> {
+    let n = r.text.len()
+    while r.pos < n {
+        let ch = r.text.byte(r.pos)
+        let start = r.pos
+        r.pos += 1
+        if std.text.is_ascii_space(ch) { continue }
+        if ch == '/' && r.pos < n && r.text.byte(r.pos) == '/' {
+            while r.pos < n && !(r.text.byte(r.pos) is '\n' | '\r') { r.pos += 1 }
+            continue
+        }
+        if ch == '"' {
+            while r.pos < n {
+                let c = r.text.byte(r.pos)
+                r.pos += 1
+                if c == '"' { return .Ok(r.text[start..r.pos].clone()) }
+                if c == '\\' && r.pos < n { r.pos += 1 }
+            }
+            return .Err("unterminated quoted string")
+        }
+        if ch == 0 || ch > 127 { return .Err("invalid MLIR token at byte $start") }
+        if mlir_word(ch) || ch is '%' | '^' {
+            while r.pos < n && mlir_word(r.text.byte(r.pos)) { r.pos += 1 }
+        }
+        return .Ok(r.text[start..r.pos].clone())
+    }
+    .Ok("")
+}
+
+priv fn KernelReader.expect(mut r: KernelReader, want: str) -> Result<(), str> {
+    let token = r.token()?
+    if token != want { return .Err("expected '$want', found '$token' at byte ${r.pos}") }
+    .Ok(())
+}
+
+priv fn KernelReader.tensor(mut r: KernelReader, expected: str) -> Result<(), str> {
+    r.expect("tensor")?
+    r.expect("<")?
+    let ty = "tensor<"
+    while true {
+        let t = r.token()?
+        if t == ">" { break }
+        if t.is_empty() || !std.text.is_ascii_alnum(t.byte(0)) {
+            return .Err("expected a static tensor of type $expected")
+        }
+        if ty != "tensor<" && !ty.ends_with("x") && !t.starts_with("x") { return .Err("malformed tensor type") }
+        ty.push(t)
+    }
+    ty.push(">")
+    if ty != expected { return .Err("kernel signature differs, expected $expected, got $ty") }
+    .Ok(())
+}
+
+priv fn KernelReader.signature(mut r: KernelReader, inputs: Vec<str>, outputs: Vec<str>) -> Result<(), str> {
+    r.expect("(")?
+    let seen: Set<str> = Set.new()
+    for i in 0..inputs.len() {
+        if i != 0 { r.expect(",")? }
+        let name = r.token()?
+        if name.len() < 2 || !name.starts_with("%") { return .Err("expected an SSA name for argument $i") }
+        if !seen.insert(name.clone()) { return .Err("duplicate argument $name") }
+        r.expect(":")?
+        r.tensor(inputs[i])?
+    }
+    r.expect(")")?
+    r.expect("-")?
+    r.expect(">")?
+    let save = r.pos
+    let group = r.token()? == "("
+    if !group {
+        if outputs.len() != 1 { return .Err("expected ${outputs.len()} parenthesized results") }
+        r.pos = save
+    }
+    for i in 0..outputs.len() {
+        if i != 0 { r.expect(",")? }
+        r.tensor(outputs[i])?
+    }
+    if group { r.expect(")")? }
+    .Ok(())
+}
+
+priv fn external_op(name: str) -> bool {
+    name is "func.func" | "func.call" | "module" | "builtin.module" || name.starts_with("sdy.") || name.ends_with(".custom_call")
+}
+
+priv fn KernelReader.body(mut r: KernelReader) -> Result<(), str> {
+    r.expect("{")?
+    let close: Vec<str> = ["}"]
+    while !close.is_empty() {
+        let t = r.token()?
+        if t.is_empty() { return .Err("unterminated kernel body") }
+        if t.starts_with("\"") {
+            // A quoted operation name is followed by an operand list. Keep
+            // ordinary string attributes and source locations opaque.
+            let save = r.pos
+            let operation = r.token()? == "("
+            r.pos = save
+            if operation && (t.contains("\\") || external_op(t[1..t.len() - 1])) {
+                return .Err("unsupported operation $t")
+            }
+            continue
+        }
+        if t == "@" || external_op(t) {
+            return .Err("expected self-contained StableHLO, found $t")
+        }
+        match t {
+            "{" => close.push("}")
+            "(" => close.push(")")
+            "[" => close.push("]")
+            "}" | ")" | "]" => {
+                if (close.pop() ?? "") != t { return .Err("unbalanced kernel body near '$t'") }
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Bind a single func.func to a private typed declaration, leaving the body intact.
+pub fn import_kernel(symbol: str, inputs: Vec<str>, outputs: Vec<str>, source: str) -> Result<str, str> {
+    if !valid_symbol(symbol) { return .Err("invalid kernel name @$symbol") }
+    let r = KernelReader { text: source.clone() }
+    let item = r.token()?
+    let wrapped = item == "module"
+    if wrapped {
+        r.expect("{")?
+        item = r.token()?
+    }
+    if item != "func.func" { return .Err("expected one func.func definition") }
+    let at = r.token()?
+    if at is "public" | "private" { at = r.token()? }
+    if at != "@" { return .Err("expected @main or @$symbol") }
+    let entry = r.token()?
+    if entry != "main" && entry != symbol { return .Err("expected @main or @$symbol, found @$entry") }
+    let start = r.pos
+    r.signature(inputs, outputs)?
+    r.body()?
+    let end = r.pos
+    if wrapped { r.expect("}")? }
+    if !r.token()?.is_empty() { return .Err("unexpected text after kernel definition") }
+    .Ok("  func.func private @$symbol${source[start..end]}")
+}

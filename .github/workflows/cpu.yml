@@ -22,7 +22,7 @@ jobs:
       - name: Train from an isolated source tree
         run: |
           mkdir "$RUNNER_TEMP/native"
-          git archive HEAD -- '*.blood' '*.sh' '*.json' cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
+          git archive HEAD -- '*.blood' '*.sh' '*.json' 'examples/kernels/*.mlir' cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
           cd "$RUNNER_TEMP/native"
           git init -q
           ./check_native.sh "$RUNNER_TEMP/pjrt"
@@ -79,7 +79,11 @@ jobs:
           python -m pip install -r "$REF/requirements.txt"
           python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN" --compare-jax
           python "$REF/check_native.py" --pjrt-dir "$RUNNER_TEMP/pjrt"
-          g++ -std=c++17 -shared -fPIC -isystem "$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')" examples/ffi/ffi_gate.cc -o "$RUNNER_TEMP/libgate.so"
+          include=$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')
+          g++ -std=c++17 -shared -fPIC -isystem "$include" examples/ffi/ffi_gate.cc -o "$RUNNER_TEMP/libgate.so"
+          blood build rill.main --release -o rill/run
+          g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o "$RUNNER_TEMP/embedding.so"
+          ./check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
           env -i PATH=/nonexistent ./erythro native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
       - name: Compare a decoder edit and run the reference suite
         if: matrix.suite == 'JAX comparisons'

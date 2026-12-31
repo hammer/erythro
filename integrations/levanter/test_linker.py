@@ -32,6 +32,9 @@ class LinkTests(unittest.TestCase):
             )
 
         linked = link_module(spec, {"embedding_vjp": scatter.lower(ids, cot)})
+        with self.assertRaisesRegex(ValueError, "embedding_vjp"):
+            link_module(spec, {})
+        self.assertNotIn("declarations", linked)
         step = load_module(linked, Runtime())
         table = np.ones((8, 4), dtype=cot.dtype)
         result = step(dict(tokens=ids, hidden=cot, table=table))

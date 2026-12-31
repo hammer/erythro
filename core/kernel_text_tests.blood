@@ -1,0 +1,48 @@
+namespace erythro
+
+test "StableHLO kernel import preserves nested regions and ignores delimiters in comments" {
+    let body = r#"{
+      // Parenthesis ) and brace } inside a comment. @main is mentioned here.
+      %zero = stablehlo.constant dense<0.0> : tensor<f32>
+      %v = "stablehlo.reduce"(%x, %zero) <{dimensions = array<i64: 0>}> ({
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %sum = stablehlo.add %a, %b : tensor<f32>
+        stablehlo.return %sum : tensor<f32>
+      }) : (tensor<2xf32>, tensor<f32>) -> tensor<f32>
+      return %v : tensor<f32> loc("module")
+    }"#
+    let signature = "(%x: tensor<2xf32>) -> (tensor<f32>)"
+    let source = "module {\n  func.func public @main$signature $body\n}\n"
+    let result = import_kernel("row_sum", ["tensor<2xf32>"], ["tensor<f32>"], source)
+    let .Ok(definition) = result else { assert false; return }
+    assert definition == "  func.func private @row_sum$signature $body"
+}
+
+test "StableHLO kernel import checks every static input and result in order" {
+    let source = "func.func private @pair(%x: tensor<2xf32>, // split\n %y: tensor<i32>) -> (tensor<i32>, tensor<2xf32>) {return %y, %x : tensor<i32>, tensor<2xf32>}"
+    let args: Vec<str> = ["tensor<2xf32>", "tensor<i32>"]
+    let results: Vec<str> = ["tensor<i32>", "tensor<2xf32>"]
+    assert import_kernel("pair", args, results, source).is_ok()
+    assert import_kernel("other", args, results, source).is_err()
+    assert import_kernel("pair", args, ["tensor<i32>"], source).is_err()
+    assert import_kernel("pair", args, args, source).is_err()
+    assert import_kernel("pair", args, ["tensor<i32>", "tensor<2xbf16>"], source).is_err()
+    assert import_kernel("pair", ["tensor<3xf32>", "tensor<i32>"], results, source).is_err()
+    assert import_kernel("pair", ["tensor<2xf32>"], results, source).is_err()
+}
+
+test "StableHLO kernel import isolates the caller from extra definitions and custom targets" {
+    let header = "func.func @main(%x: tensor<f32>) -> tensor<f32>"
+    let t: Vec<str> = ["tensor<f32>"]
+    for body in [
+        "{return %x : tensor<f32>} func.func private @second()",
+        "{return %x : tensor<f32> // }",
+        "{return %x : tensor<f32> loc(\"unterminated)}",
+        "{call @main() : () -> ()}",
+        "{sdy.mesh @m = <[ ]>}",
+        "{\"stablehlo.custom_call\"(%x) : (tensor<f32>) -> tensor<f32>}",
+        "{\"stablehlo.custom\\5fcall\"(%x) : (tensor<f32>) -> tensor<f32>}"
+    ] {
+        assert import_kernel("identity", t, t, "$header $body").is_err()
+    }
+}

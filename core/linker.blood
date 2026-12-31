@@ -1,0 +1,98 @@
+namespace erythro
+
+/// A private function declared by the lowering pass, before kernel selection.
+/// Tensor types come from the actual equations, including microbatch shapes.
+@derive(std.Json)
+pub struct KernelSignature {
+    symbol: str
+    inputs: Vec<str>
+    outputs: Vec<str>
+}
+
+priv fn signature_types(k: KernelSignature) -> str {
+    let results = if k.outputs.len() == 1 { k.outputs[0].clone() } else { "(${std.text.join(k.outputs, ", ")})" }
+    "(${std.text.join(k.inputs, ", ")}) -> $results"
+}
+
+pub fn KernelSignature.declaration(k: KernelSignature) -> str {
+    "  func.func private @${k.symbol}${signature_types(k)}\n"
+}
+
+/// A StableHLO definition or the target of a registered typed XLA handler.
+pub enum Kernel { StableHlo(str, str), Ffi(str, str) }
+
+priv fn kernel_symbol(k: Kernel) -> str {
+    match k {
+        .StableHlo(symbol, _) => symbol.clone()
+        .Ffi(symbol, _) => symbol.clone()
+    }
+}
+
+priv fn compact_layout(ty: str) -> str {
+    let rank = ty.split("x").len() - 1
+    ffi_layout([rank - 1 - i for i in 0..rank])
+}
+
+priv fn ffi_wrapper(k: KernelSignature, target: str) -> str {
+    let params = std.text.join(["%a$i: ${k.inputs[i]}" for i in 0..k.inputs.len()], ", ")
+    let args = std.text.join(["%a$i" for i in 0..k.inputs.len()], ", ")
+    let inputs = std.text.join(k.inputs, ", ")
+    let outputs = std.text.join(k.outputs, ", ")
+    let operands = std.text.join([compact_layout(ty) for ty in k.inputs], ", ")
+    let results = std.text.join([compact_layout(ty) for ty in k.outputs], ", ")
+    let attrs = "api_version = 4 : i32, backend_config = {}, operand_layouts = [$operands], result_layouts = [$results]"
+    let n = k.outputs.len()
+    let lhs = if n == 1 { "%y" } else { "%y:$n" }
+    let values = components("%y", n, 0)
+    let s = "  func.func private @${k.symbol}($params) -> ($outputs) {\n"
+    s.push("    $lhs = stablehlo.custom_call @$target($args) {$attrs} : ($inputs) -> ($outputs)\n")
+    s.push("    return $values : $outputs\n  }")
+    s
+}
+
+/// Link exactly the symbols requested by this artifact. Match the entire
+/// declaration emitted by Blood so similarly named calls and strings survive.
+pub fn link_artifact(a: Artifact, kernels: Vec<Kernel>) -> Result<Artifact, str> {
+    let supplied: Map<str, u64> = Map.new()
+    for i in 0..kernels.len() {
+        let name = kernel_symbol(kernels[i])
+        if supplied.contains(name) { return .Err("duplicate binding for @$name") }
+        supplied.insert(name.clone(), i)
+    }
+    let seen: Set<str> = Set.new()
+    for k in a.declarations {
+        if !seen.insert(k.symbol.clone()) { return .Err("conflicting signatures for @${k.symbol}") }
+    }
+    let block = ""
+    let definitions = ""
+    for k in a.declarations {
+        let name = k.symbol
+        let .Some(i) = supplied.remove(name) else { return .Err("missing binding for @$name") }
+        if !valid_symbol(name) || name is "main" | "mesh" | "step" || k.outputs.is_empty() {
+            return .Err("invalid or ambiguous declaration for @$name")
+        }
+        let definition = match kernels[i] {
+            .StableHlo(_, source) => {
+                match import_kernel(name, k.inputs, k.outputs, source) {
+                    .Ok(text) => move text
+                    .Err(reason) => return .Err("cannot link @$name: $reason")
+                }
+            }
+            .Ffi(_, target) => {
+                if !valid_symbol(target) { return .Err("invalid FFI target for @$name") }
+                ffi_wrapper(k, target)
+            }
+        }
+        block.push(k.declaration())
+        definitions.push("$definition\n")
+    }
+    for name in supplied.keys_view() { return .Err("unused kernel binding @$name") }
+    if block.is_empty() { return .Ok(a.clone()) }
+    let .Ok(start) = try a.mlir.find(block) else { return .Err("declarations disagree with the caller module") }
+    let end = start + block.len()
+    if (try a.mlir.find_from(block, end)) is .Ok(_) { return .Err("ambiguous declaration block") }
+    let mlir = a.mlir[0..start].clone()
+    mlir.push(definitions)
+    mlir.push(a.mlir[end..a.mlir.len()])
+    .Ok(Artifact { inputs: a.inputs.clone(), outputs: a.outputs.clone(), mesh: a.mesh.clone(), mlir })
+}

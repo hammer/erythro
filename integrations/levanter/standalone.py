@@ -123,10 +123,13 @@ def programs(config, spec, backend, plugin, *, workers=None):
     linked = any(
         config[k] for k in ("linked_attention", "linked_loss", "linked_embedding")
     )
+    bindings = config.get("kernels", [])
+    if any(binding.get("ffi") for binding in bindings):
+        raise ValueError("use Rill with --allow-ffi for native handler libraries")
     if plugin:
-        if linked:
+        if linked and not bindings:
             raise ValueError(
-                "direct PJRT requires built-in kernels. Remove the linked_* options"
+                "provide StableHLO kernel bindings for the linked operations"
             )
         from direct import Executable
 
@@ -150,7 +153,7 @@ def programs(config, spec, backend, plugin, *, workers=None):
     from host import Runtime, jit, load_module
 
     runtime = Runtime(backend=backend)
-    if linked:
+    if linked and not bindings:
         from reference_kernels import link_reference
 
         module = link_reference(json.loads(emit("train", spec)), config)

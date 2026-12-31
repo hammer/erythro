@@ -52,11 +52,16 @@ priv fn update_graph(r: Recipe) -> (erythro.Artifact, Vec<str>) needs { erythro.
     (r.training.compile(), [])
 }
 
-pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
+priv fn linked_update(r: Recipe) -> (erythro.LinkedProgram, Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
+    let (a, sites) = provide { erythro.Trace.Local } { update_graph(r) }
+    (erythro.link_files(move a, r.training.kernels)?, move sites)
+}
+
+pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
     check_recipe(r)?
-    let (a, update_sites) = provide { erythro.Trace.Local } { update_graph(r) }
-    let plan = inspect(r.training, r.trial.steps, a)
-    let update = p.prepare(a)?
+    let (linked, update_sites) = linked_update(r)?
+    let plan = inspect(r.training, r.trial.steps, linked.graph)
+    let update = p.prepare_linked(linked)?
     let (evaluation, score_sites) = provide { erythro.Trace.Local } {
         if r.check_finite { r.training.checked_score() } else { (r.training.score(), Vec.new<str>()) }
     }
@@ -160,7 +165,13 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
     let (start, state) = if r.resume.is_empty() {
         (0u64, erythro.native_state(p, e.update, r.training, seed)?)
     } else {
-        load_state(r.resume, key, p, e.update)?
+        load_state(r.resume, key, p, e.update) catch {
+            StorageError.Incompatible => {
+                std.sys.Stdio.eprintln("incompatible checkpoint: check the graph, kernel contents, trial settings and data")
+                fail StorageError.Incompatible
+            }
+            _ => ?
+        }
     }
     if start >= r.end() {
         std.sys.Stdio.eprintln("checkpoint step must precede the requested end")

@@ -1,7 +1,6 @@
 namespace erythro
 
-/// A first-order call boundary. The host links both functions from Grug
-/// before compilation, keeping the specialized kernels in the same module.
+/// Declare forward and pullback functions for the selected attention window.
 pub fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor, window: u64) -> Tensor needs { Trace } {
     assert q.rank() == 4 && k.rank() == 4 && k.shape() == v.shape()
     assert q.dtype() == k.dtype() && k.dtype() == v.dtype() && q.is_float()
@@ -9,26 +8,7 @@ pub fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor, windo
     let t = k.shape()
     assert s[0] == t[0] && s[1] == t[1] && s[2] % t[2] == 0 && s[3] == t[3]
     assert segments.shape() == [s[0], s[1]] && segments.dtype() == .I32
-    bind(.Packed(q, k, v, segments, window), s, q.dtype())
-}
-
-priv fn packed_symbol(window: u64) -> str {
-    if window == 0 { "packed" } else { "packed_window_$window" }
-}
-
-priv fn packed_declarations(p: Program, types: Vec<str>) -> str {
-    let seen: Vec<u64> = []
-    let declarations = ""
-    for eq in p.equations {
-        if eq.op is .Packed(q, k, v, seg, window) {
-            if seen.contains(window) { continue }
-            seen.push(window)
-            let symbol = packed_symbol(window)
-            let args = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
-            let params = "$args, ${types[seg.id]}"
-            declarations.push("  func.func private @$symbol($params) -> ${types[q.id]}\n")
-            declarations.push("  func.func private @${symbol}_vjp($params, ${types[q.id]}) -> ($args)\n")
-        }
-    }
-    declarations
+    let symbol = if window == 0 { "packed" } else { "packed_window_$window" }
+    let op = LinkedCall { target: symbol.clone(), backward: "${symbol}_vjp" }
+    op.apply([q, k, v, segments], s, q.dtype())
 }

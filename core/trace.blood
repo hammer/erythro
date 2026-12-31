@@ -16,12 +16,10 @@ pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 pub enum Primitive {
     Input(str)
     LoopValue
-    CustomCall(std.Box<FfiCall>, Vec<Tensor>, Option<Tensor>)
+    CustomCall(std.Box<CustomKernel>, Vec<Tensor>, Option<Tensor>)
     Custom(Tensor, Tensor, Tensor, str)
     Pullback(Tensor, Tensor, str)
     Objective(Tensor, Tensor, Tensor, Tensor)
-    Packed(Tensor, Tensor, Tensor, Tensor, u64)
-    PackedGrad(Tensor, Tensor, Tensor, Tensor, Tensor, u64)
     Fmha(Tensor, Tensor, Tensor)
     FmhaGrad(Tensor, Tensor)
     Sibling(Tensor, u64)

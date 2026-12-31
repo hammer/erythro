@@ -1,0 +1,82 @@
+namespace erythro
+
+priv fn partitioned_pullbacks() -> Artifact needs { Trace } {
+    let x = input("x", [4], .F32)
+    let y = x.custom_vjp(x, x, "pull")
+    let z = y.custom_vjp(y, y, "pull_extra")
+    let dx = grad(z.total(), [x])[0]
+    let mesh = Mesh { axes: [Axis { name: "data", size: 2 }], inputs: Map.new(), outputs: Map.new() }
+    mesh.inputs.insert("x", ["data"])
+    mesh.outputs.insert("dx", ["data"])
+    freeze([dx.named("dx")]).partition(mesh)
+}
+
+priv fn identity_pullback() -> str {
+    "func.func @main(%x: tensor<4xf32>, %g: tensor<4xf32>) -> tensor<4xf32> { return %g : tensor<4xf32> }"
+}
+
+test "kernel linker resolves overlapping names independently of order and preserves sharding" {
+    let a = provide { Trace.Local } { partitioned_pullbacks() }
+    let text = Kernel.StableHlo("pull", identity_pullback())
+    let native = Kernel.Ffi("pull_extra", "other_derivative")
+    let .Ok(first) = link_artifact(a, [text.clone(), native.clone()]) else { assert false; return }
+    let .Ok(second) = link_artifact(a, [native, text]) else { assert false; return }
+    assert first.mlir == second.mlir
+    assert first.declarations.is_empty()
+    assert first.mlir.contains("func.func private @pull(%x:")
+    assert first.mlir.contains("func.call @pull_extra(")
+    assert first.mlir.contains("stablehlo.custom_call @other_derivative(")
+    assert first.mlir.contains("sdy.mesh @mesh")
+    assert std.json.encode(first.mesh) == std.json.encode(a.mesh)
+    assert std.json.encode(first.inputs) == std.json.encode(a.inputs)
+    assert std.json.encode(first.outputs) == std.json.encode(a.outputs)
+}
+
+test "kernel linker rejects incomplete, duplicate or surplus bindings and stale declarations" {
+    let a = provide { Trace.Local } { partitioned_pullbacks() }
+    let one = Kernel.Ffi("pull", "first")
+    let two = Kernel.Ffi("pull_extra", "second")
+    assert link_artifact(a, [one.clone()]).is_err()
+    assert link_artifact(a, [one.clone(), two.clone(), one.clone()]).is_err()
+    assert link_artifact(a, [one.clone(), two.clone(), .Ffi("missing", "third")]).is_err()
+    let duplicated = a.clone()
+    duplicated.mlir.push(a.mlir)
+    assert link_artifact(duplicated, [one.clone(), two.clone()]).is_err()
+    a.mlir = a.mlir.replace("private @pull(", "private @other(")
+    assert link_artifact(a, [one, two]).is_err()
+}
+
+test "kernel files identify a rebuilt library even at the same path" {
+    let a = provide { Trace.Local } { partitioned_pullbacks() }
+    let f = FfiBinding { platform: "cpu", library: "./pull.so", handler: "gradient" }
+    let bindings: Vec<KernelBinding> = [
+        KernelBinding { symbol: "pull", stablehlo: "pull.mlir" },
+        KernelBinding { symbol: "pull_extra", ffi: .Some(f) }
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("pull.mlir", identity_pullback())?
+        std.sys.Fs.write("./pull.so", [1, 2, 3])?
+        let before = link_files(a.clone(), bindings)?
+        let again = link_files(a.clone(), bindings)?
+        assert before.graph.mlir == again.graph.mlir
+        std.sys.Fs.write("./pull.so", [1, 2, 4])?
+        let after = link_files(move a, bindings)?
+        assert before.graph.mlir != after.graph.mlir
+    }
+}
+
+test "kernel declarations follow the actual calls and reject a symbol used at incompatible shapes" {
+    provide { Trace.Local } {
+        let op = LinkedCall { target: "activation", backward: "activation_vjp" }
+        let x = input("x", [2], .F32)
+        let y = op.apply([x], x.shape(), .F32)
+        let z = op.apply([y], y.shape(), .F32)
+        let a = freeze([z.named("z")]).lower()
+        let kernels: Vec<Kernel> = [.Ffi("activation", "apply_activation")]
+        assert link_artifact(a, kernels).is_ok()
+        let w = op.apply([z.total()], [], .F32)
+        let conflict = freeze([w.named("w")]).lower()
+        let .Err(why) = link_artifact(conflict, kernels) else { assert false; return }
+        assert why.contains("conflicting signatures for @activation")
+    }
+}

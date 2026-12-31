@@ -67,8 +67,6 @@ priv fn rewire(op: Primitive, f: Tensor -> Tensor from { f }) -> Primitive {
         .Custom(x, y, z, name) => .Custom(f(x), f(y), f(z), name.clone())
         .Pullback(x, g, name) => .Pullback(f(x), f(g), name.clone())
         .Objective(x, w, i, m) => .Objective(f(x), f(w), f(i), f(m))
-        .Packed(q, k, v, s, w) => .Packed(f(q), f(k), f(v), f(s), w)
-        .PackedGrad(q, k, v, s, g, w) => .PackedGrad(f(q), f(k), f(v), f(s), f(g), w)
         .Fmha(q, k, v) => .Fmha(f(q), f(k), f(v))
         .FmhaGrad(y, g) => .FmhaGrad(f(y), f(g))
         .Sibling(x, i) => .Sibling(f(x), i)

@@ -32,7 +32,7 @@ The [example](rill/examples/compare.json) varies one setting. Check the losses b
 
 This [script](check_native.sh) builds both binaries and installs or reuses the verified CPU plugin. It runs the Blood tests, checks offline installation and plugin selection, executes a standalone derivative, trains on eight logical devices and runs the README comparison. A five-step run must reproduce the same checkpoint bytes after interruption at step two and recovery from a warm executable cache. This suite also needs Git, `cmp` and OpenSSL 3’s `libcrypto.so.3`.
 
-[CI](.github/workflows/cpu.yml) builds this suite from a source archive containing only Blood, shell, JSON and the CUDA lockfile. It launches the built programs with an empty environment and a nonexistent search path. A different job installs Python and exercises the [independent references](integrations/levanter/README.md).
+[CI](.github/workflows/cpu.yml) builds this suite from a source archive containing Blood, shell, JSON, the StableHLO examples and the CUDA lockfile. It launches the built programs with an empty environment and a nonexistent search path. A different job installs Python and exercises the [independent references](integrations/levanter/README.md).
 
 ## Where to test a change
 
@@ -40,6 +40,7 @@ This [script](check_native.sh) builds both binaries and installs or reuses the v
 | --- | --- |
 | Shape rules, trace, gradient or lowering | A Blood `*_tests.blood` case near the implementation. Use [seeded tests](core/properties_tests.blood) for shape families. |
 | PJRT ownership or execution | [Native checks](native.blood) with actual inputs, donation and a real plugin |
+| Kernel substitution | [Paired training and a zero-gradient control](examples/kernels/README.md) with `./check_kernels.sh .pjrt` |
 | Training or state recovery | [Rill examples](rill/examples/) and the uninterrupted versus resumed comparison above |
 | New mathematical behavior | An independent numerical expectation. See the [reference suite](integrations/levanter/VALIDATION.md#where-to-test-a-change) for finite differences and comparisons. |
 | Device-specific behavior | [GPU checks](rill/README.md#measure-gpu-performance) on the intended backend |

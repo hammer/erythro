@@ -55,7 +55,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, pair.0)
             accumulate(mut grads, z, pair.1)
         }
-        .CustomCall(kernel, args, .None) => ffi_pullback(mut grads, kernel, args, g)
+        .CustomCall(kernel, args, .None) => custom_pullback(mut grads, kernel, args, g)
         .CustomCall(_, _, .Some(_)) => assert false
         .Custom(_, source, saved, symbol) => {
             let dx = bind(.Pullback(saved, g, symbol.clone()), source.shape(), source.dtype())
@@ -69,15 +69,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, dx.mul(g.cast(x.dtype()).expand(x.shape(), [])))
             accumulate(mut grads, head, dw.mul(g.cast(head.dtype()).expand(head.shape(), [])))
         }
-        .Packed(q, k, v, segments, window) => {
-            let dq = bind(.PackedGrad(q, k, v, segments, g, window), q.shape(), q.dtype())
-            let dk = bind(.Sibling(dq, 1), k.shape(), k.dtype())
-            let dv = bind(.Sibling(dq, 2), v.shape(), v.dtype())
-            accumulate(mut grads, q, dq)
-            accumulate(mut grads, k, dk)
-            accumulate(mut grads, v, dv)
-        }
-        .PackedGrad(_, _, _, _, _, _) | .Sibling(_, _) => assert false
+        .Sibling(_, _) => assert false
         .Fmha(q, k, v) => fmha_pullback(mut grads, q, k, v, y, g)
         .FmhaGrad(_, _) => assert false
         .Sigmoid(x) => accumulate(mut grads, x, g.mul(y.mul(y.fill(1.0).sub(y))))

@@ -33,10 +33,14 @@ pub fn PjrtProgram.input_axis(program: PjrtProgram, i: u64) -> i64 {
 }
 
 pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if !a.declarations.is_empty() {
+        std.sys.Stdio.eprintln("unresolved kernel @${a.declarations[0].symbol} before PJRT compilation")
+        fail PjrtError.InvalidTrial
+    }
     let input_axes = pjrt_axes(a.inputs, a.mesh)?
     let output_axes = pjrt_axes(a.outputs, a.mesh)?
     let partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
-    let custom = p.pool.with { mut state => state.custom }
+    let custom = p.pool.with { mut state => !state.handlers.is_empty() }
     let executable = compile_pjrt(p.api, p.client, p.devices, p.platform, p.plugin, a, custom)?
     p.pool.with { mut state => state.programs.push(executable) }
     PjrtProgram { owner: p.session, executable, partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }

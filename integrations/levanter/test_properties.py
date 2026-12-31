@@ -154,8 +154,7 @@ BOUNDARIES = {
     "test_reference_kernels.ReferenceTests.test_complete_update": [
         "Custom",
         "Pullback",
-        "Packed",
-        "PackedGrad",
+        "CustomCall",
     ],
     "test_reference_kernels.ReferenceTests.test_low_precision_loss_and_both_partials": [
         "Objective"

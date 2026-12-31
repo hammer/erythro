@@ -6,14 +6,17 @@ priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 
 priv enum Job { Train(Recipe), Compare(Comparison), Probe(str) }
 
-priv fn Job.partitions(job: Job) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn Job.partitions(job: Job, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
     match job {
         .Train(recipe) => {
             check_recipe(recipe)?
+            erythro.require_ffi_opt_in(recipe.training.kernels, allow_ffi)?
             recipe.training.local_partitions()
         }
         .Compare(c) => {
             check_comparison(c)?
+            erythro.require_ffi_opt_in(c.baseline.kernels, allow_ffi)?
+            erythro.require_ffi_opt_in(c.candidate.kernels, allow_ffi)?
             c.baseline.local_partitions()
         }
         .Probe(_) => 1
@@ -29,16 +32,17 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
             std.sys.Stdio.write_out(std.json.encode(r))?
             return
         }
-        let (graph, _) = provide { erythro.Trace.Local } { update_graph(r) }
-        std.sys.Stdio.write_out(std.json.encode(inspect(r.training, r.trial.steps, graph)))?
+        let (linked, _) = linked_update(r)?
+        std.sys.Stdio.write_out(std.json.encode(inspect(r.training, r.trial.steps, linked.graph)))?
         return
     }
     let dir = std.sys.Env.arg(1) ?? ""
     let probe = command is "balance-probe" | "balance-probe-cuda"
     let paired = command is "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu"
     let gpu = command is "train-cuda" | "balance-probe-cuda" | "compare-cuda"
-    if (!probe && !paired && !(command is "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
-        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE] or run compare|compare-cuda PJRT_DIR COMPARISON")
+    let allow_ffi = !probe && std.sys.Env.arg(3) is .Some("--allow-ffi")
+    if (!probe && !paired && !(command is "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (!allow_ffi && std.sys.Env.arg(3) is .Some(_)) {
+        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or run compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"
@@ -49,7 +53,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     } else {
         .Train(std.json.decode<Recipe>(read_input(path)?)?)
     }
-    let partitions = job.partitions()?
+    let partitions = job.partitions(allow_ffi)?
     provide { std.mem.Arena, std.Unsafe, erythro.PjrtLib, std.sys.Clock.Live } {
         let p = if gpu {
             erythro.open_cuda_mesh(dir, partitions)?

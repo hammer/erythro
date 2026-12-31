@@ -1,0 +1,12 @@
+{
+  "baseline": {"compute": "fp32", "donate": true},
+  "candidate": {
+    "compute": "fp32",
+    "donate": true,
+    "linked_embedding": true,
+    "kernels": [
+      {"symbol": "embedding_vjp", "stablehlo": "examples/kernels/embedding.mlir"}
+    ]
+  },
+  "trial": {"steps": 6, "seeds": [31, 17], "data_seed": 7}
+}

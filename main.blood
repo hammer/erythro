@@ -100,6 +100,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
             std.sys.Stdio.write_out(std.json.encode(config.probe()?))?
             return
         }
+        if name == "kernels" {
+            let config = checked_training()?
+            std.sys.Stdio.write_out(std.json.encode(config.compile().declarations))?
+            return
+        }
         if name == "config" {
             let config = checked_training()?
             std.sys.Stdio.write_out(std.json.encode(config))?
@@ -120,7 +125,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
             p.partition(llama_mesh(p, std.json.decode<u64>(std.sys.Env.arg(1) ?? "2")?))
         } else if name is "train" | "score" {
             let config = checked_training()?
-            if name == "score" { config.score() } else { config.compile() }
+            if name == "score" {
+                config.score()
+            } else if config.kernels.is_empty() {
+                config.compile()
+            } else {
+                require_ffi_opt_in(config.kernels, false)?
+                link_files(config.compile(), config.kernels)?.graph
+            }
         } else if name == "embedding-vjp" {
             let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
             embedding_vjp_probe(config)

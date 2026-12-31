@@ -45,7 +45,7 @@ export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
 ./rill/run train .pjrt rill/examples/mesh.json
 ```
 
-Build Rill first with `blood build rill.main --release -o rill/run`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. Registering custom handlers disables caching for that client.
+Build Rill first with `blood build rill.main --release -o rill/run`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. A [linked StableHLO function](examples/kernels/README.md) becomes part of the graph. Registering custom handlers disables caching for that client.
 
 Executables contain native code. Use a trusted per-host directory owned by you with mode 0700. The runtime creates the last directory if missing. A damaged entry stops the run. Remove the named file and retry. Use a fresh directory after driver or runtime changes and prune old files yourself when idle. Unset the variable to disable caching.
 

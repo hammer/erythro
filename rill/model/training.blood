@@ -20,6 +20,8 @@ pub struct Training {
     audit: bool = false
     trace_routes: bool = false
     balance: f32 = 0.0
+    @std.Json(omit_empty)
+    kernels: Vec<KernelBinding> = []
     linked_embedding: bool = false
     linked_loss: bool = false
     vocab_tile: u64 = 8192

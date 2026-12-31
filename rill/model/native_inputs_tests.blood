@@ -60,7 +60,7 @@ test "native byte split checks aligned rows across every batch" {
     assert !native_disjoint(train, [2], 2)
 }
 
-test "native trial rejects duplicate initializations, invalid byte vocabularies and linked kernels" {
+test "native trial rejects duplicate initializations, invalid byte vocabularies and unbound kernels" {
     let config = Training {}
     let trial = NativeTrial { seeds: [17, 31] }
     assert trial_error(config, trial) is .None

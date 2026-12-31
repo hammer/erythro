@@ -19,7 +19,13 @@ def bind_kernels(spec, module, functions):
         merge_kernel(module, name, lowered)
     if not module.operation.verify():
         raise ValueError("invalid linked module")
-    return spec | {"mlir": bytecode(module)}
+    linked = spec | {"mlir": bytecode(module)}
+    missing = {
+        decl["symbol"] for decl in linked.pop("declarations", [])
+    } - functions.keys()
+    if missing:
+        raise ValueError(f"unresolved kernel declarations {sorted(missing)}")
+    return linked
 
 
 def merge_kernel(module, name, lowered):

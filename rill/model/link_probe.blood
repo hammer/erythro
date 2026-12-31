@@ -1,0 +1,61 @@
+namespace erythro
+
+// Freeze the forward trace before adding the cotangent input and its pullback.
+// Both signatures then follow the order of the packed attention declarations.
+priv fn attention_modules(m: Llama) -> Vec<Kernel> needs { Trace } {
+    let width = m.width / m.heads
+    let q = input("q", [m.batch, m.length, m.heads, width], .F32)
+    let k = input("k", [m.batch, m.length, m.kv_heads, width], .F32)
+    let v = input("v", k.shape(), .F32)
+    let segments = input("segments", [m.batch, m.length], .I32)
+    let y = attention(q, align_heads(k, m.heads), align_heads(v, m.heads), causal_mask(segments, 0), .F32)
+    let forward = freeze([y.named("y")]).lower()
+    let g = vjp(y, input("cot", y.shape(), .F32), [q, k, v])
+    let backward = freeze([g[0].named("dq"), g[1].named("dk"), g[2].named("dv")]).lower()
+    [Kernel.StableHlo("packed", forward.mlir), Kernel.StableHlo("packed_vjp", backward.mlir)]
+}
+
+priv fn objective_module(c: Training) -> Kernel needs { Trace } {
+    let m = c.model
+    let x = input("hidden", [m.batch, m.length, m.width], .F32)
+    let head = input("head", [m.vocab, m.width], .F32)
+    let tokens = input("tokens", [m.batch, m.length], .I32)
+    let weights = input("weights", tokens.shape(), .F32)
+    let logits = contract(x, head, Dimensions { batch: [], reduce: [2] }, Dimensions { batch: [], reduce: [1] })
+    let loss = cross_entropy(logits, next_position(tokens), weights, c.z_loss)
+    let g = grad(loss, [x, head])
+    let program = freeze([loss.named("loss"), g[0].named("dx"), g[1].named("dw")])
+    Kernel.StableHlo("objective", program.lower().mlir)
+}
+
+/// Compare every parameter, Adam moment and metric after one FP32 update.
+pub fn check_linked_training(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let c = Training { compute: "fp32", precision: "HIGHEST", optimizer: Adam { warmup: 0 } }
+    let inline = provide { Trace.Local } { p.prepare(c.compile())? }
+    let kernels = provide { Trace.Local } { attention_modules(c.model) }
+    kernels.push(provide { Trace.Local } { objective_module(c) })
+    let linked = c.clone()
+    linked.linked_attention = true
+    linked.linked_loss = true
+    let declaration = provide { Trace.Local } { linked.compile() }
+    let program = match link_artifact(declaration, kernels) {
+        .Ok(a) => p.prepare(a)?
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail PjrtError.InvalidTrial
+        }
+    }
+    let feed = native_state(p, inline, c, 31)?
+    add_training_batch(p, mut feed, c, native_tokens(c.model, 1, 7))?
+    let expected = p.execute(inline, feed)?
+    let actual = p.execute(program, feed)?
+    for port in inline.outputs {
+        let x = p.read_f32(get_buffer(expected, port.name)?, port.shape)?
+        let y = p.read_f32(get_buffer(actual, port.name)?, port.shape)?
+        if x != y {
+            std.sys.Stdio.eprintln("linked update differs at ${port.name}")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    p.keep(Map.new())?
+}

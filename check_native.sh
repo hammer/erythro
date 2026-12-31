@@ -20,6 +20,7 @@ blood build rill.main --release -o rill/run
 ./check_pjrt_cache.sh "$plugin"
 ./check_plugins.sh "$plugin"
 ./check_core.sh "$plugin"
+./check_kernels.sh "$plugin"
 
 # A child process has no interpreter, external compiler or library search path.
 native() {

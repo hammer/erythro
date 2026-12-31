@@ -140,5 +140,6 @@ def link_kernels(spec, config, backend, mesh):
                 if name in symbols:
                     forward, backward = _attention_pair(backend, size)
                     kernels[name] = forward.lower(q, k, k, seg)
-                    kernels[name + "_vjp"] = backward.lower(q, k, k, seg, q)
+                    if name + "_vjp" in symbols:
+                        kernels[name + "_vjp"] = backward.lower(q, k, k, seg, q)
         return bind_kernels(spec, module, kernels)

@@ -129,7 +129,7 @@ priv fn Scan.body(scan: Scan, layout: Option<Mesh>) -> Artifact {
     s.push("      stablehlo.return ${std.text.join(state, ", ")} : $results\n      }) : (tensor<i1>) -> ($results)\n")
     s.push("      stablehlo.return %next, ${components("%chosen", count, 0)} : tensor<i32>, $results\n    }\n")
     s.push("    return ${components("%loop", count + 1, 1)} : $results\n  }\n")
-    Artifact { inputs, outputs: body.outputs, mlir: s }
+    Artifact { inputs, outputs: body.outputs, mlir: s, declarations: body.declarations }
 }
 
 /// The forward and reverse pass appear once in the loop. Sum unscaled FP32

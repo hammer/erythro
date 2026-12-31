@@ -1,0 +1,68 @@
+namespace erythro
+
+/// Operands and result type witnesses for one call. Explicit expert calls
+/// also use the result tensors as the destinations of the returned values.
+pub struct KernelCall {
+    name: str
+    args: Vec<Tensor>
+    results: Vec<Tensor>
+}
+
+priv fn call_signature(c: KernelCall, types: Vec<str>) -> KernelSignature {
+    KernelSignature {
+        symbol: c.name.clone()
+        inputs: [types[x.id].clone() for x in c.args]
+        outputs: [types[x.id].clone() for x in c.results]
+    }
+}
+
+priv fn declared_call(p: Program, id: u64) -> Option<KernelCall> {
+    let out = Tensor { id }
+    match p.equations[id].op {
+        .Pullback(saved, g, symbol) => .Some(KernelCall { name: symbol.clone(), args: [saved, g], results: [out] })
+        .Objective(x, head, tokens, weights) => .Some(KernelCall {
+            name: "objective", args: [x, head, tokens, weights], results: [out, x, head]
+        })
+        .CustomCall(kernel, args, cot) => {
+            if kernel.view() is .Ffi(_) { return .None }
+            let name = custom_symbol(kernel.view(), cot)
+            let inputs = args.clone()
+            if cot is .Some(g) {
+                inputs.push(g)
+                let results: Vec<Tensor> = []
+                for x in args {
+                    if p.equations[x.id].dtype is .F32 | .BF16 { results.push(x) }
+                }
+                return .Some(KernelCall { name, args: inputs, results })
+            }
+            .Some(KernelCall { name, args: inputs, results: [out] })
+        }
+        _ => .None
+    }
+}
+
+priv fn KernelCall.invocation(c: KernelCall, sig: KernelSignature) -> str {
+    let args = std.text.join(["%v${x.id}" for x in c.args], ", ")
+    "func.call @${c.name}($args) : ${signature_types(sig)}"
+}
+
+priv fn call_text(p: Program, id: u64, types: Vec<str>) -> str {
+    let .Some(c) = declared_call(p, id) else { assert false }
+    let op = c.invocation(call_signature(c, types))
+    if c.results.len() == 1 { return "%v$id = $op" }
+    "%partial$id:${c.results.len()} = $op\n    %v$id = stablehlo.reshape %partial$id#0 : (${types[id]}) -> ${types[id]}"
+}
+
+priv fn kernel_text(call: KernelCall, p: Program, types: Vec<str>) -> (KernelSignature, str) {
+    let results: Vec<str> = []
+    let first = call.results[0].id
+    for a in call.args { assert a.id < first }
+    for i in 0..call.results.len() {
+        let r = call.results[i]
+        assert r.id == first + i && p.equations[r.id].op is .LoopValue
+        results.push("%v${r.id}")
+    }
+    let decl = call_signature(call, types)
+    let op = "    ${std.text.join(results, ", ")} = ${call.invocation(decl)}\n"
+    (decl, op)
+}

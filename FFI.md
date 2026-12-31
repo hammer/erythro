@@ -2,6 +2,8 @@
 
 Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Erythro and Rill builds skip this step. See the [CPU gate](examples/ffi/ffi_gate.cc), [CUDA gate](examples/ffi/ffi_gate_cuda.cu) and [Blood caller](native_ffi.blood).
 
+To substitute a kernel in an existing training recipe, use the [native linker](examples/kernels/README.md). The examples below show how to define a new operation and its gradient in the Blood trace.
+
 ## Register a kernel through PJRT
 
 Start with [the native setup](PJRT.md#build-and-run-on-linux-x86-64). Set `include` to a header directory containing `xla/ffi/api/ffi.h` compatible with your plugin. One source is the optional [JAX installation](integrations/levanter/VALIDATION.md#install-the-jax-cpu-environment), with `include=$(.venv/bin/python -c 'import jax.ffi; print(jax.ffi.include_dir())')`. Only the example kernel needs those headers and a C++17 compiler.

@@ -15,9 +15,14 @@ priv fn checked_op(p: Program, eq: Equation) -> Option<str> {
         .Sigmoid(x) => .Some("sigmoid %v${x.id}")
         .Fmha(_, _, _) => .Some("cuDNN attention")
         .FmhaGrad(_, _) => .Some("cuDNN attention dq")
-        .Sibling(first, slot) => {
-            if !(p.equations[first.id].op is .FmhaGrad(_, _)) { return .None }
-            if slot == 1 { .Some("cuDNN attention dk") } else { .Some("cuDNN attention dv") }
+        .Pullback(_, _, name) => .Some("kernel @$name")
+        .CustomCall(kernel, _, cot) => .Some("kernel @${custom_symbol(kernel.view(), cot)} result 0")
+        .Objective(_, _, _, _) => .Some("kernel @objective result 0")
+        .Sibling(first, slot) => match p.equations[first.id].op {
+            .FmhaGrad(_, _) => if slot == 1 { .Some("cuDNN attention dk") } else { .Some("cuDNN attention dv") }
+            .CustomCall(kernel, _, cot) => .Some("kernel @${custom_symbol(kernel.view(), cot)} result $slot")
+            .Objective(_, _, _, _) => .Some("kernel @objective result $slot")
+            _ => .None
         }
         .TakeGrad(_, _, _) | .Scatter(_, _) | .Put(_, _) => .Some("scatter_add")
         _ => .None

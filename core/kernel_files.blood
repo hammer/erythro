@@ -1,0 +1,139 @@
+namespace erythro
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FfiBinding {
+    platform: str
+    library: str
+    handler: str
+}
+
+/// Choose a file containing a StableHLO function or a shared library and export.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KernelBinding {
+    symbol: str
+    @std.Json(omit_empty)
+    stablehlo: str = ""
+    @std.Json(omit_empty)
+    ffi: Option<FfiBinding> = .None
+}
+
+pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    for b in bindings {
+        if !valid_symbol(b.symbol) { return .Some("invalid kernel symbol @${b.symbol}") }
+        if !seen.insert(b.symbol.clone()) { return .Some("duplicate binding for @${b.symbol}") }
+        let has_text = !b.stablehlo.is_empty()
+        let has_handler = b.ffi is .Some(_)
+        if has_text == has_handler {
+            return .Some("provide exactly one of stablehlo or ffi for @${b.symbol}")
+        }
+        if b.ffi is .Some(f) {
+            if !(f.platform is "cpu" | "cuda" | "rocm" | "tpu") { return .Some("unknown FFI platform ${f.platform}") }
+            if !f.library.contains("/") || !valid_symbol(f.handler) {
+                return .Some("provide an explicit library path and handler for @${b.symbol}")
+            }
+        }
+    }
+    .None
+}
+
+/// Recipes cannot opt themselves into loading native code from a shared library.
+pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { std.sys.Stdio } fails { PjrtError } {
+    if allowed { return }
+    for b in bindings {
+        if b.ffi is .Some(f) {
+            std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use Rill or erythro native with --allow-ffi")
+            fail PjrtError.InvalidTrial
+        }
+    }
+}
+
+priv struct KernelHandler { binding: FfiBinding, target: str }
+
+pub struct LinkedProgram {
+    graph: Artifact
+    priv handlers: Vec<KernelHandler> = []
+}
+
+/// Resolve files at planning time. Only execution loads the trusted shared library.
+pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgram needs { std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.sys.IoError, std.Malformed } {
+    if a.declarations.is_empty() && bindings.is_empty() { return LinkedProgram { graph: move a } }
+    if kernel_binding_error(bindings) is .Some(msg) {
+        std.sys.Stdio.eprintln(msg)
+        fail PjrtError.InvalidTrial
+    }
+    let names: Set<str> = Set.new()
+    for k in a.declarations { names.insert(k.symbol.clone()) }
+    for b in bindings {
+        if !names.remove(b.symbol) {
+            std.sys.Stdio.eprintln("unused kernel binding @${b.symbol}")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    for name in names.items_view() {
+        std.sys.Stdio.eprintln("missing binding for @$name")
+        fail PjrtError.InvalidTrial
+    }
+    let kernels: Vec<Kernel> = []
+    let handlers: Vec<KernelHandler> = []
+    let libraries: Map<str, u64> = Map.new()
+    for b in bindings {
+        if b.ffi is .Some(f) {
+            // Include the handler and library bytes in the compiled target name
+            // so a rebuilt handler changes the graph and checkpoint identity.
+            let id = if libraries.lookup(f.library) is .Some(saved) {
+                saved
+            } else {
+                let bytes = std.sys.Fs.read(f.library) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("cannot read FFI library ${f.library} for @${b.symbol}")
+                        fail err
+                    }
+                }
+                let digest = std.hash.fnv1a_from(std.hash.FNV_BASIS, bytes)
+                libraries.insert(f.library.clone(), digest)
+                digest
+            }
+            let target = "erythro_${f.handler}_$id"
+            kernels.push(.Ffi(b.symbol.clone(), target.clone()))
+            handlers.push(KernelHandler { binding: f.clone(), target })
+        } else {
+            let text = std.sys.Fs.read_text(b.stablehlo) catch {
+                err => {
+                    std.sys.Stdio.eprintln("cannot read StableHLO file ${b.stablehlo} for @${b.symbol}")
+                    fail err
+                }
+            }
+            kernels.push(.StableHlo(b.symbol.clone(), move text))
+        }
+    }
+    match link_artifact(a, kernels) {
+        .Ok(graph) => LinkedProgram { graph, handlers }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail PjrtError.InvalidTrial
+        }
+    }
+}
+
+pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    for axis in program.graph.mesh {
+        if !program.handlers.is_empty() && axis.size > 1 {
+            std.sys.Stdio.eprintln("FFI kernels require a single device")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    for h in program.handlers {
+        let f = h.binding
+        if f.platform != p.platform && !(f.platform == "cuda" && p.platform == "gpu") {
+            std.sys.Stdio.eprintln("FFI handler ${f.handler} requires ${f.platform}, got ${p.platform}")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    for h in program.handlers {
+        p.register_ffi(h.binding.library, h.binding.handler, h.target)?
+    }
+    p.prepare(program.graph)?
+}

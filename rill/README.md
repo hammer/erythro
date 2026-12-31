@@ -112,6 +112,8 @@ Use `compare-cuda` for the CUDA backend. In the [example](examples/compare.json)
 
 `loss_delta` is candidate minus baseline held-out cross-entropy, so negative favors the candidate. Compare the initial losses too. A win counts a strictly lower final loss. These counts and the mean describe the submitted seeds, without a significance test. With different parameter counts or FLOPs this is a fixed-token comparison. Set `audit` to include per-layer counts for the final held-out batch in each outcome. The update times include transfer and step metrics. Total time includes both compilations. For a genuine data experiment, set `trial.files` as above. The tiny synthetic example checks the machinery.
 
+To compare a custom kernel with the built-in implementation, run `./rill/run compare .pjrt rill/examples/kernels.json`. The [kernel guide](../examples/kernels/README.md) covers StableHLO functions, trusted FFI libraries and checkpoint compatibility.
+
 ## Observe expert routing
 
 ```sh

@@ -16,7 +16,7 @@ priv struct Pool {
     programs: Vec<u64> = []
     pending: Map<u64, PendingStep> = Map.new()
     next: u64 = 1
-    custom: bool = false
+    handlers: Map<str, str> = Map.new()
 }
 
 pub linear struct Pjrt {
@@ -152,6 +152,12 @@ pub fn Pjrt.register_ffi(p: Pjrt, library: str, name: str, target: str) needs { 
         std.sys.Stdio.eprintln("expected PJRT FFI extension, library, symbol and target")
         fail PjrtError.Loader
     }
+    let key = "${library.len()}:$library$name"
+    if (p.pool.with { mut state => state.handlers.lookup(target) }) is .Some(previous) {
+        if previous == key { return }
+        std.sys.Stdio.eprintln("conflicting handler registration for @$target")
+        fail PjrtError.InvalidTrial
+    }
     let backend = match p.platform { "cpu" => "Host", "cuda" | "gpu" => "CUDA", "rocm" => "ROCM", _ => p.platform.clone() }
     let lib = PjrtLib.load(std.ffi.CStr.from_str(library)?, 2)
     if lib == 0 {
@@ -166,7 +172,7 @@ pub fn Pjrt.register_ffi(p: Pjrt, library: str, name: str, target: str) needs { 
         handler, platform_name: std.ffi.CStr.from_str(backend)?.as_ptr(), platform_name_size: backend.len()
     }
     check_api_error(p.api, PjrtLib.api_ffi_register_handler(p.api.api_ffi_register_handler, mut a))?
-    p.pool.with { mut state => state.custom = true }
+    p.pool.with { mut state => state.handlers.insert(target.clone(), key.clone()) }
 }
 
 pub fn Pjrt.peak_bytes(p: Pjrt, count: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {

@@ -1,6 +1,8 @@
 namespace erythro
 
 priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    check_linked_product(p)?
+    check_linked_training(p)?
     // Reuse a single compiled graph, including after a rejected feed.
     provide { Trace.Local } {
         let x = input("x", [3], .F32)
@@ -95,8 +97,9 @@ priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.s
         std.sys.Stdio.eprintln("expected a trusted PJRT installation directory")
         fail PjrtError.Loader
     }
-    if dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (name == "native-check" && std.sys.Env.arg(2) is .Some(_)) {
-        std.sys.Stdio.eprintln("usage: native DIR [TRAINING [TRIAL]] or native-check DIR")
+    let allow_ffi = std.sys.Env.arg(4) is .Some("--allow-ffi")
+    if dir.is_empty() || std.sys.Env.arg(5) is .Some(_) || (!allow_ffi && std.sys.Env.arg(4) is .Some(_)) || (name == "native-check" && std.sys.Env.arg(2) is .Some(_)) {
+        std.sys.Stdio.eprintln("usage: native DIR [TRAINING [TRIAL [--allow-ffi]]] or native-check DIR")
         fail PjrtError.InvalidTrial
     }
     let config = std.json.decode<Training>(std.sys.Env.arg(2) ?? "{}")?
@@ -105,6 +108,7 @@ priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.s
         std.sys.Stdio.eprintln(reason)
         fail PjrtError.InvalidTrial
     }
+    require_ffi_opt_in(config.kernels, allow_ffi)?
     let client = open_cpu_mesh(dir, config.local_partitions())?
     defer close_pjrt(move client)
     if name == "native-check" {
@@ -114,4 +118,37 @@ priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.s
     }
     let report = native_sweep(client, config, trial)?
     std.sys.Stdio.write_out(std.json.encode(report))?
+}
+
+// A new differentiable operation needs no decoder or compiler special case.
+priv fn check_linked_product(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let a = provide { Trace.Local } {
+        let x = input("x", [2], .F32)
+        let w = input("w", [2], .F32)
+        let op = LinkedCall { target: "product", backward: "product_vjp" }
+        let y = op.apply([x, w], x.shape(), .F32)
+        let g = grad(y.total().scale(3.0), [x, w])
+        freeze([y.named("y"), g[0].named("dx"), g[1].named("dw")]).lower()
+    }
+    let forward = r#"func.func @main(%x: tensor<2xf32>, %w: tensor<2xf32>) -> tensor<2xf32> {
+      %y = stablehlo.multiply %x, %w : tensor<2xf32>
+      return %y : tensor<2xf32>
+    }"#
+    let backward = r#"func.func @main(%x: tensor<2xf32>, %w: tensor<2xf32>, %g: tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>) {
+      %dx = stablehlo.multiply %w, %g : tensor<2xf32>
+      %dw = stablehlo.multiply %x, %g : tensor<2xf32>
+      return %dx, %dw : tensor<2xf32>, tensor<2xf32>
+    }"#
+    let .Ok(graph) = link_artifact(a, [.StableHlo("product_vjp", backward), .StableHlo("product", forward)]) else {
+        fail PjrtError.InvalidTrial
+    }
+    let program = p.prepare(graph)?
+    let feed: Map<str, u64> = Map.new()
+    feed.insert("x", p.put_f32([2], [3.0, 4.0])?)
+    feed.insert("w", p.put_f32([2], [-2.0, 5.0])?)
+    let out = p.execute(program, feed)?
+    assert p.read_f32(get_buffer(out, "y")?, [2])? == [-6.0, 20.0]
+    assert p.read_f32(get_buffer(out, "dx")?, [2])? == [-6.0, 15.0]
+    assert p.read_f32(get_buffer(out, "dw")?, [2])? == [9.0, 12.0]
+    p.keep(Map.new())?
 }

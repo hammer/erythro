@@ -15,17 +15,18 @@ pub struct FfiCall {
     alias: Option<u64> = .None
 }
 
-priv fn check_ffi_name(name: str) {
-    assert !name.is_empty()
+priv fn valid_symbol(name: str) -> bool {
+    if name.is_empty() { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
-        assert c == "_".byte(0) || std.text.is_ascii_alpha(c) || (i > 0 && std.text.is_ascii_digit(c))
+        if !(c == "_".byte(0) || std.text.is_ascii_alpha(c) || (i > 0 && std.text.is_ascii_digit(c))) { return false }
     }
+    true
 }
 
 pub fn FfiCall.apply(k: FfiCall, args: Vec<Tensor>, shape: Vec<u64>, dtype: DType) -> Tensor needs { Trace } {
-    check_ffi_name(k.target)
-    check_ffi_name(k.backward)
+    assert valid_symbol(k.target)
+    assert valid_symbol(k.backward)
     let ranks = [x.rank() for x in args]
     ranks.push(shape.len())
     let call = k.clone()
@@ -42,10 +43,29 @@ pub fn FfiCall.apply(k: FfiCall, args: Vec<Tensor>, shape: Vec<u64>, dtype: DTyp
         assert i < args.len() && args[i].dtype() == dtype && args[i].shape() == shape
         assert call.layouts[i] == call.layouts[args.len()]
     }
-    bind(.CustomCall(std.Box.new(move call), args.clone(), .None), shape, dtype)
+    bind(.CustomCall(std.Box.new(CustomKernel.Ffi(move call)), args.clone(), .None), shape, dtype)
 }
 
-priv fn ffi_pullback(mut grads: Vec<Option<Tensor>>, k: std.Box<FfiCall>, args: Vec<Tensor>, cot: Tensor) needs { Trace } {
+/// A named function and its first-order pullback. The pullback receives the
+/// original inputs followed by the output cotangent and returns a gradient
+/// for each floating input. Choose implementations after lowering.
+pub struct LinkedCall { target: str, backward: str }
+
+pub enum CustomKernel { Linked(LinkedCall), Ffi(FfiCall) }
+
+priv fn custom_symbol(k: CustomKernel, cot: Option<Tensor>) -> str {
+    match k {
+        .Linked(op) => if cot is .Some(_) { op.backward.clone() } else { op.target.clone() }
+        .Ffi(op) => if cot is .Some(_) { op.backward.clone() } else { op.target.clone() }
+    }
+}
+
+pub fn LinkedCall.apply(k: LinkedCall, args: Vec<Tensor>, shape: Vec<u64>, dtype: DType) -> Tensor needs { Trace } {
+    assert valid_symbol(k.target) && valid_symbol(k.backward) && k.target != k.backward
+    bind(.CustomCall(std.Box.new(CustomKernel.Linked(k.clone())), args.clone(), .None), shape, dtype)
+}
+
+priv fn custom_pullback(mut grads: Vec<Option<Tensor>>, k: std.Box<CustomKernel>, args: Vec<Tensor>, cot: Tensor) needs { Trace } {
     let first: Option<Tensor> = .None
     let slot: u64 = 0
     for x in args {
@@ -69,7 +89,7 @@ priv fn ffi_config(attrs: Vec<FfiAttribute>) -> str {
             .Float(key, n) => (key.clone(), "0x${std.text.fmt_hex_u64_upper(n.to_bits().to_u64(), 8)} : f32")
             .Integer(key, n) => (key.clone(), "$n : i64")
         }
-        check_ffi_name(name)
+        assert valid_symbol(name)
         assert names.insert(name.clone())
         config.push("$name = $value")
     }

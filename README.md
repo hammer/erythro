@@ -37,7 +37,8 @@ Rill handles the experimental controls. It initializes parameters, shares exampl
 | --- | --- |
 | Train on local data | [Rill](rill/README.md) · [Dense versus sparse](MOE.md) |
 | Change a layer or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit](VALIDATION.md) |
-| Write a tensor program | [Arrays and gradients](ARRAYS.md) · [Run a graph](PJRT.md#use-pjrt-in-a-blood-workload) · [Custom kernels](FFI.md) |
+| Write a tensor program | [Arrays and gradients](ARRAYS.md) · [Run a graph](PJRT.md#use-pjrt-in-a-blood-workload) |
+| Replace a training kernel | [StableHLO and typed handlers](examples/kernels/README.md) · [Custom calls](FFI.md) |
 | Run on GPUs | [Install a plugin](PLUGINS.md) · [Local data parallelism](rill/README.md#local-data-parallelism) · [cuDNN attention](rill/README.md#measure-gpu-performance) |
 | Measure iteration cost | [Reuse compiled programs](PJRT.md#reuse-compiled-programs) · [Agent benchmarks](benchmarks/ate/README.md) |
 
