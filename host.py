@@ -225,6 +225,9 @@ def load_module(spec, runtime: Runtime, strict: bool = False) -> Executable:
     if strict:
         flags["xla_allow_excess_precision"] = False
     options.env_option_overrides = list(flags.items())
+    # A linked Grug function can contain Shardy annotations even on one device.
+    options.executable_build_options.use_shardy_partitioner = True
+    options.executable_build_options.use_spmd_partitioning = True
     mesh = None
     if dims:
         mesh = Mesh(
@@ -235,8 +238,6 @@ def load_module(spec, runtime: Runtime, strict: bool = False) -> Executable:
         options.num_partitions = len(devices)
         build = options.executable_build_options
         build.num_partitions = len(devices)
-        build.use_spmd_partitioning = True
-        build.use_shardy_partitioner = True
     ids = np.array([[d.id for d in devices]], dtype=np.int32)
     options.device_assignment = xla_client.DeviceAssignment.create(ids)
     compiled = device.client.compile_and_load(spec["mlir"], devices, options)

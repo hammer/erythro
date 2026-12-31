@@ -78,12 +78,21 @@ def main():
         action="store_true",
         help="check the layer loops with a runtime scalar",
     )
+    parser.add_argument(
+        "--linked",
+        action="store_true",
+        help="exercise a three-layer linked loss, embedding and attention",
+    )
     args = parser.parse_args()
     modes = (
         ["--scan-layers", "--runtime-scale", "--qk-mult", "0.87"]
         if args.scan_layers
         else []
     )
+    if args.linked:
+        modes.extend(
+            ["--layers", "3", "--link-loss", "--link-embedding", "--link-attention"]
+        )
     root = args.write_d512_fixture
     if root is not None:
         root.mkdir(parents=True)
