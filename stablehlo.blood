@@ -182,6 +182,10 @@ priv fn port(name: str, eq: Equation) -> Port {
 }
 
 priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artifact {
+    linked_function(p, signature_name, layout, .None)
+}
+
+priv fn linked_function(p: Program, signature_name: str, layout: Option<Mesh>, call: Option<KernelCall>) -> Artifact {
     let slices = ""
     let inputs: Vec<Port> = []
     let outputs: Vec<Port> = []
@@ -252,11 +256,24 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
             break
         }
     }
+    let invoke = ""
+    if call is .Some(kernel) {
+        assert p.layers is .None && p.accumulation is .None
+        let (decl, op) = kernel_text(kernel, p, types)
+        declarations.push(decl)
+        invoke = op
+    }
     let mlir = "${declarations}  func.func $signature_name($signature) -> ($results) {\n"
     let start: u64 = 0
     if p.accumulation is .Some(fold) {
         accumulate_batches(mut mlir, p, fold, types, slices)
         start = fold.end
+    }
+    if call is .Some(kernel) {
+        let first = kernel.results[0].id
+        straight(mut mlir, p, types, 0, first)
+        mlir.push(invoke)
+        start = first + kernel.results.len()
     }
     emit_range(mut mlir, p, types, start, p.equations.len())
     mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")

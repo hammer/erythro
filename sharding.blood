@@ -73,9 +73,13 @@ priv fn partitioned_module(mesh: Mesh, move body: Artifact) -> Artifact {
 }
 
 pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
+    partition_call(p, mesh, .None)
+}
+
+priv fn partition_call(p: Program, mesh: Mesh, call: Option<KernelCall>) -> Artifact {
     let layout = Option.Some(mesh.clone())
     validate_constraints(p, layout)
-    partitioned_module(mesh, function(p, "public @main", layout))
+    partitioned_module(mesh, linked_function(p, "public @main", layout, call))
 }
 
 priv fn embedding_mesh() -> Mesh {
