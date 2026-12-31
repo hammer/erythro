@@ -5,6 +5,7 @@ import binascii
 import json
 import math
 import os
+import re
 from pathlib import Path
 import statistics
 import struct
@@ -98,8 +99,13 @@ def binding(cfg, arm, work, args):
     return cfg | dict(linked_embedding=True, kernels=[spec])
 
 
-def invoke(args, work, n, recipe, cache, arm):
+def invoke(args, work, n, recipe, cache, arm, dump=None):
     env = dict(os.environ, ERYTHRO_PJRT_CACHE_DIR=str(cache))
+    if dump:
+        dump.mkdir(parents=True)
+        env["XLA_FLAGS"] = (
+            env.get("XLA_FLAGS", "") + f" --xla_dump_to={dump} --xla_dump_hlo_as_text"
+        )
     if args.cuda:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(n)))
     cmd = [
@@ -233,6 +239,33 @@ def timings(args, work, n, kind):
     arms = ["builtin", "stablehlo"] + (
         ["ffi"] if args.ffi and n == 1 and args.cuda else []
     )
+    if args.profile_dir:
+        recipe["trial"]["steps"] = 3
+        for arm in arms:
+            recipe["training"] = binding(cfg, arm, work, args)
+            dump = args.profile_dir / f"{kind}-{n}-{arm}"
+            invoke(args, work, n, recipe, work / f"profile-{kind}-{arm}", arm, dump)
+            # The update has all three optimizer banks. The score has weights only.
+            modules = list(dump.glob("*after_optimizations.txt"))
+            if not modules:
+                raise ValueError(f"missing optimized HLO in {dump}")
+            path = max(modules, key=lambda x: x.stat().st_size)
+            hlo = path.read_text()
+            opcodes = (
+                "fusion",
+                "copy",
+                "custom-call",
+                "all-gather",
+                "all-reduce",
+                "reduce-scatter",
+            )
+            counts = {
+                op: len(re.findall(rf" {op}(?:-start)?\(", hlo)) for op in opcodes
+            }
+            emit(
+                dict(test=kind, devices=n, arm=arm, static_hlo=counts, module=path.name)
+            )
+        return
     for repeat in range(args.repeats):
         for arm in arms if repeat % 2 == 0 else reversed(arms):
             recipe["training"] = binding(cfg, arm, work, args)
@@ -282,7 +315,14 @@ if __name__ == "__main__":
     )
     p.add_argument("--cuda", action="store_true")
     p.add_argument("--devices", type=int, nargs="+", default=[1, 2, 8])
-    p.add_argument("--timing", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--timing", action="store_true")
+    mode.add_argument(
+        "--profile-dir",
+        type=Path,
+        help="Fresh directory for optimized HLO and memory reports",
+    )
+
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--repeats", type=int, default=3)
@@ -290,10 +330,14 @@ if __name__ == "__main__":
     args.pjrt_dir = args.pjrt_dir.resolve(strict=True)
     if args.ffi:
         args.ffi = args.ffi.resolve(strict=True)
+    if args.profile_dir:
+        args.profile_dir = args.profile_dir.resolve()
+        args.profile_dir.mkdir()
     for n in args.devices:
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
-            check(args, work, n)
-            if args.timing:
+            if not args.profile_dir:
+                check(args, work, n)
+            if args.timing or args.profile_dir:
                 for kind in ["dense", "moe"]:
                     timings(args, work, n, kind)

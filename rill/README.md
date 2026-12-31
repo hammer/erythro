@@ -114,6 +114,8 @@ Use `compare-cuda` for the CUDA backend. In the [example](examples/compare.json)
 
 To compare a custom kernel with the built-in implementation, run `./rill/run compare .pjrt rill/examples/kernels.json`. The [kernel guide](../examples/kernels/README.md) covers StableHLO functions, trusted FFI libraries and checkpoint compatibility.
 
+See [staged DeepSeek training](PIPELINE.md) to split layers and routed experts across device groups.
+
 ## Observe expert routing
 
 ```sh
@@ -122,7 +124,7 @@ To compare a custom kernel with the built-in implementation, run `./rill/run com
 
 The [trace recipe](examples/trace.json) saves a checkpoint and four NumPy-compatible files under `rill/out/routing-traces/`. Each `step-00000001.npz`-style file holds int32 `expert_ids` and float32 `gate_weights` from the forward pass used for that update. Axes are routed layer, batch, position and selection. Dense-prefix layers and shared experts have no routed IDs. We store the actual scales. Top-1 keeps a sigmoid and top-k with k > 1 normalizes selected scores. The final `expert_counts` in the report refer to validation examples.
 
-The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. This auxiliary term leaves the decoder's sigmoid gating rule intact. Tracing requires unrolled layers, one microbatch and no rematerialization. Balance supports microbatches and requires unrolled layers without rematerialization. Use one seed for persistent artifacts.
+The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. This auxiliary term leaves the decoder's sigmoid gating rule intact. Tracing and balance support gradient accumulation on unrolled layers without rematerialization. The [observation check](check_observations.py) compares route order across microbatches and a data mesh. Use one seed for persistent artifacts.
 
 ## Inspect a recipe before renting a GPU
 

@@ -49,7 +49,7 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 
 Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./erythro native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
 
-Use one device and a matching platform. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
+Use a matching platform. The gate accepts a single device. See the sharding rules below for embeddings and expert projections. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
 
 ```json
 {
@@ -104,3 +104,25 @@ let caller = freeze([y.named("y"), g[0].named("dx"), g[1].named("dw")]).lower()
 Here `product` takes `x` and `w` and returns one tensor. The pullback receives `x`, `w` and the output cotangent. It returns one gradient per floating input in order. Each name has one static signature per program. Only functions used by the trace require bindings. See [the runnable product check](../../native.blood) and [packed attention](../../core/packed.blood). For a custom derivative of an existing operation use `Tensor.custom_vjp`.
 
 For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target, FfiOptions {})` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../core/kernel_files.blood) handle linking and registration.
+
+## Compare embedding implementations on H100
+
+Build Erythro and Rill in release mode, install the [CUDA plugin](../../PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
+
+~~~sh
+nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
+  examples/kernels/embedding_cuda.cu -o .pjrt/embedding_cuda.so
+python rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing
+python rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
+~~~
+
+The timing command starts with the paired recipe, tests the MoE mesh and forces repeated IDs on each shard. It compares the entire optimizer state, including the first moment which contains the embedding gradient, and all expert counts. It then runs three alternating pairs of cold and fresh-process restart trials for each implementation. Each trial has ten warmup steps and 100 synchronized measurements. Cold means an empty Erythro executable cache. Driver and operating-system caches may persist across trials. Use an unused directory for the separate profile command. It reports static optimized HLO instruction counts in the larger of the two compiled modules. A static count does not measure the time spent in a kernel.
+
+| Operation | Supported layout | Limits |
+|---|---|---|
+| Built-in or linked StableHLO embedding | One device or a data mesh | Specialize to global microbatch shapes. |
+| Example CUDA embedding FFI | One device with FP32 or BF16, data mesh with FP32 | The CPU example accepts FP32. No explicit layouts, aliases or attributes on the mesh. |
+| Linked gate and pullback | One device | Explicit layouts and attributes, forward alias. |
+| [Linked expert projections](../../MOE.md) | Local or two owners per DeepSeek stage | Use the matching expert library. Ordinary replicated training binds the library on one device. |
+
+With P data partitions, a microbatch of B sequences of length L and hidden width W gives the FFI handler local IDs [B/P,L] and cotangents [B/P,L,W]. Each rank sums repeated rows into a complete FP32 table. The caller sums the partial tables across ranks before the optimizer update. The [CUDA example](embedding_cuda.cu) scans all token positions for each table entry. Use it for small-vocabulary validation. Its cost grows with vocabulary size even when a batch touches very few rows.

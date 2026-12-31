@@ -1,0 +1,33 @@
+# Run a staged DeepSeek update
+
+Use this path when the model or its optimizer will not fit on one device. Start with the small CPU experiment. The runtime uses one PJRT client per host and keeps parameters, moments and gradients on the owning devices.
+
+~~~sh
+blood build rill.main --release -o rill/run
+jq '{stages: 4, owners: 2, window: 3, recipe: .} |
+    .recipe.training.model.layers = 4 |
+    .recipe.training.model.batch = 4 |
+    .recipe.training.microbatches = 4' rill/examples/deepseek-tiny.json > /tmp/staged.json
+./rill/run pipeline .pjrt /tmp/staged.json
+python rill/check_pipeline.py .pjrt
+~~~
+
+The last command uses NumPy as an independent checkpoint reader. It compares each parameter and Adam moment against an ordinary update, stops at step two, rejects a different seed and checks every byte of the resumed step-four checkpoints. It runs one stage first, then four stages. Each owns two logical CPU devices.
+
+## Choose the layout
+
+`stages` splits contiguous layers. For 27 layers and four stages the ranges are [0,7), [7,14), [14,21) and [21,27). The first owns the embedding. The last owns final normalization and the output head. `owners` is one or two. With two, devices 0 and 1 own the first stage, 2 and 3 own the second, and so on. They split routed experts by ID. Non-expert parameters and stage boundaries are replicated within each pair. There is one data replica.
+
+`training.microbatches` divides the global batch into equal pieces. The program consumes one piece per stage invocation. A global batch of 1,024 with 512 pieces gives **two rows per invocation**, both visible to each owner. A trainer which starts with one different sequence on each expert rank has a different physical layout. Specify the row ordering when comparing results.
+
+`window` bounds the number of pieces in flight. Start with 1 to minimize activation storage. Raise it to overlap work across groups. Within each window, the runtime sends a diagonal of independent programs to PJRT before waiting. A stage keeps its incoming hidden state for recomputation. Backward follows the same sample order, transferring cotangents in the other direction. Gradient sums stay in FP32. The runtime computes a single clipping norm across all stages and updates Adam once per global batch.
+
+The report separates compilation by stage, synchronized forward and backward group times, gradient accumulation, total update time and the validation loss. Transfer submission time covers the host calls. The destination program can still wait on a submitted transfer. Set `recipe.profile_memory` on CUDA to record the allocator peak on each GPU.
+
+## Use GPUs and save results
+
+Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](../PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
+
+For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Rill writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
+
+Tracing writes stage-local observations, one file per stage and microbatch containing routed layers. The row index in the filename is the microbatch index. Capturing inside the backward program observes the recomputed forward pass before the update. A staged timing includes requested transfers and file writes. Limit persistent traces when working with private data.
