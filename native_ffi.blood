@@ -2,7 +2,7 @@ namespace erythro
 
 // The gate uses a typed handler, aliased column-major inputs and a two-output
 // pullback. The all-ones fixture has exact binary fractions on CPU and CUDA.
-priv fn native_ffi(p: Pjrt, library: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn native_ffi(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for name in ["erythro_gate", "erythro_gate_vjp", "erythro_norm2", "erythro_norm2_vjp"] {
         p.register_ffi(library, name, name)?
     }
@@ -20,5 +20,46 @@ priv fn native_ffi(p: Pjrt, library: str) needs { std.Unsafe, std.mem.Arena, Pjr
         assert p.read_f32(get_buffer(result, "dweight")?, [5])? == Vec.filled<f32>(5, 10.08984375)
         p.keep(Map.new())?
     }
-    std.sys.Stdio.write_out(r#"{"ffi":true,"remat":true}"#)?
+    linked_gate(p, library, platform)?
+    std.sys.Stdio.write_out(r#"{"ffi":true,"remat":true,"linked_gate":true}"#)?
+}
+
+// Nonuniform columns and mixed masks detect accidental row-major execution.
+// The caller still needs the original x for the backward pass after aliasing.
+priv fn linked_gate(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    let caller = provide { Trace.Local } {
+        let x = input("x", [3, 2], .F32)
+        let w = input("weight", [2], .F32)
+        let mask = input("mask", [3], .I32)
+        let op = LinkedCall { target: "gate", backward: "gate_vjp" }
+        let y = op.apply([x, w, mask], x.shape(), .F32)
+        let g = grad(y.total(), [x, w])
+        freeze([y.named("output"), g[0].named("dx"), g[1].named("dweight")]).lower()
+    }
+    let attrs: Vec<FfiAttribute> = [.Float { key: "scale", value: 0.75 }, .Integer { key: "enabled", value: 2 }]
+    let forward = FfiOptions {
+        layouts: [[0, 1], [0], [0], [0, 1]]
+        attributes: attrs.clone()
+        alias: .Some(0)
+    }
+    let backward = FfiOptions {
+        layouts: [[0, 1], [0], [0], [0, 1], [0, 1], [0]]
+        attributes: attrs
+    }
+    let gate = FfiBinding { library: library.clone(), platform: platform.clone(), handler: "erythro_gate", options: .Some(forward) }
+    let pull = FfiBinding { library: library.clone(), platform: platform.clone(), handler: "erythro_gate_vjp", options: .Some(backward) }
+    let linked = link_files(move caller, [
+        KernelBinding { symbol: "gate", ffi: .Some(gate) },
+        KernelBinding { symbol: "gate_vjp", ffi: .Some(pull) }
+    ])?
+    let program = p.prepare_linked(linked)?
+    let feed: Map<str, u64> = Map.new()
+    feed.insert("x", p.put_f32([3, 2], [1.0, 2.0, 3.0, 4.0, -2.0, 1.0])?)
+    feed.insert("weight", p.put_f32([2], [1.0, 0.5])?)
+    feed.insert("mask", p.put_i32([3], [2, 0, 2])?)
+    let out = p.execute(program, feed)?
+    assert p.read_f32(get_buffer(out, "output")?, [3, 2])? == [0.75, 1.5, 0.0, 0.0, 0.0, 0.375]
+    assert p.read_f32(get_buffer(out, "dx")?, [3, 2])? == [1.5, 1.5, 0.0, 0.0, 0.0, 0.75]
+    assert p.read_f32(get_buffer(out, "dweight")?, [2])? == [0.75, 3.75]
+    p.keep(Map.new())?
 }

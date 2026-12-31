@@ -8,7 +8,7 @@ priv fn ffi_probe(remat: bool) -> Program needs { Trace } {
     let op = FfiCall {
         target: "erythro_gate"
         backward: "erythro_gate_vjp"
-        attributes: [.Float("scale", 0.75), .Integer("enabled", 2)]
+        attributes: [.Float { key: "scale", value: 0.75 }, .Integer { key: "enabled", value: 2 }]
         layouts: [[0, 1], [0], [0], [0, 1]]
         alias: .Some(0)
     }

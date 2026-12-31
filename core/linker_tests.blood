@@ -18,7 +18,7 @@ priv fn identity_pullback() -> str {
 test "kernel linker resolves overlapping names independently of order and preserves sharding" {
     let a = provide { Trace.Local } { partitioned_pullbacks() }
     let text = Kernel.StableHlo("pull", identity_pullback())
-    let native = Kernel.Ffi("pull_extra", "other_derivative")
+    let native = Kernel.Ffi("pull_extra", "other_derivative", FfiOptions {})
     let .Ok(first) = link_artifact(a, [text.clone(), native.clone()]) else { assert false; return }
     let .Ok(second) = link_artifact(a, [native, text]) else { assert false; return }
     assert first.mlir == second.mlir
@@ -34,11 +34,11 @@ test "kernel linker resolves overlapping names independently of order and preser
 
 test "kernel linker rejects incomplete, duplicate or surplus bindings and stale declarations" {
     let a = provide { Trace.Local } { partitioned_pullbacks() }
-    let one = Kernel.Ffi("pull", "first")
-    let two = Kernel.Ffi("pull_extra", "second")
+    let one = Kernel.Ffi("pull", "first", FfiOptions {})
+    let two = Kernel.Ffi("pull_extra", "second", FfiOptions {})
     assert link_artifact(a, [one.clone()]).is_err()
     assert link_artifact(a, [one.clone(), two.clone(), one.clone()]).is_err()
-    assert link_artifact(a, [one.clone(), two.clone(), .Ffi("missing", "third")]).is_err()
+    assert link_artifact(a, [one.clone(), two.clone(), .Ffi("missing", "third", FfiOptions {})]).is_err()
     let duplicated = a.clone()
     duplicated.mlir.push(a.mlir)
     assert link_artifact(duplicated, [one.clone(), two.clone()]).is_err()
@@ -72,7 +72,7 @@ test "kernel declarations follow the actual calls and reject a symbol used at in
         let y = op.apply([x], x.shape(), .F32)
         let z = op.apply([y], y.shape(), .F32)
         let a = freeze([z.named("z")]).lower()
-        let kernels: Vec<Kernel> = [.Ffi("activation", "apply_activation")]
+        let kernels: Vec<Kernel> = [.Ffi("activation", "apply_activation", FfiOptions {})]
         assert link_artifact(a, kernels).is_ok()
         let w = op.apply([z.total()], [], .F32)
         let conflict = freeze([w.named("w")]).lower()
@@ -96,4 +96,30 @@ test "helper names are private to each binding even when a caller declaration ha
     assert graph.mlir.contains("func.call @erythro.pull_extra.pull(")
     assert graph.mlir.contains("func.func private @erythro.pull_extra.pull(")
     assert graph.mlir.contains("sdy.mesh @mesh")
+}
+
+test "FFI options JSON preserves integer and float attributes, alias zero and column-major layouts" {
+    let opt = FfiOptions { layouts: [[0, 1], [0, 1]], attributes: [.Integer { key: "enabled", value: 2 }, .Float { key: "scale", value: 0.75 }], alias: .Some(0) }
+    let raw = std.json.encode(opt)
+    let restored = std.json.decode<FfiOptions>(raw)?
+    assert restored.alias == .Some(0)
+    assert restored.layouts == opt.layouts
+    assert ffi_config(restored.attributes) == ffi_config(opt.attributes)
+}
+
+test "FFI wrapper rejects malformed layouts, incompatible aliases and repeated attribute names" {
+    let sig = KernelSignature { symbol: "activation", inputs: ["tensor<7x5xf32>", "tensor<5xf32>"], outputs: ["tensor<7x5xf32>"] }
+    let invalid = [
+        FfiOptions { layouts: [[0, 1], [0]] },
+        FfiOptions { layouts: [[0, 0], [0], [0, 1]] },
+        FfiOptions { layouts: [[0], [0], [0, 1]] },
+        FfiOptions { layouts: [[0, 1], [0], [1, 0]], alias: .Some(0) },
+        FfiOptions { alias: .Some(1) },
+        FfiOptions { alias: .Some(2) },
+        FfiOptions { attributes: [.Float { key: "scale", value: 1.0 }, .Integer { key: "scale", value: 2 }] },
+        FfiOptions { attributes: [.Integer { key: "bad.key", value: 2 }] }
+    ]
+    for o in invalid { assert ffi_wrapper(sig, "gate", o).is_err() }
+    sig.outputs.push("tensor<5xf32>")
+    assert ffi_wrapper(sig, "gate_vjp", FfiOptions { alias: .Some(0) }).is_err()
 }

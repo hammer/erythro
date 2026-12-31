@@ -6,6 +6,8 @@ pub struct FfiBinding {
     platform: str
     library: str
     handler: str
+    @std.Json(omit_empty)
+    options: Option<FfiOptions> = .None
 }
 
 /// Choose a file containing a StableHLO function or a shared library and export.
@@ -97,7 +99,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
                 digest
             }
             let target = "erythro_${f.handler}_$id"
-            kernels.push(.Ffi(b.symbol.clone(), target.clone()))
+            kernels.push(.Ffi(b.symbol.clone(), target.clone(), f.options.clone() ?? FfiOptions {}))
             handlers.push(KernelHandler { binding: f.clone(), target })
         } else {
             let text = std.sys.Fs.read_text(b.stablehlo) catch {

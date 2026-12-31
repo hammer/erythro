@@ -34,8 +34,8 @@ priv fn mesh_embedding(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Resu
     let local_cot = "tensor<${b / n}x${s}x${w}xf32>"
     let partial = "tensor<1x${v}x${w}xf32>"
     let stacked = "tensor<${n}x${v}x${w}xf32>"
-    let matrix = compact_layout(table)
-    let attrs = "api_version = 4 : i32, backend_config = {}, operand_layouts = [$matrix, ${compact_layout(cot)}], result_layouts = [$matrix]"
+    let matrix = ffi_layout([1, 0])
+    let attrs = "api_version = 4 : i32, backend_config = {}, operand_layouts = [$matrix, ${ffi_layout([2, 1, 0])}], result_layouts = [$matrix]"
     let body = "  func.func private @embedding_vjp(%ids: $ids, %cot: $cot) -> $table {\n"
     body.push("    %pieces = sdy.manual_computation(%ids, %cot) in_shardings=[$a, $x] out_shardings=[$x] ")
     body.push("manual_axes={${std.json.encode(axis.name)}} (%i: $local_ids, %g: $local_cot) {\n")

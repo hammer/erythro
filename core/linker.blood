@@ -18,36 +18,68 @@ pub fn KernelSignature.declaration(k: KernelSignature) -> str {
     "  func.func private @${k.symbol}${signature_types(k)}\n"
 }
 
+/// Minor-to-major layouts follow the declared inputs, then outputs. An
+/// alias selects an input index for a single-result handler.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FfiOptions {
+    @std.Json(omit_empty)
+    layouts: Vec<Vec<u64>> = []
+    @std.Json(omit_empty)
+    attributes: Vec<FfiAttribute> = []
+    @std.Json(omit_empty)
+    alias: Option<u64> = .None
+}
+
 /// A StableHLO definition or the target of a registered typed XLA handler.
-pub enum Kernel { StableHlo(str, str), Ffi(str, str) }
+pub enum Kernel { StableHlo(str, str), Ffi(str, str, FfiOptions) }
 
 priv fn kernel_symbol(k: Kernel) -> str {
     match k {
         .StableHlo(symbol, _) => symbol.clone()
-        .Ffi(symbol, _) => symbol.clone()
+        .Ffi(symbol, _, _) => symbol.clone()
     }
 }
 
-priv fn compact_layout(ty: str) -> str {
-    let rank = ty.split("x").len() - 1
-    ffi_layout([rank - 1 - i for i in 0..rank])
-}
-
-priv fn ffi_wrapper(k: KernelSignature, target: str) -> str {
+priv fn ffi_wrapper(k: KernelSignature, target: str, options: FfiOptions) -> Result<str, str> {
+    let types = k.inputs.clone()
+    for ty in k.outputs { types.push(ty.clone()) }
+    let rows = options.layouts
+    if !rows.is_empty() && rows.len() != types.len() {
+        return .Err("expected ${types.len()} FFI layouts for @${k.symbol}")
+    }
+    let layouts: Vec<str> = []
+    for i in 0..types.len() {
+        let rank = types[i].split("x").len() - 1
+        if rows.is_empty() {
+            layouts.push(ffi_layout([rank - 1 - j for j in 0..rank]))
+            continue
+        }
+        if rows[i].len() != rank { return .Err("layout $i differs from rank $rank for @${k.symbol}") }
+        for j in 0..rank {
+            if !rows[i].contains(j) { return .Err("layout $i is not a permutation for @${k.symbol}") }
+        }
+        layouts.push(ffi_layout(rows[i]))
+    }
+    if options.alias is .Some(i) {
+        if k.outputs.len() != 1 || i >= k.inputs.len() || k.inputs[i] != k.outputs[0] || layouts[i] != layouts[k.inputs.len()] {
+            return .Err("expected one result matching input $i type and layout for alias on @${k.symbol}")
+        }
+    }
+    let operands = layouts.slice(0, k.inputs.len())
+    let results = layouts.slice(k.inputs.len(), layouts.len())
+    let attrs = ffi_metadata(options.attributes, operands, results, options.alias)?
     let params = std.text.join(["%a$i: ${k.inputs[i]}" for i in 0..k.inputs.len()], ", ")
     let args = std.text.join(["%a$i" for i in 0..k.inputs.len()], ", ")
     let inputs = std.text.join(k.inputs, ", ")
     let outputs = std.text.join(k.outputs, ", ")
-    let operands = std.text.join([compact_layout(ty) for ty in k.inputs], ", ")
-    let results = std.text.join([compact_layout(ty) for ty in k.outputs], ", ")
-    let attrs = "api_version = 4 : i32, backend_config = {}, operand_layouts = [$operands], result_layouts = [$results]"
     let n = k.outputs.len()
     let lhs = if n == 1 { "%y" } else { "%y:$n" }
     let values = components("%y", n, 0)
     let s = "  func.func private @${k.symbol}($params) -> ($outputs) {\n"
     s.push("    $lhs = stablehlo.custom_call @$target($args) {$attrs} : ($inputs) -> ($outputs)\n")
     s.push("    return $values : $outputs\n  }")
-    s
+    .Ok(s)
 }
 
 /// Link exactly the symbols requested by this artifact. Match the entire
@@ -78,11 +110,14 @@ pub fn link_artifact(a: Artifact, kernels: Vec<Kernel>) -> Result<Artifact, str>
                     .Err(reason) => return .Err("cannot link @$name: $reason")
                 }
             }
-            .Ffi(_, target) => {
+            .Ffi(_, target, options) => {
                 if !valid_symbol(target) { return .Err("invalid FFI target for @$name") }
                 if a.mesh.is_empty() || (a.mesh.len() == 1 && a.mesh[0].size == 1) {
-                    ffi_wrapper(k, target)
+                    ffi_wrapper(k, target, options)?
                 } else {
+                    if !options.layouts.is_empty() || !options.attributes.is_empty() || options.alias is .Some(_) {
+                        return .Err("multi-device embedding FFI requires default options")
+                    }
                     mesh_embedding(k, target, a.mesh)?
                 }
             }

@@ -49,7 +49,22 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 
 Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./erythro native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
 
-Use one device and a matching platform. Handlers receive compact row-major buffers without attributes and must validate shapes and dtypes. Changes to library bytes affect the graph fingerprint. Keep libraries immutable during a run and start a fresh process after rebuilding. The fingerprint covers the file itself and excludes its transitive dependencies. Registering a handler disables executable caching for that client.
+Use one device and a matching platform. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
+
+```json
+{
+  "layouts": [[0, 1], [0], [0], [0, 1]],
+  "attributes": [
+    {"Float": {"key": "scale", "value": 0.75}},
+    {"Integer": {"key": "enabled", "value": 2}}
+  ],
+  "alias": 0
+}
+```
+
+List minor-to-major permutations for each input and then each result. Attributes use F32 and I64. An alias requires one result of the same shape, dtype and layout as the specified input. Declare the backward handler separately. For this gate the pullback uses the same attributes, layouts `[[0,1],[0],[0],[0,1],[0,1],[0]]` and no alias. It takes the three original inputs and a matrix cotangent, then returns the matrix and weight gradients. Run [the FFI checks](../../FFI.md#register-a-kernel-through-pjrt) to exercise the gate through both call paths.
+
+Changes to library bytes affect the graph fingerprint. Keep libraries immutable during a run and start a fresh process after rebuilding. The fingerprint covers the file itself and excludes its transitive dependencies. Registering a handler disables executable caching for that client.
 
 ## Use the linker from Blood
 
@@ -64,4 +79,4 @@ let caller = freeze([y.named("y"), g[0].named("dx"), g[1].named("dw")]).lower()
 
 Here `product` takes `x` and `w` and returns one tensor. The pullback receives `x`, `w` and the output cotangent. It returns one gradient per floating input in order. Each name has one static signature per program. Only functions used by the trace require bindings. See [the runnable product check](../../native.blood) and [packed attention](../../core/packed.blood). For a custom derivative of an existing operation use `Tensor.custom_vjp`.
 
-For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target)` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../core/kernel_files.blood) handle linking and registration.
+For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target, FfiOptions {})` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../core/kernel_files.blood) handle linking and registration.
