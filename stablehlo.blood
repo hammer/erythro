@@ -61,6 +61,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let result = types[id]
     let body = match eq.op {
         .Input(_) | .LoopValue => return ""
+        .CustomCall(kernel, args, cot) => return ffi_text(p, id, types, kernel.view(), args, cot)
         .Custom(x, _, _, _) => "reshape %v${x.id} : ($result) -> $result"
         .Pullback(saved, g, symbol) => {
             return "%v$id = func.call @$symbol(%v${saved.id}, %v${g.id}) : (${types[saved.id]}, ${types[g.id]}) -> $result"

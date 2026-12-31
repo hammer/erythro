@@ -58,6 +58,12 @@ priv fn rewire(op: Primitive, f: Tensor -> Tensor from { f }) -> Primitive {
         // Replay an inner checkpoint as part of this outer region.
         .Remat(x, _, _) | .Reshape(x) => .Reshape(f(x))
         .Barrier(x, g) => .Barrier(f(x), f(g))
+        .CustomCall(kernel, args, cot) => {
+            let inputs: Vec<Tensor> = []
+            for x in args { inputs.push(f(x)) }
+            let seed: Option<Tensor> = if cot is .Some(g) { Option.Some(f(g)) } else { .None }
+            .CustomCall(kernel.clone(), inputs, seed)
+        }
         .Custom(x, y, z, name) => .Custom(f(x), f(y), f(z), name.clone())
         .Pullback(x, g, name) => .Pullback(f(x), f(g), name.clone())
         .Objective(x, w, i, m) => .Objective(f(x), f(w), f(i), f(m))

@@ -1,5 +1,6 @@
 """Execute trusted Erythro artifacts on local devices or a distributed mesh."""
 
+import ctypes
 import io
 import json
 import subprocess
@@ -8,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 import jax
 import ml_dtypes
@@ -28,6 +30,27 @@ DTYPES = {
     "f32": np.float32,
     "bf16": ml_dtypes.bfloat16,
 }
+
+
+# XLA stores function pointers for the lifetime of the process. Keep a strong
+# reference to every library and never silently redirect a compiled program.
+_FFI_TARGETS: dict[tuple[str, str], tuple[Path, ctypes.CDLL]] = {}
+_FFI_LOCK = Lock()
+
+
+def register_ffi_target(path: Path, name: str, *, platform: str = "cpu") -> None:
+    """Register an exported typed XLA FFI handler from a trusted local library."""
+    path = path.resolve(strict=True)
+    key = platform, name
+    with _FFI_LOCK:
+        if key in _FFI_TARGETS:
+            if _FFI_TARGETS[key][0] != path:
+                raise ValueError(f"{name} already registered on {platform}")
+            return
+        library = ctypes.CDLL(str(path))
+        handler = jax.ffi.pycapsule(library[name])
+        jax.ffi.register_ffi_target(name, handler, platform=platform, api_version=1)
+        _FFI_TARGETS[key] = (path, library)
 
 
 @dataclass(frozen=True)
