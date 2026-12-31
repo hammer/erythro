@@ -62,8 +62,15 @@ def vanilla():
 
 def configure_variants(model, options):
     """Apply dense architecture edits to Grug before initializing weights."""
+    kv_heads = options.kv_heads or model.num_kv_heads
+    if model.num_heads % kv_heads:
+        raise ValueError("KV heads must divide the number of query heads")
     return dataclasses.replace(
         model,
+        num_kv_heads=kv_heads,
+        global_kv_heads=kv_heads,
+        local_kv_heads=kv_heads,
+        intermediate_dim=options.hidden or model.intermediate_dim,
         attn_xsa=options.attn_xsa,
         attn_output_gate=options.attn_output_gate,
         qk_norm=options.qk_norm,
@@ -449,6 +456,11 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         m, max_seq_len=options.length, num_layers=options.layers or m.num_layers
     )
     m = configure_variants(m, options)
+    if (
+        "k" in options.sconv_sites
+        and (m.inferred_head_dim * m.num_kv_heads) % mesh.size
+    ):
+        raise ValueError("K convolution channels must divide evenly across devices")
     shape = dict(
         batch=options.batch,
         length=m.max_seq_len,
@@ -846,6 +858,10 @@ def parse_args(argv=None):
         help="columns per tile for the linked loss only",
     )
     parser.add_argument(
+        "--kv-heads", type=int, help="number of shared key and value heads"
+    )
+    parser.add_argument("--hidden", type=int, help="SwiGLU intermediate width")
+    parser.add_argument(
         "--sconv-sites", choices=("k", "attn", "mlp"), nargs="+", default=[]
     )
     parser.add_argument(
@@ -894,6 +910,9 @@ def parse_args(argv=None):
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args(argv)
+    for size in (options.kv_heads, options.hidden):
+        if size is not None and size < 1:
+            parser.error("KV heads and intermediate width must be positive")
     if options.sconv_kernel is not None and (
         options.sconv_kernel < 1 or not options.sconv_sites
     ):
