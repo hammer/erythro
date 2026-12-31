@@ -1,0 +1,12 @@
+from functools import cache
+
+from host import jit
+
+
+@cache
+def program():
+    return jit("agent-edit", strict=True)
+
+
+def execute(x, y, cot):
+    return program()(dict(x=x, y=y, cot=cot))

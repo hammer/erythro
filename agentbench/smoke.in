@@ -1,0 +1,26 @@
+"""Check a trusted local solution on the CPU."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+from runner import execute
+
+if Path("edit.blood").is_file():
+    for command in (["blood", "check"], ["blood", "test"], ["blood", "build", "--release"]):
+        subprocess.run(command, check=True, stdout=sys.stderr)
+
+
+with np.load(sys.argv[1] if len(sys.argv) > 1 else "example.npz") as cases:
+    for i, (x, y, cot) in enumerate(cases["inputs"]):
+        actual = execute(x, y, cot)
+        for name in ("out", "dx", "dy"):
+            value = np.asarray(actual[name])
+            if value.shape != x.shape or value.dtype != x.dtype or not np.isfinite(value).all():
+                raise ValueError(f"invalid {name} on case {i}")
+            np.testing.assert_allclose(
+                value, cases[name][i], atol=2e-5, rtol=2e-5,
+                equal_nan=False, err_msg=f"case {i} {name}",
+            )
+    print(f"passed {len(cases['inputs'])} forward and gradient checks")

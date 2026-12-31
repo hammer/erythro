@@ -1,0 +1,13 @@
+namespace erythro
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Trace.Local } {
+        let x = input("x", [2, 3, 8], .F32)
+        let y = input("y", x.shape(), .F32)
+        let cot = input("cot", x.shape(), .F32)
+        let z = edit(x, y)
+        let g = vjp(z, cot, [x, y])
+        let out = freeze([z.named("out"), g[0].named("dx"), g[1].named("dy")])
+        std.sys.Stdio.write_out(std.json.encode(out.lower()))?
+    }
+}

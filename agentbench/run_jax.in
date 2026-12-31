@@ -1,0 +1,10 @@
+import jax
+
+from edit import edit
+
+
+@jax.jit
+def execute(x, y, cot):
+    out, pullback = jax.vjp(edit, x, y)
+    dx, dy = pullback(cot)
+    return dict(out=out, dx=dx, dy=dy)
