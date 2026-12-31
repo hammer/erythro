@@ -1,7 +1,150 @@
 namespace tokenizer
 
-/// Error returned while loading or validating a tokenizer definition.
+/// Failure raised while loading or validating a Hugging Face `tokenizer.json`.
 @derive(Show)
-pub struct LoadError {
-    pub msg: str
+pub enum LoadError {
+    MissingField { field: str }
+    InvalidFormat { msg: str }
+    Unsupported { msg: str }
+}
+
+/// Controls special-token handling and sequence wrapping during encoding.
+@derive(Copy)
+pub struct EncodeOptions {
+    pub allow_special: bool = false
+    pub add_bos: bool = false
+    pub add_eos: bool = false
+    pub apply_post_processor: bool = false
+}
+
+/// Pretraining default: special token strings are encoded as literal text unless explicitly enabled,
+/// and no post-processor BOS/EOS tokens are silently injected.
+pub fn EncodeOptions.pretrain() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+/// Hugging Face default: recognizes added special tokens and applies the configured post-processor.
+pub fn EncodeOptions.hf_default() -> EncodeOptions {
+    EncodeOptions { allow_special: true, apply_post_processor: true }
+}
+
+pub const NO_TOKEN: u32 = 4294967295u32
+
+@derive(Copy, Eq)
+pub enum ModelKind {
+    Bpe
+    WordLevel
+}
+
+pub enum NormStep {
+    Nfc
+    Lowercase
+    Prepend { prepend: str }
+    Replace { pattern: str, replacement: str }
+}
+
+@derive(Copy, Eq)
+pub enum SplitBehavior {
+    Isolated
+    Removed
+    MergedWithPrevious
+    MergedWithNext
+    Contiguous
+}
+
+@derive(Copy, Eq)
+pub enum PrependScheme {
+    Always
+    First
+    Never
+}
+
+pub enum PreTokStep {
+    ByteLevel { add_prefix_space: bool, use_regex: bool }
+    SplitRegex { pattern: str, behavior: SplitBehavior, invert: bool }
+    SplitLiteral { pattern: str, behavior: SplitBehavior, invert: bool }
+    Digits { individual_digits: bool }
+    Metaspace { replacement: str, prepend_scheme: PrependScheme, split: bool }
+    Whitespace
+    WhitespaceSplit
+    Punctuation { behavior: SplitBehavior }
+}
+
+pub enum DecoderStep {
+    ByteLevel
+    Metaspace { replacement: str, prepend_scheme: PrependScheme }
+    Replace { pattern: str, replacement: str }
+    Strip { content: u8, start: u64, stop: u64 }
+    ByteFallback
+    Fuse
+}
+
+pub struct AddedToken {
+    pub id: u32
+    pub content: str
+    pub bytes: Vec<u8>
+    pub lstrip: bool = false
+    pub rstrip: bool = false
+    pub single_word: bool = false
+    pub normalized: bool = false
+    pub special: bool = false
+}
+
+/// Immutable compiled Hugging Face BPE or WordLevel tokenizer.
+/// Share across worker threads; pair with a per-worker `Session` for piece caching.
+pub struct Tokenizer {
+    pub kind: ModelKind
+    pub vocab_size: u64
+    pub id_to_piece: Vec<str>
+    pub vocab_map: Map<str, u32>
+    pub byte_level_vocab: bool
+    pub single_byte: Vec<u32>
+    pub byte_fallback: bool
+    pub byte_fallback_ids: Vec<u32>
+    pub ignore_merges: bool
+    pub unk_id: Option<u32> = .None
+    pub fuse_unk: bool = false
+    pub bos_id: Option<u32> = .None
+    pub eos_id: Option<u32> = .None
+    pub pair_keys: Vec<u64>
+    pub pair_vals: Vec<u64>
+    pub pair_mask: u64
+    pub normalizer: Vec<NormStep>
+    pub pre_tokenizers: Vec<PreTokStep>
+    pub post_prefix: Vec<u32>
+    pub post_suffix: Vec<u32>
+    pub decoder: Vec<DecoderStep>
+    pub added_tokens: Vec<AddedToken>
+    pub has_special_added: bool
+    pub has_regular_added: bool
+    pub has_byte_level_pretok: bool
+}
+
+pub const MAX_SESSION_CACHE: u64 = 65536u64
+
+/// Per-worker reusable BPE state and bounded piece cache.
+pub struct Session {
+    pub cache: Map<str, Vec<u32>>
+    pub work_ids: Vec<u32>
+    pub work_prev: Vec<i32>
+    pub work_next: Vec<i32>
+    pub work_alive: Vec<bool>
+    pub heap_rank: Vec<u32>
+    pub heap_pos: Vec<u32>
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        cache: Map.new(),
+        work_ids: Vec.with_capacity<u32>(128),
+        work_prev: Vec.with_capacity<i32>(128),
+        work_next: Vec.with_capacity<i32>(128),
+        work_alive: Vec.with_capacity<bool>(128),
+        heap_rank: Vec.with_capacity<u32>(128),
+        heap_pos: Vec.with_capacity<u32>(128),
+    }
+}
+
+pub fn Session.reset(mut s: Session) {
+    s.cache = Map.new()
 }

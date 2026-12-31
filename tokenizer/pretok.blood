@@ -1,0 +1,757 @@
+namespace tokenizer
+
+priv fn build_bytelevel_tables() -> (Vec<u32>, Vec<u8>) {
+    let b2u = Vec.filled<u32>(256u64, 0u32)
+    let u2b = Vec.filled<u8>(324u64, 0u8)
+    let direct = Vec.filled<bool>(256u64, false)
+    for b in 33u64..127u64 { direct[b] = true }
+    for b in 161u64..173u64 { direct[b] = true }
+    for b in 174u64..256u64 { direct[b] = true }
+    let extra = 256u32
+    for b in 0u64..256u64 {
+        let cp = if direct[b] {
+            b.to_u32()
+        } else {
+            let c = extra
+            extra += 1u32
+            c
+        }
+        b2u[b] = cp
+        u2b[cp.to_u64()] = b.to_u8()
+    }
+    (move b2u, move u2b)
+}
+
+/// Encode raw bytes into GPT-2 ByteLevel UTF-8 bytes.
+pub fn bytelevel_encode_bytes(raw: [u8]) -> Vec<u8> {
+    let (b2u, _) = build_bytelevel_tables()
+    let out = Vec.with_capacity<u8>(raw.len() * 2u64)
+    for b in raw {
+        push_utf8(mut out, b2u[b.to_u64()])
+    }
+    out
+}
+
+/// Decode GPT-2 ByteLevel UTF-8 bytes back to raw bytes.
+pub fn bytelevel_decode_bytes(utf8: [u8]) -> Vec<u8> {
+    let (_, u2b) = build_bytelevel_tables()
+    let out = Vec.with_capacity<u8>(utf8.len())
+    let pos = 0u64
+    let n = utf8.len()
+    while pos < n {
+        let (cp, step) = decode_utf8(utf8, pos)
+        if cp < 324u32 && (cp >= 256u32 || (cp >= 33u32 && cp <= 126u32) || (cp >= 161u32 && cp <= 172u32) || (cp >= 174u32 && cp <= 255u32)) {
+            out.push(u2b[cp.to_u64()])
+        } else {
+            for k in 0u64..step { out.push(utf8[pos + k]) }
+        }
+        pos += step
+    }
+    out
+}
+
+priv fn bytes_eq_at(data: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > data.len() { return false }
+    for i in 0u64..needle.len() {
+        if data[pos + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn replace_bytes(data: [u8], pat: [u8], rep: [u8]) -> Vec<u8> {
+    if pat.is_empty() { return data.to_vec() }
+    let out = Vec.with_capacity<u8>(data.len())
+    let i = 0u64
+    let n = data.len()
+    while i < n {
+        if bytes_eq_at(data, i, pat) {
+            for b in rep { out.push(b) }
+            i += pat.len()
+        } else {
+            out.push(data[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Apply configured normalizer steps sequentially to UTF-8 bytes.
+pub fn apply_normalizer(steps: [NormStep], input: [u8]) -> Vec<u8> {
+    if steps.is_empty() || input.is_empty() { return input.to_vec() }
+    let cur = input.to_vec()
+    for step in steps {
+        match step {
+            .Nfc => { cur = nfc_normalize_bytes(cur) }
+            .Lowercase => { cur = lowercase_bytes(cur) }
+            .Prepend { prepend } => {
+                if !cur.is_empty() && !prepend.is_empty() {
+                    let next = Vec.with_capacity<u8>(prepend.len() + cur.len())
+                    for b in std.bytes.of_str(prepend) { next.push(b) }
+                    for b in cur { next.push(b) }
+                    cur = move next
+                }
+            }
+            .Replace { pattern, replacement } => {
+                cur = replace_bytes(cur, std.bytes.of_str(pattern), std.bytes.of_str(replacement))
+            }
+        }
+    }
+    cur
+}
+
+priv fn match_contraction_ci(data: [u8], pos: u64, case_insensitive: bool) -> u64 {
+    let n = data.len()
+    if pos >= n || data[pos] != 39u8 || pos + 1u64 >= n { return 0u64 }
+    let b1 = data[pos + 1u64]
+    let c1 = if case_insensitive && b1 >= 65u8 && b1 <= 90u8 { b1 + 32u8 } else { b1 }
+    if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 {
+        return 2u64
+    }
+    if pos + 2u64 < n {
+        let b2 = data[pos + 2u64]
+        let c2 = if case_insensitive && b2 >= 65u8 && b2 <= 90u8 { b2 + 32u8 } else { b2 }
+        if (c1 == 114u8 && c2 == 101u8) || (c1 == 118u8 && c2 == 101u8) || (c1 == 108u8 && c2 == 108u8) {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+priv fn is_cr_or_lf(b: u8) -> bool {
+    b == 10u8 || b == 13u8
+}
+
+/// Match one GPT-2 regex piece starting at `pos`:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+priv fn next_gpt2_match(data: [u8], pos: u64) -> (u64, u64) {
+    let n = data.len()
+    let c_len = match_contraction_ci(data, pos, false)
+    if c_len > 0u64 { return (pos, pos + c_len) }
+
+    // Optional single ASCII space before letter / number / non-(ws|letter|number) run.
+    let p = pos
+    let has_space = data[p] == 32u8
+    if has_space && p + 1u64 < n {
+        let (cp1, step1) = decode_utf8(data, p + 1u64)
+        if is_letter(cp1) {
+            let cur = p + 1u64 + step1
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                if !is_letter(cp) { break }
+                cur += st
+            }
+            return (pos, cur)
+        }
+        if is_number(cp1) {
+            let cur = p + 1u64 + step1
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                if !is_number(cp) { break }
+                cur += st
+            }
+            return (pos, cur)
+        }
+        if !is_whitespace(cp1) {
+            let cur = p + 1u64 + step1
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                if is_whitespace(cp) || is_letter(cp) || is_number(cp) { break }
+                cur += st
+            }
+            return (pos, cur)
+        }
+    }
+
+    let (cp0, step0) = decode_utf8(data, pos)
+    if is_letter(cp0) {
+        let cur = pos + step0
+        while cur < n {
+            let (cp, st) = decode_utf8(data, cur)
+            if !is_letter(cp) { break }
+            cur += st
+        }
+        return (pos, cur)
+    }
+    if is_number(cp0) {
+        let cur = pos + step0
+        while cur < n {
+            let (cp, st) = decode_utf8(data, cur)
+            if !is_number(cp) { break }
+            cur += st
+        }
+        return (pos, cur)
+    }
+    if !is_whitespace(cp0) {
+        let cur = pos + step0
+        while cur < n {
+            let (cp, st) = decode_utf8(data, cur)
+            if is_whitespace(cp) || is_letter(cp) || is_number(cp) { break }
+            cur += st
+        }
+        return (pos, cur)
+    }
+
+    // `\s+(?!\S)|\s+`
+    let cur = pos + step0
+    let prev = pos
+    while cur < n {
+        let (cp, st) = decode_utf8(data, cur)
+        if !is_whitespace(cp) { break }
+        prev = cur
+        cur += st
+    }
+    if cur < n && prev > pos { return (pos, prev) }
+    (pos, cur)
+}
+
+/// Match one Llama-3 / Qwen-3 / cl100k regex piece starting at `pos`:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,max_digits}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+priv fn next_llama3_match(data: [u8], pos: u64, max_digits: u64) -> (u64, u64) {
+    let n = data.len()
+    let c_len = match_contraction_ci(data, pos, true)
+    if c_len > 0u64 { return (pos, pos + c_len) }
+
+    let (cp0, step0) = decode_utf8(data, pos)
+    // Branch 2: `[^\r\n\p{L}\p{N}]?\p{L}+`
+    if is_letter(cp0) {
+        let cur = pos + step0
+        while cur < n {
+            let (cp, st) = decode_utf8(data, cur)
+            if !is_letter(cp) { break }
+            cur += st
+        }
+        return (pos, cur)
+    }
+    if !is_cr_or_lf(data[pos]) && !is_number(cp0) && pos + step0 < n {
+        let (cp1, step1) = decode_utf8(data, pos + step0)
+        if is_letter(cp1) {
+            let cur = pos + step0 + step1
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                if !is_letter(cp) { break }
+                cur += st
+            }
+            return (pos, cur)
+        }
+    }
+
+    // Branch 3: `\p{N}{1,max_digits}`
+    if is_number(cp0) {
+        let cur = pos + step0
+        let count = 1u64
+        while cur < n && count < max_digits {
+            let (cp, st) = decode_utf8(data, cur)
+            if !is_number(cp) { break }
+            cur += st
+            count += 1u64
+        }
+        return (pos, cur)
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+    let p4 = if data[pos] == 32u8 && pos + 1u64 < n { pos + 1u64 } else { pos }
+    let (cp4, step4) = decode_utf8(data, p4)
+    if !is_whitespace(cp4) && !is_letter(cp4) && !is_number(cp4) {
+        let cur = p4 + step4
+        while cur < n {
+            let (cp, st) = decode_utf8(data, cur)
+            if is_whitespace(cp) || is_letter(cp) || is_number(cp) { break }
+            cur += st
+        }
+        while cur < n && is_cr_or_lf(data[cur]) { cur += 1u64 }
+        return (pos, cur)
+    }
+
+    // Branch 5/6/7: `\s*[\r\n]+|\s+(?!\S)|\s+`
+    let cur = pos + step0
+    let last_nl_end = if is_cr_or_lf(data[pos]) { cur } else { 0u64 }
+    let prev = pos
+    while cur < n {
+        let (cp, st) = decode_utf8(data, cur)
+        if !is_whitespace(cp) { break }
+        prev = cur
+        cur += st
+        if st == 1u64 && is_cr_or_lf(data[prev]) { last_nl_end = cur }
+    }
+    if last_nl_end > pos { return (pos, last_nl_end) }
+    if cur < n && prev > pos { return (pos, prev) }
+    (pos, cur)
+}
+
+/// Match one O200K regex piece starting at `pos`.
+priv fn next_o200k_match(data: [u8], pos: u64) -> (u64, u64) {
+    let n = data.len()
+    let (cp0, step0) = decode_utf8(data, pos)
+    let is_prefix_ok = !is_cr_or_lf(data[pos]) && !is_letter(cp0) && !is_number(cp0)
+
+    // Helper: check upper/lower word branches with optional leading non-newline/letter/number char.
+    for pass in 0u64..2u64 {
+        let start = if pass == 0u64 {
+            if is_prefix_ok && pos + step0 < n { pos + step0 } else { pos }
+        } else {
+            pos
+        }
+        if pass == 1u64 && start == pos && !is_prefix_ok { break }
+        if start >= n { continue }
+        let (first_cp, first_step) = decode_utf8(data, start)
+        let is_upper_set = is_upper_or_title(first_cp) || general_category(first_cp) == GC_LM || general_category(first_cp) == GC_LO || is_mark(first_cp)
+        let is_lower_set = is_lower(first_cp) || general_category(first_cp) == GC_LM || general_category(first_cp) == GC_LO || is_mark(first_cp)
+        if is_upper_set || is_lower_set {
+            // Try `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?`
+            let cur = start
+            let seen_lower = false
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                let gc = general_category(cp)
+                if gc == GC_LL || gc == GC_LM || gc == GC_LO || gc == GC_M {
+                    seen_lower = true
+                    cur += st
+                } else if !seen_lower && (gc == GC_LU || gc == GC_LT) {
+                    cur += st
+                } else {
+                    break
+                }
+            }
+            if seen_lower {
+                let c_len = match_contraction_ci(data, cur, true)
+                return (pos, cur + c_len)
+            }
+            // Try `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?`
+            cur = start
+            let seen_upper = false
+            while cur < n {
+                let (cp, st) = decode_utf8(data, cur)
+                let gc = general_category(cp)
+                if gc == GC_LU || gc == GC_LT || gc == GC_LM || gc == GC_LO || gc == GC_M {
+                    seen_upper = true
+                    cur += st
+                } else {
+                    break
+                }
+            }
+            if seen_upper {
+                while cur < n {
+                    let (cp, st) = decode_utf8(data, cur)
+                    let gc = general_category(cp)
+                    if gc == GC_LL || gc == GC_LM || gc == GC_LO || gc == GC_M {
+                        cur += st
+                    } else {
+                        break
+                    }
+                }
+                let c_len = match_contraction_ci(data, cur, true)
+                return (pos, cur + c_len)
+            }
+        }
+    }
+
+    // Fallback to Llama-3 branches for numbers, punctuation, and whitespace/newlines.
+    next_llama3_match(data, pos, 3u64)
+}
+
+priv fn collect_regex_matches(data: [u8], pattern: str) -> Vec<(u64, u64)> {
+    let n = data.len()
+    let matches: Vec<(u64, u64)> = []
+    if n == 0u64 { return matches }
+
+    // Recognize major Hugging Face BPE regex families and simple patterns cleanly.
+    if pattern.contains("(?i:'s|'t|'re|'ve|'m|'ll|'d)") {
+        if pattern.contains("\\p{Lu}") {
+            let pos = 0u64
+            while pos < n {
+                let (s, e) = next_o200k_match(data, pos)
+                matches.push((s, e))
+                pos = if e > pos { e } else { pos + 1u64 }
+            }
+            return matches
+        }
+        let max_d = if pattern.contains("\\p{N}{1,3}") { 3u64 } else { 1u64 }
+        let pos = 0u64
+        while pos < n {
+            let (s, e) = next_llama3_match(data, pos, max_d)
+            matches.push((s, e))
+            pos = if e > pos { e } else { pos + 1u64 }
+        }
+        return matches
+    }
+    if pattern.contains("'s|'t|'re|'ve|'m|'ll|'d") {
+        let pos = 0u64
+        while pos < n {
+            let (s, e) = next_gpt2_match(data, pos)
+            matches.push((s, e))
+            pos = if e > pos { e } else { pos + 1u64 }
+        }
+        return matches
+    }
+    if pattern == "\\p{N}{1,3}" || pattern == "[0-9]{1,3}" {
+        let pos = 0u64
+        while pos < n {
+            let (cp, st) = decode_utf8(data, pos)
+            if is_number(cp) {
+                let cur = pos + st
+                let cnt = 1u64
+                while cur < n && cnt < 3u64 {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if !is_number(cp2) { break }
+                    cur += st2
+                    cnt += 1u64
+                }
+                matches.push((pos, cur))
+                pos = cur
+            } else {
+                pos += st
+            }
+        }
+        return matches
+    }
+    if pattern == "\\p{N}" || pattern == "[0-9]" {
+        let pos = 0u64
+        while pos < n {
+            let (cp, st) = decode_utf8(data, pos)
+            if is_number(cp) { matches.push((pos, pos + st)) }
+            pos += st
+        }
+        return matches
+    }
+    if pattern.contains("\\p{Han}") || pattern.contains("一-龥") {
+        let pos = 0u64
+        while pos < n {
+            let (cp, st) = decode_utf8(data, pos)
+            if is_cjk(cp) {
+                let cur = pos + st
+                while cur < n {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if !is_cjk(cp2) { break }
+                    cur += st2
+                }
+                matches.push((pos, cur))
+                pos = cur
+            } else {
+                pos += st
+            }
+        }
+        return matches
+    }
+    if pattern == "\\s+" || pattern == "[\\s]+" {
+        let pos = 0u64
+        while pos < n {
+            let (cp, st) = decode_utf8(data, pos)
+            if is_whitespace(cp) {
+                let cur = pos + st
+                while cur < n {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if !is_whitespace(cp2) { break }
+                    cur += st2
+                }
+                matches.push((pos, cur))
+                pos = cur
+            } else {
+                pos += st
+            }
+        }
+        return matches
+    }
+    if pattern == " " {
+        for i in 0u64..n {
+            if data[i] == 32u8 { matches.push((i, i + 1u64)) }
+        }
+        return matches
+    }
+    if pattern == "\\w+|[^\\w\\s]+" {
+        let pos = 0u64
+        while pos < n {
+            let (cp, st) = decode_utf8(data, pos)
+            if is_whitespace(cp) {
+                pos += st
+            } else if is_word_char(cp) {
+                let cur = pos + st
+                while cur < n {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if !is_word_char(cp2) { break }
+                    cur += st2
+                }
+                matches.push((pos, cur))
+                pos = cur
+            } else {
+                let cur = pos + st
+                while cur < n {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if is_word_char(cp2) || is_whitespace(cp2) { break }
+                    cur += st2
+                }
+                matches.push((pos, cur))
+                pos = cur
+            }
+        }
+        return matches
+    }
+    // DeepSeek-V3 general branch or unknown fallback: Llama-3 style letter/punct/ws split.
+    if pattern.contains("\\p{L}") || pattern.contains("\\s+(?!\\S)") {
+        let pos = 0u64
+        while pos < n {
+            let (s, e) = next_llama3_match(data, pos, 3u64)
+            matches.push((s, e))
+            pos = if e > pos { e } else { pos + 1u64 }
+        }
+        return matches
+    }
+    // Literal fallback if pattern has no metacharacters.
+    let pat_bytes = std.bytes.of_str(pattern)
+    if !pat_bytes.is_empty() {
+        let pos = 0u64
+        while pos + pat_bytes.len() <= n {
+            if bytes_eq_at(data, pos, pat_bytes) {
+                matches.push((pos, pos + pat_bytes.len()))
+                pos += pat_bytes.len()
+            } else {
+                pos += 1u64
+            }
+        }
+    }
+    matches
+}
+
+/// Apply Hugging Face Split behavior over `(start, end)` match spans.
+priv fn split_by_matches(data: [u8], matches: [(u64, u64)], behavior: SplitBehavior, invert: bool) -> Vec<Vec<u8>> {
+    let n = data.len()
+    if n == 0u64 { return [] }
+    if invert {
+        // Inverted split treats matches as content and gaps as delimiters.
+        let inv: Vec<(u64, u64)> = []
+        let prev = 0u64
+        for m in matches {
+            if m.0 > prev { inv.push((prev, m.0)) }
+            prev = m.1
+        }
+        if prev < n { inv.push((prev, n)) }
+        return split_by_matches(data, inv, behavior, false)
+    }
+    if matches.is_empty() { return [data.to_vec()] }
+    let out: Vec<Vec<u8>> = []
+    match behavior {
+        .Isolated => {
+            let prev = 0u64
+            for m in matches {
+                if m.0 > prev { out.push(data[prev..m.0].to_vec()) }
+                if m.1 > m.0 { out.push(data[m.0..m.1].to_vec()) }
+                prev = m.1
+            }
+            if prev < n { out.push(data[prev..n].to_vec()) }
+        }
+        .Removed => {
+            let prev = 0u64
+            for m in matches {
+                if m.0 > prev { out.push(data[prev..m.0].to_vec()) }
+                prev = m.1
+            }
+            if prev < n { out.push(data[prev..n].to_vec()) }
+        }
+        .MergedWithPrevious => {
+            let prev = 0u64
+            for m in matches {
+                if m.1 > prev { out.push(data[prev..m.1].to_vec()) }
+                prev = m.1
+            }
+            if prev < n { out.push(data[prev..n].to_vec()) }
+        }
+        .MergedWithNext => {
+            let prev = 0u64
+            for m in matches {
+                if m.0 > prev { out.push(data[prev..m.0].to_vec()) }
+                prev = m.0
+            }
+            if prev < n { out.push(data[prev..n].to_vec()) }
+        }
+        .Contiguous => {
+            let prev = 0u64
+            let idx = 0u64
+            while idx < matches.len() {
+                let s = matches[idx].0
+                let e = matches[idx].1
+                while idx + 1u64 < matches.len() && matches[idx + 1u64].0 == e {
+                    idx += 1u64
+                    e = matches[idx].1
+                }
+                if s > prev { out.push(data[prev..s].to_vec()) }
+                if e > s { out.push(data[s..e].to_vec()) }
+                prev = e
+                idx += 1u64
+            }
+            if prev < n { out.push(data[prev..n].to_vec()) }
+        }
+    }
+    out
+}
+
+priv fn split_digits(data: [u8], individual: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = data.len()
+    let pos = 0u64
+    let run_start = 0u64
+    while pos < n {
+        let (cp, st) = decode_utf8(data, pos)
+        if is_number(cp) {
+            if pos > run_start { out.push(data[run_start..pos].to_vec()) }
+            if individual {
+                out.push(data[pos..pos + st].to_vec())
+                pos += st
+                run_start = pos
+            } else {
+                let cur = pos + st
+                while cur < n {
+                    let (cp2, st2) = decode_utf8(data, cur)
+                    if !is_number(cp2) { break }
+                    cur += st2
+                }
+                out.push(data[pos..cur].to_vec())
+                pos = cur
+                run_start = pos
+            }
+        } else {
+            pos += st
+        }
+    }
+    if run_start < n { out.push(data[run_start..n].to_vec()) }
+    out
+}
+
+priv fn split_metaspace(data: [u8], rep: [u8], prepend: PrependScheme, split: bool, is_first_piece: bool) -> Vec<Vec<u8>> {
+    if data.is_empty() { return [] }
+    let replaced = replace_bytes(data, [32u8], rep)
+    let should_prepend = match prepend {
+        .Always => true
+        .First => is_first_piece
+        .Never => false
+    }
+    if should_prepend && !rep.is_empty() && !bytes_eq_at(replaced, 0u64, rep) {
+        let prefixed = Vec.with_capacity<u8>(rep.len() + replaced.len())
+        for b in rep { prefixed.push(b) }
+        for b in replaced { prefixed.push(b) }
+        replaced = move prefixed
+    }
+    if !split || rep.is_empty() { return [move replaced] }
+    let out: Vec<Vec<u8>> = []
+    let start = 0u64
+    let i = rep.len()
+    let n = replaced.len()
+    while i + rep.len() <= n {
+        if bytes_eq_at(replaced, i, rep) {
+            out.push(replaced[start..i].to_vec())
+            start = i
+            i += rep.len()
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n { out.push(replaced[start..n].to_vec()) }
+    out
+}
+
+/// Run the configured pre-tokenizer pipeline on one segment of normalized bytes.
+pub fn pretokenize(steps: [PreTokStep], input: [u8], is_segment_start: bool) -> Vec<Vec<u8>> {
+    if input.is_empty() { return [] }
+    if steps.is_empty() { return [input.to_vec()] }
+    let pieces: Vec<Vec<u8>> = [input.to_vec()]
+    for step in steps {
+        let next: Vec<Vec<u8>> = []
+        match step {
+            .ByteLevel { add_prefix_space, use_regex } => {
+                for idx in 0u64..pieces.len() {
+                    let src = pieces[idx].clone()
+                    if add_prefix_space && idx == 0u64 && is_segment_start && !src.is_empty() && src[0u64] != 32u8 {
+                        let prefixed = Vec.with_capacity<u8>(src.len() + 1u64)
+                        prefixed.push(32u8)
+                        for b in src { prefixed.push(b) }
+                        src = move prefixed
+                    }
+                    if use_regex {
+                        let pos = 0u64
+                        while pos < src.len() {
+                            let (s, e) = next_gpt2_match(src, pos)
+                            if e > s { next.push(bytelevel_encode_bytes(src[s..e])) }
+                            pos = if e > pos { e } else { pos + 1u64 }
+                        }
+                    } else if !src.is_empty() {
+                        next.push(bytelevel_encode_bytes(src))
+                    }
+                }
+            }
+            .SplitRegex { pattern, behavior, invert } => {
+                for p in pieces {
+                    let ms = collect_regex_matches(p, pattern)
+                    for sub in split_by_matches(p, ms, behavior, invert) {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+            .SplitLiteral { pattern, behavior, invert } => {
+                let pat = std.bytes.of_str(pattern)
+                for p in pieces {
+                    let ms: Vec<(u64, u64)> = []
+                    if !pat.is_empty() {
+                        let pos = 0u64
+                        while pos + pat.len() <= p.len() {
+                            if bytes_eq_at(p, pos, pat) {
+                                ms.push((pos, pos + pat.len()))
+                                pos += pat.len()
+                            } else {
+                                pos += 1u64
+                            }
+                        }
+                    }
+                    for sub in split_by_matches(p, ms, behavior, invert) {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+            .Digits { individual_digits } => {
+                for p in pieces {
+                    for sub in split_digits(p, individual_digits) {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+            .Metaspace { replacement, prepend_scheme, split } => {
+                let rep = std.bytes.of_str(replacement)
+                for idx in 0u64..pieces.len() {
+                    let subs = split_metaspace(pieces[idx], rep, prepend_scheme, split, is_segment_start && idx == 0u64)
+                    for sub in subs {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+            .Whitespace => {
+                for p in pieces {
+                    let ms = collect_regex_matches(p, "\\w+|[^\\w\\s]+")
+                    for m in ms {
+                        if m.1 > m.0 { next.push(p[m.0..m.1].to_vec()) }
+                    }
+                }
+            }
+            .WhitespaceSplit => {
+                for p in pieces {
+                    let ms = collect_regex_matches(p, "\\s+")
+                    for sub in split_by_matches(p, ms, .Removed, false) {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+            .Punctuation { behavior } => {
+                for p in pieces {
+                    let ms: Vec<(u64, u64)> = []
+                    let pos = 0u64
+                    while pos < p.len() {
+                        let (cp, st) = decode_utf8(p, pos)
+                        if is_punct(cp) { ms.push((pos, pos + st)) }
+                        pos += st
+                    }
+                    for sub in split_by_matches(p, ms, behavior, false) {
+                        if !sub.is_empty() { next.push(sub.clone()) }
+                    }
+                }
+            }
+        }
+        pieces = move next
+    }
+    pieces
+}
