@@ -186,8 +186,13 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
     }
     let linked = match bank.recipe { .Vanilla(config) => config.linked_experts, .Llama => false }
     let owners = match bank.recipe { .Vanilla(config) => config.expert_parallel, .Llama => 1u64 }
-    let branch = if linked || owners > 1 {
-        tiled_swiglu(x, ids, scale, gate, up, down, linked, owners)
+    let branch = if owners > 1 {
+        // Keep the shared MLP and residual reductions replicated across a
+        // pipeline stage. The standalone probe has sharded activation ports.
+        let original = x.constrain(["", ""])
+        tiled_swiglu(original, ids, scale, gate, up, down, linked, owners).constrain(["", ""])
+    } else if linked {
+        tiled_swiglu(x, ids, scale, gate, up, down, true, 1)
     } else {
         sparse_swiglu(x, ids, scale, gate, up, down)
     }

@@ -35,13 +35,10 @@ priv fn owner_swiglu(x: Tensor, sorted: Tensor, tokens: Tensor, scales: Tensor, 
     assert owners > 1 && groups % owners == 0 && groups <= 16777216
     let labels = sorted.expand([owners, n * k], [1])
     let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
-    // Close the manual exchange at the bank boundary. Otherwise Shardy can
-    // split an unrelated shared MLP or normalization reduction across ranks.
-    let original = x.constrain(["", ""])
     let dispatched = if n % owners == 0 {
-        gather_expert_rows(original.cast(.F32), owners)
+        gather_expert_rows(x.cast(.F32), owners)
     } else {
-        original.cast(.F32).expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
+        x.cast(.F32).expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
     }
     let expanded = tokens.expand(labels.shape(), [1])
     let shape: Vec<u64> = [owners, n * k, width]
@@ -58,7 +55,7 @@ priv fn owner_swiglu(x: Tensor, sorted: Tensor, tokens: Tensor, scales: Tensor, 
     let outputs = unpacked.reshape([owners, n, k, width]).cast(.F32)
     let mixed = outputs.mul(scales.expand(outputs.shape(), [1, 2])).sum(2)
     let result = if n % owners == 0 { scatter_expert_rows(mixed) } else { mixed.sum(0) }
-    result.cast(x.dtype()).constrain(["", ""])
+    result.cast(x.dtype())
 }
 
 /// Shard every row-bearing argument in the standalone test when the batch
