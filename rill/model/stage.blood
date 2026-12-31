@@ -8,6 +8,7 @@ pub struct Stage {
     first: u64
     last: u64
     mode: str = "forward"
+    expert_parallel: u64 = 1
     observe: bool = false
     routes: bool = false
 }
@@ -32,7 +33,10 @@ pub fn Stage.validation_error(s: Stage, c: Training) -> Option<str> {
     if !(s.mode is "forward" | "backward" | "score") {
         return .Some("expected stage mode forward, backward or score")
     }
-    if c.linked_embedding || !c.kernels.is_empty() || c.remat_layers {
+    if !(s.expert_parallel is 1 | 2) || c.model.variants.moe_experts % s.expert_parallel != 0 {
+        return .Some("expert_parallel must be 1 or 2 and divide moe_experts")
+    }
+    if c.linked_embedding || c.linked_experts || !c.kernels.is_empty() || c.remat_layers {
         return .Some("stage uses built-in kernels and recomputes the forward pass on backward")
     }
     if !c.axes.is_empty() { return .Some("stage expects a local model batch without automatic data partitioning") }
@@ -53,7 +57,7 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
     let compute: DType = if c.compute == "bf16" { .BF16 } else { .F32 }
     let backward: DType = if c.head_backward == "compute" { compute } else { .F32 }
     let config = Vanilla {
-        mult: scalar(1.0), backward, scan: false, remat: false,
+        mult: scalar(1.0), backward, scan: false, remat: false, expert_parallel: s.expert_parallel,
         linked: false, linked_loss: false, linked_embedding: false,
         audit: s.observe, trace_routes: s.observe || s.routes,
         balance: if s.mode == "score" { 0.0 } else { c.balance }
@@ -102,5 +106,7 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
 }
 
 pub fn Stage.compile(s: Stage, c: Training) -> Artifact needs { Trace } {
-    s.program(c).lower()
+    let p = s.program(c)
+    if s.expert_parallel == 1 { return p.lower() }
+    p.partition(expert_mesh(p, s.expert_parallel))
 }
