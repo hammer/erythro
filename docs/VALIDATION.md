@@ -7,22 +7,22 @@ Run commands from the repository root. The first two checks work offline with [B
 ```sh
 blood check && blood lint
 blood test && blood test --engine native
-blood build rill.main --release -o rill/run
-./rill/run plan rill/examples/moe.json
+blood build hemax.main --release -o hemax
+./hemax plan examples/recipes/moe.json
 ```
 
-Compare the [plan](../rill/README.md#first-run) before and after the edit. A change to the number of experts should affect parameter counts. Changing a seed should leave the graph alone. A changed fingerprint tells you to inspect the graph. It cannot establish mathematical correctness.
+Compare the [plan](TRAINING.md#first-run) before and after the edit. A change to the number of experts should affect parameter counts. Changing a seed should leave the graph alone. A changed fingerprint tells you to inspect the graph. It cannot establish mathematical correctness.
 
-For the underlying training graph, run `blood build hemax.main --release -o hemax` followed by `./hemax train '{"scan_layers":true}'`. The JSON includes named inputs and outputs and the StableHLO module. For a smaller summary, [the optional graph tool](../tools/query.py) needs only Python’s standard library and the built executable.
+For the underlying training graph, run `./hemax emit train '{"scan_layers":true}'`. The JSON includes named inputs and outputs and the StableHLO module. For a smaller summary, [the optional graph tool](../tools/query.py) needs only Python’s standard library and the built executable.
 
 ## Compare a pair
 
 ```sh
 ./scripts/pjrt/build_native.sh .pjrt
-./rill/run compare .pjrt rill/examples/compare.json
+./hemax compare .pjrt examples/recipes/compare.json
 ```
 
-The [example](../rill/examples/compare.json) varies one setting. Check the losses by seed and verify that the intended intermediate changed. A routing experiment can inspect counts and [per-token assignments](../rill/README.md#observe-expert-routing). Record cold compile costs separately from updates. Recheck a promising result with different seeds and a larger held-out sample.
+The [example](../examples/recipes/compare.json) varies one setting. Check the losses by seed and verify that the intended intermediate changed. A routing experiment can inspect counts and [per-token assignments](TRAINING.md#observe-expert-routing). Record cold compile costs separately from updates. Recheck a promising result with different seeds and a larger held-out sample.
 
 ## Run the native suite
 
@@ -30,7 +30,7 @@ The [example](../rill/examples/compare.json) varies one setting. Check the losse
 ./scripts/checks/check_native.sh .pjrt
 ```
 
-This [script](../scripts/checks/check_native.sh) builds both binaries and installs or reuses the verified CPU plugin. It runs the Blood tests, checks offline installation and plugin selection, executes a standalone derivative, trains on eight logical devices and runs the README comparison. A five-step run must reproduce the same checkpoint bytes after interruption at step two and recovery from a warm executable cache. This suite also needs Git, `cmp` and OpenSSL 3’s `libcrypto.so.3`.
+This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or reuses the verified CPU plugin. It runs the Blood tests, checks offline installation and plugin selection, executes a standalone derivative, trains on eight logical devices and runs the README comparison. A five-step run must reproduce the same checkpoint bytes after interruption at step two and recovery from a warm executable cache. This suite also needs Git, `cmp` and OpenSSL 3’s `libcrypto.so.3`.
 
 [CI](../.github/workflows/cpu.yml) builds this suite from a source archive containing Blood, shell, JSON, the StableHLO examples and the CUDA lockfile. It launches the built programs with an empty environment and a nonexistent search path. A different job installs Python and exercises the [independent references](../integrations/levanter/README.md).
 
@@ -41,9 +41,9 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 | Shape rules, trace, gradient or lowering | A Blood `*_tests.blood` case near the implementation. Use [seeded tests](../core/properties_tests.blood) for shape families. |
 | PJRT ownership or execution | [Native checks](../cli/native.blood) with actual inputs, donation and a real plugin |
 | Kernel substitution | [Paired training and a zero-gradient control](../examples/kernels/README.md) with `./scripts/checks/check_kernels.sh .pjrt` |
-| Training or state recovery | [Rill examples](../rill/examples/) and the uninterrupted versus resumed comparison above |
+| Training or state recovery | [Example recipes](../examples/recipes/) and the uninterrupted versus resumed comparison above |
 | New mathematical behavior | An independent numerical expectation. See the [reference suite](../integrations/levanter/VALIDATION.md#where-to-test-a-change) for finite differences and comparisons. |
-| Device-specific behavior | [GPU checks](../rill/README.md#measure-gpu-performance) on the intended backend |
+| Device-specific behavior | [GPU checks](TRAINING.md#measure-gpu-performance) on the intended backend |
 
 ## Use Hemax without the decoder
 
@@ -61,4 +61,4 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 | Describe an update | [The decoder](../model/llama.blood) and [optimizer](../model/optimizer.blood) build operations on [traced tensors](../core/trace.blood). |
 | Differentiate and transform | [Reverse mode](../core/autodiff.blood) sums cotangents. [Scans](../core/scan.blood) and [sharding](../core/sharding.blood) describe repeated work and placement. |
 | Compile | [StableHLO lowering](../core/stablehlo.blood) produces a module. [Blood bindings](../pjrt/pjrt_bindings.blood) call the plugin’s C API to compile it for the requested devices. |
-| Execute | [Rill](../rill/engine.blood) supplies named buffers to [PJRT](../pjrt/pjrt_execution.blood), waits for completion and replaces donated state with the returned buffers. |
+| Execute | [The training engine](../train/engine.blood) supplies named buffers to [PJRT](../pjrt/pjrt_execution.blood), waits for completion and replaces donated state with the returned buffers. |

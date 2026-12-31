@@ -22,7 +22,7 @@ Use `table.rows(ids)` to gather rows and accumulate their gradients in the table
 
 Differentiate the step before scanning. Use `step.scan(n).lower()` for local execution or `step.scan(n).partition(mesh)` for a named mesh. Input and output names identify carried state. Supply layouts for the full time-major input shapes, including a length-`n` Boolean `enabled` array. If donation is enabled, use returned state for the next scan. [The example](../core/scan.blood) also uses `delta.constrain(["data", "model"])` to set the layout of an intermediate and its cotangent within each step. Constraints require partitioning.
 
-Rill uses a [local data mesh](../rill/README.md#local-data-parallelism) to split the batch and replicate the model. See [PJRT device assignment](PJRT.md#compile-and-run-on-several-devices) for input and output layout.
+Hemax uses a [local data mesh](TRAINING.md#local-data-parallelism) to split the batch and replicate the model. See [PJRT device assignment](PJRT.md#compile-and-run-on-several-devices) for input and output layout.
 
 ## Activation checkpointing
 

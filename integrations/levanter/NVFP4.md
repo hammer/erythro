@@ -31,11 +31,11 @@ This replay checks sorting, the linker, the two pullbacks and capture on already
 Follow the [Belay installation](BELAY.md#install) for the pinned Marin checkout at `1cc084d40a63918dadf813c4db8e530d4309bbd5`, the Python environment and `PYTHONPATH`.
 
 ```sh
-blood build rill.main --release -o rill/run
+blood build hemax.main --release -o hemax
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=2
 .venv/bin/python integrations/levanter/check_muonc.py --export-projections /tmp/experts.json
 .venv/bin/python integrations/levanter/check_muonc.py --stress
-.venv-pjrt/bin/python scripts/rill/check_observations.py .pjrt
+.venv-pjrt/bin/python scripts/train/check_observations.py .pjrt
 ```
 
 [The optimizer check](check_muonc.py) uses the d512 warmup schedule with four 8 × 12 matrices, synthetic logits, inputs and cotangents. Grug and Blood receive identical gradients. The expert gradients come from the scalar projection and are checked against NumPy. The CPU check compares router assignments and the per-expert thresholds derived from the routing histogram, per-expert draw counts, rates, momentum, Adam moments and parameters. The draw counts index fixture streams by logical expert. The router and output projection receive synthetic gradients.
@@ -44,14 +44,14 @@ At lengths 7 and 8, save after the zero-rate update, reverse the placement of tw
 
 The separate stress check compares all 107 warmup updates on synthetic FP32 gradients. It fails on out-of-tolerance differences. For byte equality also check that `first_byte_difference` is empty.
 
-[The four-update Rill regression](../../rill/README.md#compare-two-builds-across-four-updates) uses the stock tiny DeepSeek AdamW workload. Build the clean executable in a separate checkout before editing the candidate.
+[The four-update regression](../../docs/TRAINING.md#compare-two-builds-across-four-updates) uses the stock tiny DeepSeek AdamW workload. Build the clean executable in a separate checkout before editing the candidate.
 
 ```sh
 baseline=$(mktemp -d)
-git worktree add --detach "$baseline" 0958026ba5c585984610051fc3a5c20a44c7c9b1
-(cd "$baseline" && blood build rill.main --release -o rill/run)
-blood build rill.main --release -o rill/run
-.venv-pjrt/bin/python scripts/rill/check_regression.py .pjrt --baseline "$baseline/rill/run" --candidate rill/run --require-exact
+git worktree add --detach "$baseline" HEAD
+(cd "$baseline" && blood build hemax.main --release -o hemax)
+blood build hemax.main --release -o hemax
+.venv-pjrt/bin/python scripts/train/check_regression.py .pjrt --baseline "$baseline/hemax" --candidate hemax --require-exact
 git worktree remove "$baseline"
 ```
 
@@ -70,7 +70,7 @@ uv pip install --python .venv-gpu/bin/python numpy==2.3.5 torch==2.9.1
 
 ### Measurements
 
-CPU PJRT 0.117.2 returned exact products on all six grouped and linked cases. Capture preserved the product bytes. The separate Rill observation check preserved all 82 slots on one and two devices. JAX 0.11.1 matched the reduced optimizer state byte for byte through four updates at both lengths, including both restarts. The 107-update test also matched after preserving Grug’s learning-rate evaluation order and scalar Adam bias-correction reciprocals. The frozen-build comparison passed all 12 cases, including eight byte-identical restarts, eight rejected seeds and four rejected stale stages.
+CPU PJRT 0.117.2 returned exact products on all six grouped and linked cases. Capture preserved the product bytes. The separate observation check preserved all 82 slots on one and two devices. JAX 0.11.1 matched the reduced optimizer state byte for byte through four updates at both lengths, including both restarts. The 107-update test also matched after preserving Grug’s learning-rate evaluation order and scalar Adam bias-correction reciprocals. The frozen-build comparison passed all 12 cases, including eight byte-identical restarts, eight rejected seeds and four rejected stale stages.
 
 One Nebius NVIDIA B200 ran driver 580.196.07, nvcc 13.0.88, PyTorch 2.9.1+cu128 and cuBLAS 12.8.4.1. The seed-19 optimizer fixture had SHA-256 `0f3310200e111b9c38f65b3eff855b94f49d37ad3e00646dcec8c0d7a428e3de`.
 

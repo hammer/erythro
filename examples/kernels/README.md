@@ -1,14 +1,14 @@
 # Replace a training kernel
 
-The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Hemax](../../docs/PJRT.md#build-and-run-on-linux-x86-64) and [Rill](../../rill/README.md#first-run) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
+The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Hemax](../../docs/PJRT.md#build-and-run-on-linux-x86-64) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
 
 ## Compare a StableHLO function with the built-in gradient
 
-When a token appears twice, both occurrences must contribute to its embedding gradient. [embedding.mlir](embedding.mlir) adds those contributions with a scatter. The [paired recipe](../../rill/examples/kernels.json) runs the built-in and linked versions on identical inputs for six updates per seed.
+When a token appears twice, both occurrences must contribute to its embedding gradient. [embedding.mlir](embedding.mlir) adds those contributions with a scatter. The [paired recipe](../recipes/kernels.json) runs the built-in and linked versions on identical inputs for six updates per seed.
 
 ```sh
-./hemax kernels '{"compute":"fp32","linked_embedding":true}'
-./rill/run compare .pjrt rill/examples/kernels.json
+./hemax emit kernels '{"compute":"fp32","linked_embedding":true}'
+./hemax compare .pjrt examples/recipes/kernels.json
 ./scripts/checks/check_kernels.sh .pjrt
 ```
 
@@ -18,13 +18,13 @@ For a single FP32 run, put the binding in the training object. For Hemax’s def
 
 ```sh
 model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding.mlir"}]}'
-./rill/run plan "{\"training\":$model}"
-./hemax native .pjrt "$model" '{"steps":6,"seeds":[31]}'
+./hemax plan "{\"training\":$model}"
+./hemax probe native .pjrt "$model" '{"steps":6,"seeds":[31]}'
 ```
 
 ## Choose the signature
 
-`./hemax kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file or an `ffi` object. Omit flags and bindings for built-in operations.
+`./hemax emit kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file or an `ffi` object. Omit flags and bindings for built-in operations.
 
 | Training flag | Required functions |
 | --- | --- |
@@ -34,7 +34,7 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 
 Each StableHLO file defines one entry named `@main` or the requested symbol. Inside `module { ... }`, add `func.func private` helpers with static tensor signatures and use `func.call` or `call` between them. [This BF16 example](embedding_helpers.mlir) calls a private scatter function that accumulates in FP32. The two-device check in `./scripts/checks/check_kernels.sh` compares its held-out loss with the built-in gradient.
 
-The [importer](../../core/kernel_text.blood) checks the entry signature and gives each helper a binding-specific name. Use simple ASCII identifiers. Calls may refer to later definitions. Duplicate names, recursion, external references, sharding directives and custom calls fail at import. The caller owns the mesh. XLA verifies the operations and types at each call site at compile time. With Rill’s `check_finite`, a nonfinite kernel output is reported at the call boundary. Verify each function separately to locate errors inside it.
+The [importer](../../core/kernel_text.blood) checks the entry signature and gives each helper a binding-specific name. Use simple ASCII identifiers. Calls may refer to later definitions. Duplicate names, recursion, external references, sharding directives and custom calls fail at import. The caller owns the mesh. XLA verifies the operations and types at each call site at compile time. With `check_finite`, a nonfinite kernel output is reported at the call boundary. Verify each function separately to locate errors inside it.
 
 ## Try a typed CPU handler
 
@@ -43,11 +43,11 @@ The [importer](../../core/kernel_text.blood) checks the entry signature and give
 ```sh
 g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o .pjrt/embedding.so
 model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./.pjrt/embedding.so","handler":"hemax_embedding_vjp"}}]}'
-./rill/run train .pjrt "{\"training\":$model}" --allow-ffi
+./hemax train .pjrt "{\"training\":$model}" --allow-ffi
 ./scripts/checks/check_kernels.sh .pjrt .pjrt/embedding.so
 ```
 
-Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./hemax native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
+Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for training or comparisons, or after the trial argument for `./hemax probe native`. `hemax plan` reads the library for the graph fingerprint without loading it.
 
 Use a matching platform. The gate accepts a single device. See the sharding rules below for embeddings and expert projections. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../cli/native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
 
@@ -82,13 +82,13 @@ For a dynamically linked handler, list each dependency that can change the calcu
 
 `plan` reads the handler and listed files without loading them. Changing their bytes changes the graph identity and invalidates earlier checkpoints. Before registration the client rechecks those files and rejects a different fingerprint at an already used path. The fingerprint detects changes in trusted inputs. It cannot verify provenance or discover dependencies. List transitive dependencies as well. An unlisted library can silently change an update without changing the graph. Keep files immutable during execution, pin the loader environment and restart the process after each rebuild. XLA retains registered handlers until process exit.
 
-To measure restart costs on CPU, build Rill, then run the following with the same XLA headers used for the example handler.
+To measure restart costs on CPU, build Hemax, then run the following with the same XLA headers used for the example handler.
 
 ```sh
 ./scripts/checks/check_linker.sh .pjrt "$include"
 ```
 
-This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Rill’s combined trace and compile time in milliseconds. Linked StableHLO can reuse the executable cache. Registering an FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
+This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Hemax’s combined trace and compile time in milliseconds. Linked StableHLO can reuse the executable cache. Registering an FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
 
 ## Use the linker from Blood
 
@@ -107,13 +107,13 @@ For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.Stab
 
 ## Compare embedding implementations on H100
 
-Build Hemax and Rill in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
+Build Hemax in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
 
 ~~~sh
 nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
   examples/kernels/embedding_cuda.cu -o .pjrt/embedding_cuda.so
-python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing
-python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
+python scripts/train/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing
+python scripts/train/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
 ~~~
 
 The timing command starts with the paired recipe, tests the MoE mesh and forces repeated IDs on each shard. It compares the entire optimizer state, including the first moment which contains the embedding gradient, and all expert counts. It then runs three alternating pairs of cold and fresh-process restart trials for each implementation. Each trial has ten warmup steps and 100 synchronized measurements. Cold means an empty Hemax executable cache. Driver and operating-system caches may persist across trials. Use an unused directory for the separate profile command. It reports static optimized HLO instruction counts in the larger of the two compiled modules. A static count does not measure the time spent in a kernel.

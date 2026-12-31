@@ -3,13 +3,13 @@
 Use this path when the model or its optimizer will not fit on one device. Start with the small CPU experiment. The runtime uses one PJRT client per host and keeps parameters, moments and gradients on the owning devices.
 
 ~~~sh
-blood build rill.main --release -o rill/run
+blood build hemax.main --release -o hemax
 jq '{stages: 4, owners: 2, window: 3, recipe: .} |
     .recipe.training.model.layers = 4 |
     .recipe.training.model.batch = 4 |
-    .recipe.training.microbatches = 4' rill/examples/deepseek-tiny.json > /tmp/staged.json
-./rill/run pipeline .pjrt /tmp/staged.json
-python scripts/rill/check_pipeline.py .pjrt
+    .recipe.training.microbatches = 4' examples/recipes/deepseek-tiny.json > /tmp/staged.json
+./hemax pipeline .pjrt /tmp/staged.json
+python scripts/train/check_pipeline.py .pjrt
 ~~~
 
 The last command uses NumPy as an independent checkpoint reader. It compares each parameter and Adam moment against an ordinary update, stops at step two, rejects a different seed and checks every byte of the resumed step-four checkpoints. It runs one stage first, then four stages. Each owns two logical CPU devices.
@@ -30,8 +30,8 @@ XLA can keep logits and their gradients local, reducing a few numbers per token 
 
 ~~~sh
 jq '.shard_head = true' /tmp/staged.json > /tmp/split.json
-./rill/run pipeline .pjrt /tmp/split.json
-python scripts/rill/check_pipeline.py .pjrt --shard-head
+./hemax pipeline .pjrt /tmp/split.json
+python scripts/train/check_pipeline.py .pjrt --shard-head
 python integrations/levanter/check_stage_adam.py --pjrt-dir .pjrt --expert-parallel 2 --shard-head
 python integrations/levanter/check_deepseek_stages.py --pjrt-dir .pjrt \
     --expert-parallel 2 --shard-head --compute bf16
@@ -60,9 +60,9 @@ The report separates compilation by stage, synchronized forward and backward gro
 
 ## Use GPUs and save results
 
-Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](../docs/PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
+Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
 
-For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Rill writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
+For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Hemax writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
 
 Tracing writes stage-local observations, one file per stage and microbatch containing routed layers. The row index in the filename is the microbatch index. Capturing inside the backward program observes the recomputed forward pass before the update. A staged timing includes requested transfers and file writes. Limit persistent traces when working with private data.
 
@@ -72,7 +72,7 @@ Set `profile_step` on the outer pipeline specification to the absolute training 
 
 ~~~sh
 jq '.profile_step = 2' /tmp/staged.json > /tmp/profile.json
-./rill/run pipeline .pjrt /tmp/profile.json | jq '.steps[] | select(.profile)'
+./hemax pipeline .pjrt /tmp/profile.json | jq '.steps[] | select(.profile)'
 ~~~
 
 The extra clocks cover that update only. They preserve launch order, waits and the training graph. No extra device synchronization is requested. Within `profile`, the `forward` and `backward` arrays are indexed by stage ID, even though backward launches in reverse order. The final stage scores inside backward, so its separate forward call count is zero.
@@ -91,14 +91,14 @@ Submission and finish times are **inside** the top-level group timings. A long f
 
 ### Measure GPU activity
 
-Use an Nsight Systems **node-level** CUDA capture. A graph-level capture can hide all kernels on an owner. This example measures an entire short run. To study one update, restrict capture to that update with an external profiler range. The host `profile_step` setting controls only Rill’s clocks.
+Use an Nsight Systems **node-level** CUDA capture. A graph-level capture can hide all kernels on an owner. This example measures an entire short run. To study one update, restrict capture to that update with an external profiler range. The host `profile_step` setting controls only Hemax’s clocks.
 
 ~~~sh
 nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
-    -o pipeline ./rill/run pipeline-cuda .pjrt /tmp/profile.json
+    -o pipeline ./hemax pipeline-cuda .pjrt /tmp/profile.json
 nsys export -t sqlite -o pipeline.sqlite pipeline.nsys-rep
-python scripts/rill/profile_pipeline.py pipeline.sqlite --stages 4 --owners 2 > activity.json
-python -m unittest discover -s scripts/rill -p test_profile_pipeline.py
+python scripts/train/profile_pipeline.py pipeline.sqlite --stages 4 --owners 2 > activity.json
+python -m unittest discover -s scripts/train -p test_profile_pipeline.py
 ~~~
 
 This read-only analysis expects consecutive CUDA ordinals from zero in stage order. Use a single process and visible devices in that order. The tool rejects missing kernel devices, unresolved names and opaque graph ranges. It sweeps the interval from the first CUDA activity start to the last end, counting overlapping ranges once at each level. For each device, stage and the whole job, these four fields sum to `span_ns`:

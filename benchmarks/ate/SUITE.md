@@ -8,10 +8,10 @@ From the Hemax workspace, check the plan without starting agents, installing env
 
 ~~~sh
 rev=$(git rev-parse HEAD)
-python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train --rill-rev "$rev"
+python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train --hemax-rev "$rev"
 ~~~
 
-The default schedule is 20 tasks × 3 arms × 1 agent × 3 rounds, or **180 paid sessions if executed**. A second agent would bring the total to 360. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the task text, with only the framework field filled in. Neon Q&A uses a short tool guide before this text, described below. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Rill revision. Use full clones. The driver reads commits, ignoring working-tree edits.
+The default schedule is 20 tasks × 3 arms × 1 agent × 3 rounds, or **180 paid sessions if executed**. A second agent would bring the total to 360. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the task text, with only the framework field filled in. Neon Q&A uses a short tool guide before this text, described below. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Hemax revision. Use full clones. The driver reads commits, ignoring working-tree edits.
 
 | Tasks | Work |
 |---|---|
@@ -30,7 +30,7 @@ The following starts **three billable Codex sessions**. Set a time budget suitab
 ~~~sh
 root=$(mktemp -d /var/tmp/ate.XXXXXXXX)
 python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train \
-  --rill-rev "$rev" --task Q5 --agent codex --rounds 1 --timeout 300 \
+  --hemax-rev "$rev" --task Q5 --agent codex --rounds 1 --timeout 300 \
   --root "$root" --execute
 python benchmarks/ate/report.py "$root"
 ~~~
@@ -45,7 +45,7 @@ For the full comparison include additional unpublished tasks with --heldout /pri
 
 ## Execute on an isolated eight-H100 host
 
-Executable tasks require --prepare /absolute/path/to/stage. The trusted executable receives the task ID, arm name and absolute source directory as positional arguments. It runs from a new workspace before the agent clock starts, with the artifacts directory already present. PithTrain receives the pinned task patch first. Current PithTrain adds a trailing ignore rule, which the launcher preserves when applying the benchmark patch. No prepared Rill runs or converted checkpoints ship in this directory.
+Executable tasks require --prepare /absolute/path/to/stage. The trusted executable receives the task ID, arm name and absolute source directory as positional arguments. It runs from a new workspace before the agent clock starts, with the artifacts directory already present. PithTrain receives the pinned task patch first. Current PithTrain adds a trailing ignore rule, which the launcher preserves when applying the benchmark patch. No prepared Hemax runs or converted checkpoints ship in this directory.
 
 The staging executable must provision each arm’s wrappers, immutable data and environment according to its task. Keep credentials, solutions and graders external. Verify the baseline before starting the agent. Return nonzero when prerequisites are missing or the implementation already solves the challenge. The harness checks for the train script, the four-step verification script for features and the HellaSwag evaluation script for O2. It commits the prepared tree and captures changes against its tree hash. Verify task protections independently, including the immutable O1 training script and O2 evaluation script. Setup, verification and grading costs should also be tracked outside agent time.
 
@@ -74,7 +74,7 @@ An example input below records a rejection. Each review should identify the chec
 
 ~~~json
 {
-  "Q5/codex/1/rill": [
+  "Q5/codex/1/hemax": [
     {"reviewer":"checker@revision","verdict":"reject","citations":"The cited lines describe a declaration. No dispatch condition was identified."}
   ]
 }
@@ -120,4 +120,4 @@ Collection checks packet integrity, claim-level evidence, exact quoted lines and
 
 ## Pilot one arm on separate infrastructure
 
-Use --only-arm rill to try one implementation while keeping the omitted controls visible as missing. If the actual training runs on another machine and the launcher cannot measure its GPUs, --relay permits an unscored executable pilot. This requires an explicit task, arm and trusted preparation program. The program must supply the job submission and result retrieval interface. Keep host credentials and independent validation outside the agent workspace. A completed relay is labeled relay_pilot and excluded from successes. Submission latency and human review make its clocks incomparable.
+Use --only-arm hemax to try one implementation while keeping the omitted controls visible as missing. If the actual training runs on another machine and the launcher cannot measure its GPUs, --relay permits an unscored executable pilot. This requires an explicit task, arm and trusted preparation program. The program must supply the job submission and result retrieval interface. Keep host credentials and independent validation outside the agent workspace. A completed relay is labeled relay_pilot and excluded from successes. Submission latency and human review make its clocks incomparable.

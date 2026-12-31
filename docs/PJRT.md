@@ -1,6 +1,6 @@
 # Run Hemax from Blood through PJRT
 
-Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](../rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Hemax C++ runtime.
+Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Data-parallel training](TRAINING.md#local-data-parallelism) can split a batch across local devices. The `hemax` binary calls the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Hemax C++ runtime.
 
 ## Build and run on Linux x86-64
 
@@ -9,8 +9,8 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) 
 ```sh
 blood check && blood test && blood build hemax.main --release -o hemax
 ./scripts/pjrt/build_native.sh .pjrt
-./hemax native-check .pjrt
-./hemax native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
+./hemax probe native-check .pjrt
+./hemax probe native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
 ```
 
 [The installer](../scripts/pjrt/pjrt_artifacts.sh) verifies the SHA-256 digests of the [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before extracting the plugin. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/hemax/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./scripts/checks/check_pjrt_cache.sh .pjrt`.
@@ -24,10 +24,10 @@ The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted d
 ```sh
 moe='{"compute":"fp32","audit":true,"donate":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
 trial='{"steps":24,"seeds":[31,17,37],"files":["model/llama.blood","core/trace.blood"]}'
-./hemax native .pjrt "$moe" "$trial"
+./hemax probe native .pjrt "$moe" "$trial"
 ```
 
-The first JSON argument is a [Training](../model/training.blood) recipe. Inspect its defaults with `./hemax config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
+The first JSON argument is a [Training](../model/training.blood) recipe. Inspect its defaults with `./hemax emit config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
 
 - The example consumes 3,072 training bytes and 128 validation bytes. Each row masks its final target. The runner rejects short files and exact row overlap across splits. Check for near-duplicates and shifted copies separately. The example tests execution on a small sample.
 - Without files the runner counts up modulo the vocabulary, reserving distinct starting tokens for validation. It prepares all requested batches in host memory. Use small trials.
@@ -41,11 +41,11 @@ For repeated trials with the same graph, set a private directory for the [execut
 
 ```sh
 export HEMAX_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
-./rill/run train .pjrt rill/examples/mesh.json
-./rill/run train .pjrt rill/examples/mesh.json
+./hemax train .pjrt examples/recipes/mesh.json
+./hemax train .pjrt examples/recipes/mesh.json
 ```
 
-Build Rill first with `blood build rill.main --release -o rill/run`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. A [linked StableHLO function](../examples/kernels/README.md) becomes part of the graph. Registering custom handlers disables caching for that client.
+Build Hemax first with `blood build hemax.main --release -o hemax`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. A [linked StableHLO function](../examples/kernels/README.md) becomes part of the graph. Registering custom handlers disables caching for that client.
 
 Executables contain native code. Use a trusted per-host directory owned by you with mode 0700. The runtime creates the last directory if missing. A damaged entry stops the run. Remove the named file and retry. Use a fresh directory after driver or runtime changes and prune old files yourself when idle. Unset the variable to disable caching.
 
@@ -56,11 +56,11 @@ The [generator](../tools/generate_pjrt.py) uses Clang and the verified C header 
 ```sh
 ./scripts/pjrt/pjrt_artifacts.sh --header .pjrt
 python tools/generate_pjrt.py --check .pjrt/pjrt_c_api.h
-./hemax pjrt-probe .pjrt/pjrt_cpu.so
-./hemax pjrt-derivative .pjrt/pjrt_cpu.so
+./hemax probe pjrt-probe .pjrt/pjrt_cpu.so
+./hemax probe pjrt-derivative .pjrt/pjrt_cpu.so
 ```
 
-The two Blood commands load the plugin directly. The [derivative example](../pjrt/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./hemax native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
+The two Blood commands load the plugin directly. The [derivative example](../pjrt/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./hemax probe native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
 
 ## Use PJRT in a Blood workload
 
@@ -84,14 +84,14 @@ Blood checks names, shapes and dtypes at dispatch. [Host transfers](../pjrt/pjrt
 
 Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](../pjrt/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../pjrt/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
 
-For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../rill/native.blood) handles this for a [data-parallel recipe](../rill/examples/mesh.json).
+For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../train/native.blood) handles this for a [data-parallel recipe](../examples/recipes/mesh.json).
 
 ## Submit an update and wait later
 
-`p.execute(program, feed)?` combines `p.submit(program, feed)?` and `p.finish(move pending)?`. To overlap transfers, save the linear launch returned by `submit`, upload the following batch on the same client and finish the launch once, including on a transfer error. The runtime retains a completion event for each partition. Wait before reading results or releasing buffers. Donated inputs are consumed at submission. See [Rill’s update loop](../rill/engine.blood) for the complete lifetime and [GPU measurements](../rill/README.md#measure-gpu-performance) for the transfer options.
+`p.execute(program, feed)?` combines `p.submit(program, feed)?` and `p.finish(move pending)?`. To overlap transfers, save the linear launch returned by `submit`, upload the following batch on the same client and finish the launch once, including on a transfer error. The runtime retains a completion event for each partition. Wait before reading results or releasing buffers. Donated inputs are consumed at submission. See [Hemax’s update loop](../train/engine.blood) for the complete lifetime and [GPU measurements](TRAINING.md#measure-gpu-performance) for the transfer options.
 
 ## Runtime boundaries
 
-- The Hemax native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](../rill/README.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](../rill/PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
+- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](TRAINING.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
 - The [optional reference suite](../integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

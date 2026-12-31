@@ -35,7 +35,7 @@ The default two-layer model has 4,960 parameters. This change adds 64, one per c
 
 [verify.py](verify.py) prints one JSON object per stage with elapsed seconds and exits on the first failure. Stop at `check` for Blood’s static checks, `properties` for native Blood tests or `graph` to include a release rebuild, recipe checks and tracing. These stages require no accelerator. A static check alone never reads the candidate JSON. After a source edit, rebuild before calling `python tools/query.py --config`, `python integrations/levanter/standalone.py` or the binary directly.
 
-- `./hemax config "$edit"` shows every resolved field. Passing an explicit `{}` selects Blood defaults, including BF16. Omitting `--config` in the validation or standalone runner selects FP32.
+- `./hemax emit config "$edit"` shows every resolved field. Passing an explicit `{}` selects Blood defaults, including BF16. Omitting `--config` in the validation or standalone runner selects FP32.
 - `python tools/query.py --symbol Tensor.along --callers 3` gives the signature, caller count and three call sites. Use `blood show Tensor.along` to read the implementation.
 - `python integrations/levanter/test_properties.py --seed 17 --cases 4` runs four generated cases against NumPy. Replay a reported failing seed with `--cases 1`. The tag list describes the traces exercised. Many distinct operations can share a tag. With the core JAX environment, add `--boundaries` and set `JAX_NUM_CPU_DEVICES=8` to run the separate numerical checks for tags omitted by the generated probe.
 
@@ -61,7 +61,7 @@ Shared weights are initialized by name and seed. Optimizer state comes from the 
 ## When to use more compute
 
 - For all Levanter integration tests, run `JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 python -m unittest discover -s integrations/levanter`. Measure first builds, unchanged reruns and actual source edits separately. The stage timers include child process startup. The runner's outer startup and environment installation are extra.
-- With GPU-enabled JAX and an available device, `python integrations/levanter/verify.py --through gpu --config "$edit"` adds one single-device trial after CPU validation. Remove any CPU-only JAX platform override first. The standalone runner requires fixed query scaling and no device mesh. JAX trials can opt into [the reference implementations](reference_kernels.py) with `linked_attention`, `linked_loss` and `linked_embedding`. For the Python PJRT worker, use built-in kernels or specify [native StableHLO bindings](../../examples/kernels/README.md). Use Rill for shared-library bindings. These checks never provision hardware.
+- With GPU-enabled JAX and an available device, `python integrations/levanter/verify.py --through gpu --config "$edit"` adds one single-device trial after CPU validation. Remove any CPU-only JAX platform override first. The standalone runner requires fixed query scaling and no device mesh. JAX trials can opt into [the reference implementations](reference_kernels.py) with `linked_attention`, `linked_loss` and `linked_embedding`. For the Python PJRT worker, use built-in kernels or specify [native StableHLO bindings](../../examples/kernels/README.md). Use `hemax train ... --allow-ffi` for shared-library bindings. These checks never provision hardware.
 - For an independent JAX kernel, use [the Python linker](linker.py). [This test](test_linker.py) binds a JAX embedding derivative without Grug and checks repeated indices against NumPy. Use [pooled transport](EXPERTS.md) to test sharded expert routing without Grug. Grug remains available for the [fused adapters](packed.py) and [comparison transport](grug_experts.py).
 - For designs implemented in both trainers, run a [matched comparison](SEARCH.md). For the fixed vanilla-d512 recipe only, use the [Belay setup](BELAY.md) and `python integrations/levanter/verify.py --through belay --release-caches paths.json`. The file must contain a `train_cache` path and an `eval_cache` mapping from all 16 Paloma tags to their cache paths. This runs the GPU smoke test and then the 720-step paired baseline. It rejects candidate overrides. A new Blood-only design needs its own confirmation experiment.
 
@@ -84,7 +84,7 @@ The last command runs only seeded tests. It complements the ordinary suite. Use 
 | Is the model configuration valid? | [Blood recipe checks](../../model/contracts_tests.blood) and [MoE constraints](../../model/moe_tests.blood) |
 | Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](../../core/trace_tests.blood), [mapped derivatives](../../core/properties_tests.blood) and [MoE gradient and placement tests](../../model/moe_tests.blood) |
 | Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](../../model/native_inputs_tests.blood) |
-| Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./hemax native-check .pjrt` after the [native build](../../docs/PJRT.md) |
+| Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./hemax probe native-check .pjrt` after the [native build](../../docs/PJRT.md) |
 | Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
 | Do the plugin, JAX and device collectives execute the same update? | [Blood trials against jaxlib](check_native.py), [all Python PJRT outputs](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
 
@@ -115,7 +115,7 @@ PY
 Expect two scalar losses, two gradients and two Hessian–vector products. The shapes are `(2,)`, `(2, 3, 4)` and `(2, 3, 4)`. Change the values and call `f` again to reuse the executable. The command below prints the training graph before XLA compilation.
 
 ```sh
-./hemax train '{"scan_layers":true,"runtime_scale":true}' \
+./hemax emit train '{"scan_layers":true,"runtime_scale":true}' \
   | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["mlir"])'
 ```
 

@@ -16,7 +16,7 @@ Run commands from the **repository root**. Python entry points, dependency files
 | Do expert gradients use the saved NVFP4 operands? | [Mixed-precision replay](NVFP4.md) | NumPy for scalar checks, optional Grug and Blackwell GPU checks |
 | Can an agent make the same edit in both systems? | [Paired edit tasks](AGENTBENCH.md) | JAX environment and a separate workspace for each edit |
 
-The comparison harness can submit a Blood graph through [JAX](host.py) or use the [MLIR linker](linker.py) to insert kernels compiled with JAX. The native Hemax and Rill entry points go directly to [PJRT](../../docs/PJRT.md). Their release binaries do not import this directory.
+The comparison harness can submit a Blood graph through [JAX](host.py) or use the [MLIR linker](linker.py) to insert kernels compiled with JAX. The native Hemax entry point goes directly to [PJRT](../../docs/PJRT.md). Its release binary does not import this directory.
 
 Keep the reference checks independent. Two hosts can agree on the same wrong graph. Use separate mathematical expectations, gradients and [matched training runs](SEARCH.md#how-stable-are-the-rankings) before relying on an architecture ranking.
 
@@ -32,7 +32,7 @@ It compares three losses and exact expert counts across dense, donated MoE, scan
 
 ## Optional Python host without JAX
 
-For numerical comparisons, [direct.py](direct.py) starts one [Blood process](../../cli/arrays.blood) per trusted graph and streams contiguous NumPy arrays through its pipes. Results return to host memory after every call. For timing or device-resident training, use Rill. Install Python 3.12 and uv to run the comparison.
+For numerical comparisons, [direct.py](direct.py) starts one [Blood process](../../cli/arrays.blood) per trusted graph and streams contiguous NumPy arrays through its pipes. Results return to host memory after every call. For timing or device-resident training, use the native `hemax train` command. Install Python 3.12 and uv to run the comparison.
 
 ```sh
 uv venv --python 3.12 .venv-pjrt
