@@ -102,6 +102,30 @@ Keep the full trial horizon and schedule fixed. Use `stop_after` to interrupt it
 
 The default data counts upward from reserved starting tokens. [DeepSeek-V2-Lite](DEEPSEEK.md) uses packed token files and an extra next-token label per row. For ordinary byte inputs, set `training.model.vocab` to at least 256 and `trial.files` to a pair of paths in training, validation order. Supply at least `steps × batch × length` training bytes and `batch × length` held-out bytes. Rill prepares this prefix in memory, rejects exact overlapping rows and masks the last target of each row. Screen for near-duplicates separately. Use a larger held-out corpus to assess research quality.
 
+## Train on a real text corpus
+
+Rill includes pure-Blood tokenization (`tokenizer/`), corpus packing (`corpus/`), standard Hugging Face `LlamaForCausalLM` export and autoregressive text generation. No Python environment is required after obtaining a Hugging Face `tokenizer.json` and local text, JSONL, compressed JSONL (`.jsonl.zst`, `.jsonl.gz`) or Parquet (`.parquet`) files.
+
+```sh
+./rill/run prepare \
+  --tokenizer path/to/tokenizer.json \
+  --data path/to/corpus_dir \
+  --out data/packed \
+  --steps 200 --batch 16 --length 512 \
+  --text-field text --min-chars 100
+```
+
+`prepare` streams documents in deterministic file order, tokenizes chunks across worker threads, deduplicates exact documents across splits, rejects identical aligned training and validation rows, and writes NPY v1.0 `<u4` token shards with `<u8` cumulative document boundaries alongside `manifest.json`. Add `--shard-tokens N` for multi-shard output, or `--filter-field score --min-score 0.5` / `--filter-eq en` to filter JSONL and Parquet corpora (pruning Parquet row groups via column statistics).
+
+Point a recipe at `manifest.json` (or `trial.token_files`) and enable `training.model.shifted_labels: true` for full look-ahead labels, `trial.shuffle: true` for deterministic O(1)-RAM Feistel row shuffling, and `trial.pack_segments: true` for cross-document attention and label masking. To export standard Hugging Face `LlamaForCausalLM` weights, set `training.model.variants.qk_norm: false` and `embed_norm: false`, then set `export_hf` and `export_tokenizer`:
+
+```sh
+./rill/run train .pjrt recipe.json
+./rill/run generate .pjrt --weights out/hf --prompt "Once upon a time" --max-tokens 64 --temperature 0.7 --top-k 40
+```
+
+`generate` (and `generate-cuda`) loads either an exported Hugging Face directory (`--weights`, automatically reading `config.json` and `tokenizer.json`) or a Rill checkpoint (`--recipe`, `--checkpoint`, `--tokenizer`). Use `./rill/run tokenize path/to/tokenizer.json "sample text"` to inspect tokenization directly.
+
 ## Compare two training recipes
 
 ```sh
@@ -199,6 +223,6 @@ The step report includes `gradient_norm` before clipping and `clip_scale`, the f
 
 Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-To use Rill in a separate workspace, copy `core/`, `pjrt/`, `model/` and `rill/` and list `core`, `pjrt`, `model` and `rill` as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `hemax` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares all three dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
+To use Rill in a separate workspace, copy `core/`, `pjrt/`, `model/`, `tokenizer/`, `corpus/` and `rill/` and list them as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `hemax` namespace; `tokenizer/` exposes `tokenizer`; `corpus/` exposes `corpus`; the trainer uses `rill`. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
 
 Rill runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.
