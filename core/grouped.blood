@@ -21,7 +21,10 @@ priv fn argsort_text(id: u64, ids: Tensor, ty: str) -> str {
 pub enum GroupProduct { Project, Transpose, Outer }
 
 /// Apply output-first [groups, out, in] matrices to contiguous groups of rows.
-/// Supply sorted rank-one I32 indices in [0, groups). Groups may be empty.
+/// Supply sorted I32 indices in [0, groups). Groups may be empty. With an
+/// expert mesh, row and index tensors have an extra leading owner dimension.
+/// Each owner's sorted IDs are relative to its bank, with remote IDs outside
+/// the local range. Remote rows produce exact zeros.
 pub fn grouped_dot(rows: Tensor, bank: Tensor, ids: Tensor) -> Tensor needs { Trace } {
     assert rows.is_float() && rows.dtype() == bank.dtype()
     assert bank.rank() == 3 && bank.shape()[2] == rows.shape()[rows.last()]
@@ -178,7 +181,13 @@ priv fn group_loop(id: u64, op: GroupProduct, mode: str, a: Equation, b: Equatio
         s.push("      %grp_mask = stablehlo.broadcast_in_dim %grp_live, dims = [0] : (tensor<32xi1>) -> $mask\n")
         s.push("      %grp_zero_g = stablehlo.constant dense<0.0> : $y_ty\n")
         s.push("      %grp_g = stablehlo.select %grp_mask, %grp_tileG$id, %grp_zero_g : $mask, $y_ty\n")
-        s.push("      %grp_outer = stablehlo.dot_general %grp_g, %grp_tileX$id, contracting_dims = [0] x [0], $precision : ($y_ty, $x_ty) -> $product\n")
+        // A padded tile may contain a nonfinite row of the next expert.
+        // Select both inputs to keep zero times NaN out of this bank.
+        let keep = "tensor<32x${d}xi1>"
+        s.push("      %grp_keep = stablehlo.broadcast_in_dim %grp_live, dims = [0] : (tensor<32xi1>) -> $keep\n")
+        s.push("      %grp_zero_x = stablehlo.constant dense<0.0> : $x_ty\n")
+        s.push("      %grp_x = stablehlo.select %grp_keep, %grp_tileX$id, %grp_zero_x : $keep, $x_ty\n")
+        s.push("      %grp_outer = stablehlo.dot_general %grp_g, %grp_x, contracting_dims = [0] x [0], $precision : ($y_ty, $x_ty) -> $product\n")
         s.push("      %grp_delta = stablehlo.reshape %grp_outer : ($product) -> $tile\n")
         s.push("      %grp_prev = stablehlo.dynamic_slice %grp_dest, %grp_group, %grp_start, %grp_start, sizes = [1, $out, $d] : ($storage, tensor<i32>, tensor<i32>, tensor<i32>) -> $tile\n")
         s.push("      %grp_sum = stablehlo.add %grp_prev, %grp_delta : $tile\n")

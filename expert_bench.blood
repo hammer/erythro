@@ -206,5 +206,19 @@ priv fn check_expert_tiles(p: Pjrt, bf16: bool) needs { std.Unsafe, std.mem.Aren
             assert d * d <= 4e-10 * (1.0 + b[i] * b[i])
         }
     }
+    // Row 1 visits experts 2 and 4. It overlaps padded rows of experts 1
+    // and 3, which must keep their original gradients even if it is NaN.
+    let shape: Vec<u64> = [c.tokens, c.width]
+    let data = p.read_f32(get_buffer(feed, "x")?, shape)?
+    data[c.width] = std.f32.from_bits(0x7fc00000)
+    feed.insert("x", p.put_f32(shape, data)?)
+    let poisoned = p.execute(step, feed)?
+    let dims: Vec<u64> = [c.experts, c.hidden, c.width]
+    let pristine = p.read_f32(get_buffer(actual, "dg")?, dims)?
+    let result = p.read_f32(get_buffer(poisoned, "dg")?, dims)?
+    for i in 0..result.len() {
+        let expert = i / (c.hidden * c.width)
+        if expert != 2 && expert != 4 { assert result[i] == pristine[i] }
+    }
     p.keep(Map.new())?
 }
