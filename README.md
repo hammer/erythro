@@ -8,6 +8,8 @@ Erythro is an experimental array compiler written in [Blood](https://blood-lang.
 
 ## Train and resume a mixture of experts
 
+The [training guide](rill/README.md#follow-an-update) maps each stage of a run to its source. [Compare agent effort and execution separately](https://github.com/hammer/erythro/issues/11).
+
 [Rill](rill/README.md) is the training library in this workspace. It uses Erythro as its compiler and PJRT runtime. Start with a [small MoE recipe](rill/examples/moe.json) to inspect the graph, collect per-step metrics, save training routes and resume from a checkpoint.
 
 ## Choose the smallest experiment that answers your question
@@ -134,7 +136,7 @@ flowchart TD
 | --- | --- |
 | [Tracing](trace.blood) and [differentiation](autodiff.blood) | Tensor handles refer to equations in a scoped tape. Reverse mode sums contributions where values are reused. Forward mode transposes the pullback again. |
 | [Batching](program.blood), [layer scan](layer_scan.blood) and [update loop](scan.blood) | Map the same leading axis over operands, differentiate a uniform layer stack, or repeat an already differentiated optimizer step over batches. |
-| [Decoder](llama.blood) and [training](training.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
+| [Decoder](llama.blood) and [training](training.blood) with [AdamW](optimizer.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
 | [Lowering](stablehlo.blood), [sharding](sharding.blood), [Blood FFI](pjrt.blood), [Python PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
 | [Kernel calls](packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 

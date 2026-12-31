@@ -7,9 +7,13 @@ priv fn read_recipe(path: str) -> Recipe needs { std.sys.Fs } fails { std.json.B
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, StorageError } {
     let command = std.sys.Env.arg(0) ?? ""
-    if command == "plan" && std.sys.Env.arg(2) is .None {
+    if (command is "plan" | "resolve") && std.sys.Env.arg(2) is .None {
         let r = read_recipe(std.sys.Env.arg(1) ?? "{}")?
         check_recipe(r)?
+        if command == "resolve" {
+            std.sys.Stdio.write_out(std.json.encode(r))?
+            return
+        }
         let graph = provide { erythro.Trace.Local } { r.training.compile() }
         std.sys.Stdio.write_out(std.json.encode(inspect(r.training, r.trial.steps, graph)))?
         return
@@ -18,7 +22,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     let probe = command is "balance-probe" | "balance-probe-cuda"
     let gpu = command is "train-cuda" | "balance-probe-cuda"
     if (!probe && !(command is "train" | "train-cuda")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
-        std.sys.Stdio.eprintln("usage: run plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE]")
+        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE]")
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"

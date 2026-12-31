@@ -64,7 +64,9 @@ def check_resume(work, train):
     recipe = dict(
         training=traced, trial=trial, validate_every=2, routes="full", checkpoint="end"
     )
+    resolved = invoke(work, RILL, "resolve", json.dumps(recipe))
     plan = invoke(work, RILL, "plan", json.dumps(recipe))
+    np.testing.assert_equal(invoke(work, RILL, "plan", json.dumps(resolved)), plan)
     np.testing.assert_equal(plan["route_bytes_per_update"], 2 * 2 * 8 * 2 * 8)
     np.testing.assert_equal(plan["train_tokens"], 80)
     np.testing.assert_equal(plan["scored_targets_per_batch"], 14)
@@ -80,7 +82,17 @@ def check_resume(work, train):
     np.testing.assert_equal(rest["loss"], full["loss"])
     combined = first["steps"] + rest["steps"]
     np.testing.assert_equal([s["step"] for s in combined], [1, 2, 3, 4, 5])
-    for key in ("train_loss", "learning_rate", "gradient_norm", "validation"):
+    limit = resolved["training"]["optimizer"]["clip"]
+    for step in combined:
+        expected = min(1.0, limit / step["gradient_norm"])
+        np.testing.assert_allclose(step["clip_scale"], expected, rtol=2e-6)
+    for key in (
+        "train_loss",
+        "learning_rate",
+        "gradient_norm",
+        "clip_scale",
+        "validation",
+    ):
         np.testing.assert_equal(
             [s[key] for s in combined], [s[key] for s in full["steps"]]
         )

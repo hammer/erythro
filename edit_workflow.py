@@ -67,13 +67,18 @@ def trial(root, edit, iteration, engine, depth, rebuild):
 def benchmark(root, repeats):
     for path in [*ROOT.glob("*.blood"), *ROOT.glob("*.py")]:
         shutil.copyfile(path, root / path.name)
+    (root / "rill").mkdir()
+    for source in (ROOT / "rill").glob("*.blood"):
+        shutil.copyfile(source, root / "rill" / source.name)
     build(root)
     beta = "0.9"
     for i in range(repeats):
         for edit in ["depth", "optimizer"]:
             if edit == "optimizer":
                 new = "0.85" if i % 2 == 0 else "0.9"
-                change(root / "llama.blood", f"b1: f64 = {beta}", f"b1: f64 = {new}")
+                change(
+                    root / "optimizer.blood", f"b1: f64 = {beta}", f"b1: f64 = {new}"
+                )
                 change(root / "edit_step.py", f"beta1={beta})", f"beta1={new})")
                 beta = new
             engines = ["jax", "erythro"] if i % 2 == 0 else ["erythro", "jax"]

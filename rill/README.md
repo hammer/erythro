@@ -9,10 +9,13 @@ From the workspace root on Linux x86-64, install [Blood 0.0.28 and the PJRT buil
 ```sh
 blood check && blood test
 blood build rill.main --release -o rill/run
+./rill/run resolve rill/examples/moe.json
 ./rill/run plan rill/examples/moe.json
 ./build_native.sh .pjrt
 ./rill/run train .pjrt rill/examples/moe.json
 ```
+
+`resolve` validates and prints a complete recipe, including defaults. Save this JSON to repeat a run after defaults change. It contains any local paths in the input.
 
 `plan` traces a training graph without compiling it on a device. It counts actual master parameters, expert parameters, bytes for persistent parameters and optimizer state, and routing payload per step. Temporary buffers, activations, compiler memory and archive headers are extra. The graph fingerprint is for comparisons within a compiler build.
 
@@ -53,11 +56,26 @@ The [trace recipe](examples/trace.json) saves a checkpoint and four NumPy-compat
 
 The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. This auxiliary term leaves the decoder's sigmoid gating rule intact. Tracing requires unrolled layers, one microbatch and no rematerialization. Balance supports microbatches and requires unrolled layers without rematerialization. Use one seed for persistent artifacts.
 
+## Follow an update
+
+Start with the change you want to make. The modules below are in execution order. To inspect a definition with Blood, try `blood show Training.compile` from the workspace root. Add `--callers` to find its users.
+
+| Change | Source |
+|---|---|
+| Accepted inputs and experiment policy | [CLI](main.blood), [Recipe](recipe.blood), [validation](../contracts.blood) |
+| Dataset and initial conditions | [NativeTrial](../native_trial.blood), [example](examples/moe.json) |
+| Compiled programs and layout | [prepare](engine.blood), [Training.compile](../training.blood) |
+| Decoder layers and expert selection | [forward_pass and block](../llama.blood), [Variants](../variants.blood), [auxiliary loss](../balance.blood) |
+| Update graph and optimizer | [vanilla_step and adam_state](../optimizer.blood), [microbatch lowering](../scan.blood), [Hyperball](../hyperball.blood) |
+| Dispatch, reporting and recovery | [Engine.advance](engine.blood), [PJRT](../pjrt.blood), [checkpoints](checkpoint.blood) |
+
+The step report includes `gradient_norm` before clipping and `clip_scale`, the fraction of the gradient retained. A scale of 1 means no reduction. Both values are null when clipping is disabled. Check these alongside validation loss before changing learning rate.
+
 ## Library boundary
 
 - [Recipe](recipe.blood) validates the [training graph settings](../training.blood), [trial data](../native_trial.blood) and artifact policy. Unknown fields fail decoding.
 - [Engine](engine.blood) prepares a training graph and scorer. Call `rill.train(client, recipe)` for the complete loop. Call `rill.prepare`, `Engine.advance` and `Engine.evaluate` for an experiment with a custom outer loop. Dedicate one PJRT client to each active trainer. Advancing replaces the live buffers and releases prior temporaries.
-- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [Erythro](../llama.blood) owns the model, optimizer, automatic differentiation, graph transformations and PJRT binding.
+- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [Erythro](../llama.blood) owns the model, [optimizer](../optimizer.blood), automatic differentiation, graph transformations and PJRT binding.
 
 Timing fields are monotonic nanoseconds. The update timer includes synchronous dispatch and reading step metrics. It excludes writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 

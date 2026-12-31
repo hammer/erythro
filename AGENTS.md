@@ -10,4 +10,4 @@ Run `python verify.py` for CPU numerics and a short training run. Replay a faili
 
 For Python-free CPU trials, follow [PJRT.md](PJRT.md) and run `./erythro native-check .pjrt` before `./erythro native .pjrt`. For the optional JAX-free Python sweep, pass `--pjrt-plugin` to `verify.py`. See [MOE.md](MOE.md) for decoder recipes and [EXPERTS.md](EXPERTS.md) for the separate distributed block.
 
-For Rill training workflows, start in [rill/](rill/README.md). The nested package owns experiment orchestration. The root package owns the decoder, transformations and runtime. Run `blood build rill.main --release -o rill/run` after edits.
+For Rill training workflows, start with the [source map](rill/README.md#follow-an-update). The nested package owns experiment orchestration. The root package owns the decoder, transformations and runtime. Run `blood build rill.main --release -o rill/run` after edits.

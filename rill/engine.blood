@@ -14,6 +14,7 @@ pub struct Step {
     train_loss: f32
     learning_rate: f32
     gradient_norm: Option<f32> = .None
+    clip_scale: Option<f32> = .None
     validation: Option<f32> = .None
     update_ns: u64
 }
@@ -106,9 +107,15 @@ pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, toke
     let learning_rate = scalar(p, result, "lr")?
     let gradient_norm: Option<f32> = if result.lookup("grad_norm") is .Some(_) { .Some(scalar(p, result, "grad_norm")?) } else { .None }
     let update_ns = std.sys.Clock.now() - begin
+    // Reuse the scalar already read for reporting. No extra device transfer.
+    let clip_scale: Option<f32> = .None
+    if gradient_norm is .Some(norm) {
+        let limit = e.training.optimizer.clip
+        clip_scale = .Some(if norm > limit { limit / norm } else { 1.0 })
+    }
     if e.training.trace_routes { dump_routes(p, m, result, trace_path(routes, step))? }
     erythro.advance_state(p, mut state, result)?
-    Step { step, train_loss, learning_rate, gradient_norm, update_ns }
+    Step { step, train_loss, learning_rate, gradient_norm, clip_scale, update_ns }
 }
 
 pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
