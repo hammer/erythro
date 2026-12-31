@@ -14,7 +14,7 @@ import hyperball
 from host import jit
 
 
-def check(schedule, power, scan, seed):
+def check(mesh, schedule, power, scan, seed):
     steps = 12
     model = dataclasses.replace(
         belay.vanilla(),
@@ -33,7 +33,7 @@ def check(schedule, power, scan, seed):
         gpu_attention="reference",
     )
     config, settings = hyperball.recipe(steps, 16, 8, 16, schedule, power)
-    tx = config.build(steps)
+    tx = hyperball.reference(config, steps, mesh)
     policy = jmp.Policy(jnp.float32, jnp.float32, jnp.float32)
     state = jax.jit(
         lambda key: belay.train.initial_state(model, optimizer=tx, mp=policy, key=key)
@@ -102,7 +102,6 @@ def check(schedule, power, scan, seed):
 
 if __name__ == "__main__":
     mesh = belay.compact_grug_mesh(replica_axis_size=1)
-    hyperball.check_mesh(mesh)
     with jax.set_mesh(mesh):
-        check("linear", None, True, 17)
-        check("cosine", 2.0, False, 41)
+        check(mesh, "linear", None, True, 17)
+        check(mesh, "cosine", 2.0, False, 41)

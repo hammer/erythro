@@ -470,8 +470,6 @@ def dense_recipe(options, mesh):
     """Build the matched Grug and Blood specifications for one dense candidate."""
     base = vanilla()
     if options.optimizer == "muonh":
-        if not options.compile_only:
-            hyperball.check_mesh(mesh)
         optimizer_config, settings = hyperball.recipe(
             STEPS,
             BATCH,
@@ -589,6 +587,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
 
     if options.optimizer == "muonh":
         experiment["optimizer_config"] = config["optimizer"]
+        experiment["replicated_grug_stacks"] = mesh.size == 1
     report(**experiment)
     if options.compile_only:
         compile_erythro(config, runtime, mesh, options.attention)
@@ -600,7 +599,11 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     start = perf_counter()
     dtype = jnp.float32 if options.compute == "fp32" else jnp.bfloat16
     mp = jmp.Policy(jnp.float32, dtype, dtype)
-    optimizer = optimizer_config.build(STEPS)
+    optimizer = (
+        hyperball.reference(optimizer_config, STEPS, mesh)
+        if options.optimizer == "muonh"
+        else optimizer_config.build(STEPS)
+    )
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
     if reuse is None:
         initialize = jax.jit(

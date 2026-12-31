@@ -27,6 +27,7 @@ All layers use global attention. The defaults retain the vanilla model. Each arc
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
 .venv/bin/python check_hyperball.py
+JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_hyperball.py
 .venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 \
   --optimizer muonh --scan-layers --replay
 .venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute bf16 \
@@ -40,6 +41,6 @@ AdamW stays the default. `--optimizer muonh` applies the [pinned Grug heuristic]
 - Adam updates embeddings, norm gains, convolution taps and attention output gates. The gates also receive annealed weight decay.
 - The learning rates decay linearly by default. `--muonh-schedule cosine` switches both schedules to cosine. A positive `--muonh-decay-power` overrides the decay of MuonH and AdamH only.
 
-[The independent optimizer test](check_hyperball.py) supplies the same gradients to both implementations for 12 updates per schedule. It checks first and second moments, both learning rates, projected norms and weight errors. Erythro uses ordinary batched matrix operations. Grug can bucket and redistribute matrices across devices. The single-device reference currently raises a JAX sharding error in [the stacked contraction](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/grugmuon_stacked.py#L325), so use multiple devices for paired runs.
+[The independent optimizer test](check_hyperball.py) supplies the same gradients to both implementations for 12 updates per schedule. It checks first and second moments, both learning rates, projected norms and weight errors. Erythro uses ordinary batched matrix operations. Grug can bucket and redistribute matrices across devices. On one device Grug's [local matrix contraction](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/grugmuon_stacked.py#L325) rejects its own size-one partition annotations. The driver marks matrix stacks as replicated for that optimizer call, restores their original layout and reports `replicated_grug_stacks`. With multiple devices the driver calls Grug unchanged.
 
 Treat these as numerical tests. Synthetic batches and logical CPU devices cannot establish which candidate wins on held-out data or a GPU time budget.

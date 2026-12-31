@@ -2,15 +2,38 @@
 
 import dataclasses
 
+import jax
+import optax
 from experiments.grug.fast_track.heuristic import MoeHeuristic
 
 
-def check_mesh(mesh):
-    if mesh.size == 1:
-        raise ValueError(
-            "The pinned Grug MuonH reference needs multiple devices for its "
-            "stacked contractions. On CPU set JAX_NUM_CPU_DEVICES=8."
+def reference(config, steps, mesh):
+    """Use replicated matrix stacks on one device to avoid ambiguous contractions.
+
+    Grug's local Newton-Schulz contracts two explicitly sharded axes, even on
+    one device. Remove those size-one annotations for the optimizer call and
+    restore the original state layout. The multi-device reference is unchanged.
+    """
+    tx = config.build(steps)
+    if mesh.size > 1:
+        return tx
+
+    def replicate(x):
+        return (
+            jax.sharding.reshard(x, jax.sharding.PartitionSpec()) if x.ndim == 3 else x
         )
+
+    def restore(x, previous):
+        return (
+            jax.sharding.reshard(x, jax.typeof(previous).sharding) if x.ndim == 3 else x
+        )
+
+    def update(grads, state, params):
+        inputs = jax.tree.map(replicate, (grads, state, params))
+        delta, next_state = tx.update(*inputs)
+        return jax.tree.map(restore, (delta, next_state), (params, state))
+
+    return optax.GradientTransformation(tx.init, update)
 
 
 def recipe(steps, batch, length, width, schedule, power):

@@ -109,7 +109,11 @@ def run_candidate(engine, options, mesh, data):
     m, config, optimizer_config = belay.dense_recipe(options, mesh)
     dtype = jnp.bfloat16 if options.compute == "bf16" else jnp.float32
     mp = jmp.Policy(jnp.float32, dtype, dtype)
-    opt = optimizer_config.build(belay.STEPS)
+    opt = (
+        belay.hyperball.reference(optimizer_config, belay.STEPS, mesh)
+        if options.optimizer == "muonh"
+        else optimizer_config.build(belay.STEPS)
+    )
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
     state = jax.jit(
         lambda k: belay.train.initial_state(m, optimizer=opt, mp=mp, key=k)
