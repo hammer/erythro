@@ -19,6 +19,20 @@ MOMENTS = (
 )
 
 
+def transfer(value, destination):
+    marker = stablehlo.CustomCallOp(
+        [value.type],
+        [value],
+        "annotate_device_placement",
+        backend_config=ir.StringAttr.get(""),
+        has_side_effect=True,
+    )
+    marker.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+        {"_xla_buffer_placement": ir.StringAttr.get(destination)}
+    )
+    return marker
+
+
 def offloaded(spec, runtime):
     """Preserve donation and mark matching input and result buffers as pinned."""
     if spec["mesh"]:
@@ -43,20 +57,15 @@ def offloaded(spec, runtime):
                 }
             )
             outputs[j] = ir.DictAttr.get({"mhlo.memory_kind": kind})
-            # Mark the transfer at the use where the value leaves the update.
+            # Materialize the host operand on device before arithmetic. Otherwise
+            # XLA can propagate host placement into other optimizer outputs.
+            block = main.body.blocks[0]
+            with ir.InsertionPoint.at_block_begin(block):
+                arg = block.arguments[i]
+                move = transfer(arg, "device")
+                arg.replace_all_uses_except(move.result, move.operation)
             with ir.InsertionPoint(ret):
-                value = ret.operands[j]
-                transfer = stablehlo.CustomCallOp(
-                    [value.type],
-                    [value],
-                    "annotate_device_placement",
-                    backend_config=ir.StringAttr.get(""),
-                    has_side_effect=True,
-                )
-                transfer.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
-                    {"_xla_buffer_placement": kind}
-                )
-                ret.operands[j] = transfer.result
+                ret.operands[j] = transfer(ret.operands[j], "pinned_host").result
         main.attributes["arg_attrs"] = ir.ArrayAttr.get(inputs)
         main.attributes["res_attrs"] = ir.ArrayAttr.get(outputs)
         if not module.operation.verify():

@@ -28,3 +28,14 @@ let grads = vjp(y, input("cot", y.shape(), .BF16), [x, w])
 Use `x.mx_blocks(axis)` for finite inputs with the selected axis divisible by 32. Each group uses the smallest normal power-of-two scale that fits its peak in 448, with scale 1 for all-zero groups. The returned `values` and `scales` tensors are storage formats. `decode()` produces FP32. `pack_rows()` appends exponent bytes to each row of value bytes.
 
 For weights stored as `[experts, K, N]`, `w.mx_blocks(1).blocked_scales()` lays out the scale bytes in 512-byte atoms without changing the stored weight order. For a two-dimensional activation matrix, `x.mx_blocks(1).padded_scales(offsets)` places each expert at a tile boundary. Supply monotone I32 offsets starting at zero and ending at the number of live rows. Equal neighboring offsets represent empty experts. The layout follows [Grug's QuACK adapter](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/lib/levanter/src/levanter/grug/_moe/quack_mxfp8.py). The checks here do not execute a QuACK kernel.
+
+## Check optimizer offload separately
+
+[The memory placement check](check_offload.py) moves two Adam moment buffers of a small dense down projection to pinned host memory. It brings the values onto the device before the update and returns the new moments to the host. This tests transfer boundaries and donation independently of low-precision matrix products.
+
+```sh
+JAX_PLATFORMS=cpu .venv/bin/python check_offload.py
+XLA_FLAGS="--xla_gpu_enable_host_memory_offloading=true" JAX_PLATFORMS=cuda,cpu .venv/bin/python check_offload.py
+```
+
+The check compares every result against an otherwise identical resident program for three steps. Inspect both host and device arguments, outputs, aliases and temporary bytes. Moving persistent state to the host can increase the temporary allocation. Measure total device memory and synchronized step time on a realistic workload before adopting the layout. Full expert-state offload and split backward remain open in [issue #8](https://github.com/hammer/erythro/issues/8).
