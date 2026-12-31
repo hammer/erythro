@@ -1,0 +1,106 @@
+namespace erythro
+
+/// One independently compiled range of the DeepSeek stack, [first, last).
+/// The first stage owns the embedding. The last owns the norm and output head.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Stage {
+    first: u64
+    last: u64
+    mode: str = "forward"
+    observe: bool = false
+    routes: bool = false
+}
+
+/// Balance contiguous layers, assigning extra layers to lower-numbered stages.
+/// 27 layers on 4 pipeline stages yield 7, 7, 7, 6.
+pub fn stage_range(layers: u64, stages: u64, index: u64) -> Stage {
+    assert stages > 0 && stages <= layers && index < stages
+    let base = layers / stages
+    let extra = layers % stages
+    let first = base * index + std.num.min(index, extra)
+    let last = first + base + if index < extra { 1u64 } else { 0u64 }
+    Stage { first, last }
+}
+
+pub fn Stage.validation_error(s: Stage, c: Training) -> Option<str> {
+    if c.validation_error() is .Some(reason) { return .Some(reason.clone()) }
+    if c.model.deepseek is .None { return .Some("stage requires a DeepSeek model") }
+    if s.first >= s.last || s.last > c.model.layers {
+        return .Some("expected 0 <= first < last <= model.layers")
+    }
+    if !(s.mode is "forward" | "backward" | "score") {
+        return .Some("expected stage mode forward, backward or score")
+    }
+    if c.linked_embedding || !c.kernels.is_empty() || c.remat_layers {
+        return .Some("stage uses built-in kernels and recomputes the forward pass on backward")
+    }
+    if !c.axes.is_empty() { return .Some("stage expects a local model batch without automatic data partitioning") }
+    .None
+}
+
+/// Recompute one local microbatch. For a nonterminal stage, differentiate
+/// <hidden,dy> plus this stage's balance terms. The incoming cotangent already
+/// includes every downstream balance term. Average across microbatches once
+/// after collecting these gradients, before clipping and optimizer updates.
+pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
+    assert s.validation_error(c) is .None
+    let m = c.model.clone()
+    m.batch /= c.microbatches
+    let initial = s.first == 0
+    let terminal = s.last == m.layers
+    let reverse = s.mode == "backward"
+    let compute: DType = if c.compute == "bf16" { .BF16 } else { .F32 }
+    let backward: DType = if c.head_backward == "compute" { compute } else { .F32 }
+    let config = Vanilla {
+        mult: scalar(1.0), backward, scan: false, remat: false,
+        linked: false, linked_loss: false, linked_embedding: false,
+        audit: s.observe, trace_routes: s.observe || s.routes,
+        balance: if s.mode == "score" { 0.0 } else { c.balance }
+    }
+    let bank = Parameters { recipe: .Vanilla(config), compute, scores: compute, names: [], values: [] }
+    let shape: Vec<u64> = [m.batch, m.length]
+    let position = iota(shape, 1)
+    let segments = position.fill(0.0)
+    let allowed = causal_mask(segments, 0)
+    let data = if initial || terminal { input("tokens", [m.batch, m.input_length()], .I32) } else { position }
+    let incoming = if initial {
+        embed_tokens(mut bank, m, data.slice(1, 0, m.length, 1))
+    } else {
+        input("hidden", [m.batch, m.length, m.width], compute)
+    }
+    let x = incoming
+    for layer in s.first..s.last {
+        x = block(m, mut bank, layer, x, allowed, position, segments)
+    }
+    let outputs: Vec<Output> = []
+    let objective = scalar(0.0)
+    if terminal {
+        let weights = scalar(1.0).expand(shape, [])
+        let (logits, loss) = head_loss(m, mut bank, x, data, data.slice(1, 0, m.length, 1), weights, 0.0)
+        if s.observe && logits is .Some(y) { outputs.push(y.named("logits")) }
+        objective = loss
+        outputs.push(objective.named("loss"))
+    } else if reverse {
+        let dy = input("dy", x.shape(), compute)
+        objective = x.cast(.F32).mul(dy.cast(.F32)).total()
+    } else {
+        outputs.push(x.named("hidden"))
+    }
+    for out in bank.trace_outputs { outputs.push(out.clone()) }
+    if reverse {
+        for term in bank.balance_terms { objective = objective.add(term) }
+        let params = bank.values.clone()
+        if !initial { params.push(incoming) }
+        let grads = grad(objective, params)
+        if !initial { outputs.push(grads[bank.names.len()].named("dx")) }
+        for i in 0..bank.names.len() { outputs.push(grads[i].named("grad/${bank.names[i]}")) }
+    }
+    let p = freeze(outputs)
+    p.precision = c.precision.clone()
+    p
+}
+
+pub fn Stage.compile(s: Stage, c: Training) -> Artifact needs { Trace } {
+    s.program(c).lower()
+}

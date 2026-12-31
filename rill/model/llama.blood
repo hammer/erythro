@@ -305,26 +305,10 @@ priv struct Forward {
     weights: Tensor
 }
 
-priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Forward needs { Trace } {
-    if recipe is .Llama { assert c.variants == Variants {} }
-    let shape: Vec<u64> = [c.batch, c.length]
-    let data = input("tokens", [c.batch, c.input_length()], .I32)
-    let tokens = data.slice(1, 0, c.length, 1)
-    // A causal-only graph has no segment input. Passing a packed batch to it
-    // fails the port check instead of silently allowing cross-document reads.
-    let cudnn = match recipe { .Vanilla(config) => config.cudnn, .Llama => false }
-    let segments = if cudnn { tokens.fill(0.0) } else { input("segments", shape, .I32) }
-    let scores = input("weights", shape, .F32)
-    let weights = if recipe is .Llama { packed_weights(scores, segments) } else { scores }
-    let linked = match recipe { .Vanilla(config) => config.linked, .Llama => false }
-    let scan = match recipe { .Vanilla(config) => config.scan, .Llama => false }
-    let allowed = if linked || cudnn { segments } else { causal_mask(segments, 0) }
-    let pos = iota(shape, 1)
-    let compute: DType = if precision is .Full { .F32 } else { .BF16 }
-    let scores: DType = if precision is .Mixed { .BF16 } else { .F32 }
-    let bank = Parameters { recipe, compute, scores, names: [], values: [] }
+priv fn embed_tokens(mut bank: Parameters, c: Llama, tokens: Tensor) -> Tensor needs { Trace } {
+    let recipe = bank.recipe
     let embeddings = bank.weight("model.embed_tokens", [c.vocab, c.width])
-    let x = if recipe is .Llama {
+    if recipe is .Llama {
         embeddings.rows(tokens)
     } else {
         let local = match recipe { .Vanilla(config) => config.linked_embedding, .Llama => false }
@@ -340,26 +324,11 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
             bank.norm(hidden, gain)
         }
     }
-    if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
-    if c.variants.attn_res_blocks > 0 { x = bank.start_history(c, x) }
-    let forward: Option<LayerForward> = .None
-    if scan {
-        let start = bank.values.len()
-        bank.depth = c.layers
-        let carry = bind(.LoopValue, x.shape(), x.dtype())
-        let result = block(c, mut bank, 0, carry, allowed, pos, segments)
-        let output = bind(.LoopValue, x.shape(), x.dtype())
-        forward = .Some(LayerForward { depth: c.layers, start, initial: x, carry, result, output })
-        x = output
-        bank.depth = 0
-    } else {
-        let remat = match recipe { .Vanilla(config) => config.remat, .Llama => false }
-        for i in 0..c.layers {
-            let boundary = checkpoint()
-            x = block(c, mut bank, i, x, allowed, pos, segments)
-            if remat { x = boundary.finish(x, []) }
-        }
-    }
+}
+
+priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, tokens: Tensor, weights: Tensor, z_loss: f32) -> (Option<Tensor>, Tensor) needs { Trace } {
+    let recipe = bank.recipe
+    let compute = bank.compute
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])
     let final = if c.deepseek is .Some(_) { rms_norm(x, final_gain, 1.0e-6) } else { bank.norm(x, final_gain) }
@@ -381,6 +350,50 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
         let labels = if c.deepseek is .Some(_) { data.slice(1, 1, c.length + 1, 1) } else { next_position(tokens) }
         cross_entropy(scores, labels, weights, z_loss)
     }
+    (logits, loss)
+}
+
+priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Forward needs { Trace } {
+    if recipe is .Llama { assert c.variants == Variants {} }
+    let shape: Vec<u64> = [c.batch, c.length]
+    let data = input("tokens", [c.batch, c.input_length()], .I32)
+    let tokens = data.slice(1, 0, c.length, 1)
+    // A causal-only graph has no segment input. Passing a packed batch to it
+    // fails the port check instead of silently allowing cross-document reads.
+    let cudnn = match recipe { .Vanilla(config) => config.cudnn, .Llama => false }
+    let segments = if cudnn { tokens.fill(0.0) } else { input("segments", shape, .I32) }
+    let scores = input("weights", shape, .F32)
+    let weights = if recipe is .Llama { packed_weights(scores, segments) } else { scores }
+    let linked = match recipe { .Vanilla(config) => config.linked, .Llama => false }
+    let scan = match recipe { .Vanilla(config) => config.scan, .Llama => false }
+    let allowed = if linked || cudnn { segments } else { causal_mask(segments, 0) }
+    let pos = iota(shape, 1)
+    let compute: DType = if precision is .Full { .F32 } else { .BF16 }
+    let scores: DType = if precision is .Mixed { .BF16 } else { .F32 }
+    let bank = Parameters { recipe, compute, scores, names: [], values: [] }
+    let x = embed_tokens(mut bank, c, tokens)
+    if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
+    if c.variants.attn_res_blocks > 0 { x = bank.start_history(c, x) }
+    let forward: Option<LayerForward> = .None
+    if scan {
+        let start = bank.values.len()
+        bank.depth = c.layers
+        let carry = bind(.LoopValue, x.shape(), x.dtype())
+        let result = block(c, mut bank, 0, carry, allowed, pos, segments)
+        let output = bind(.LoopValue, x.shape(), x.dtype())
+        forward = .Some(LayerForward { depth: c.layers, start, initial: x, carry, result, output })
+        x = output
+        bank.depth = 0
+    } else {
+        let remat = match recipe { .Vanilla(config) => config.remat, .Llama => false }
+        for i in 0..c.layers {
+            let boundary = checkpoint()
+            x = block(c, mut bank, i, x, allowed, pos, segments)
+            if remat { x = boundary.finish(x, []) }
+        }
+    }
+    let (logits, aggregate) = head_loss(c, mut bank, x, data, tokens, weights, z_loss)
+    let loss = aggregate
     for term in bank.balance_terms {
         // PithTrain injects the balance gradient but logs cross-entropy alone.
         loss = loss.add(if c.deepseek is .Some(_) { term.sub(term.stop()) } else { term })

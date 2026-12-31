@@ -1,0 +1,12 @@
+namespace erythro
+
+/// Emit one independently callable pipeline stage with explicit derivative ports.
+priv fn stage_main() needs { Trace, std.sys.Env, std.sys.Stdio } fails { Usage, std.json.Bad, std.sys.IoError } {
+    let config = checked_training()?
+    let stage = std.json.decode<Stage>(std.sys.Env.arg(2) ?? "{}")?
+    if stage.validation_error(config) is .Some(reason) {
+        std.sys.Stdio.eprintln(reason)
+        fail Usage.InvalidTraining
+    }
+    std.sys.Stdio.write_out(std.json.encode(stage.compile(config)))?
+}

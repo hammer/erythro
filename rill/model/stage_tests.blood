@@ -1,0 +1,43 @@
+namespace erythro
+
+priv fn port_shapes(ports: Vec<Port>) -> Map<str, Vec<u64>> {
+    let shapes: Map<str, Vec<u64>> = Map.new()
+    for port in ports { shapes.insert(port.name.clone(), port.shape.clone()) }
+    shapes
+}
+
+test "each stage owns a contiguous set of absolute layer IDs and only the required boundary tensors" {
+    let c = tiny_deepseek()
+    c.model.layers = 4
+    c.microbatches = 2
+    let stage = stage_range(27, 4, 3)
+    assert stage.first == 21 && stage.last == 27
+    let middle = Stage { first: 1, last: 3, mode: "backward" }
+    let a = provide { Trace.Local } { middle.compile(c) }
+    let inputs = port_shapes(a.inputs)
+    let outputs = port_shapes(a.outputs)
+    assert inputs.lookup("hidden") == .Some([1, 4, 16])
+    assert inputs.lookup("dy") == .Some([1, 4, 16])
+    assert inputs.lookup("tokens") is .None
+    assert inputs.lookup("model.layers.0.input_layernorm.weight") is .None
+    assert inputs.lookup("model.layers.3.input_layernorm.weight") is .None
+    assert outputs.lookup("dx") == .Some([1, 4, 16])
+    assert outputs.lookup("grad/model.layers.1.mlp.gate.weight") == .Some([8, 16])
+    assert outputs.lookup("grad/model.layers.2.mlp.experts.up_proj.weight") == .Some([8, 24, 16])
+    assert outputs.lookup("loss") is .None
+    assert outputs.lookup("hidden") is .None
+}
+
+test "terminal score and route-only forward avoid vocabulary-size diagnostics" {
+    let c = tiny_deepseek()
+    let last = Stage { first: 1, last: 2, mode: "score" }
+    let a = provide { Trace.Local } { last.compile(c) }
+    assert a.outputs.len() == 1 && a.outputs[0].name == "loss"
+    last.mode = "forward"
+    last.routes = true
+    let traced = provide { Trace.Local } { last.compile(c) }
+    let outputs = port_shapes(traced.outputs)
+    assert outputs.len() == 3 && outputs.lookup("loss") == .Some([])
+    assert outputs.lookup("model.layers.1.mlp.gates") == .Some([2, 4, 6])
+    assert outputs.lookup("model.layers.1.mlp.routes") == .Some([2, 4, 6])
+}
