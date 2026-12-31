@@ -20,7 +20,7 @@ pub fn recurrence(carry: Tensor, result: Tensor) -> Recurrence needs { Trace } {
     for i in 0..p.equations.len() {
         let eq = p.equations[i]
         // Separate forward and reverse functions must be self-contained.
-        assert !(eq.op is .Custom(_, _, _, _) | .Objective(_, _, _, _) | .Packed(_, _, _, _) | .LoopValue)
+        assert !(eq.op is .Custom(_, _, _, _) | .Objective(_, _, _, _) | .Packed(_, _, _, _, _) | .LoopValue)
         if eq.op is .Input(name) {
             assert name != "cot"
             let x = Tensor { id: i }

@@ -10,8 +10,34 @@ from levanter.grug.attention import (
 )
 
 import belay
+from check_attention import dense
 from check_variants import check
 from windows import BoundedMask
+
+
+def check_pullback(ids, window, pinned, bounded):
+    rng = np.random.default_rng(83)
+    feed = {"segments": ids}
+    for key, heads in (("q", 2), ("k", 1), ("v", 1), ("cot", 2)):
+        feed[key] = rng.standard_normal((*ids.shape, heads, 4), dtype=np.float32)
+    expected = dense(feed, window)
+
+    def outputs(mask):
+        def forward(q, k, v):
+            return reference_attention(q, k, v, mask, logits_dtype=jnp.float32)
+
+        y, backward = jax.vjp(forward, *(jnp.asarray(feed[k]) for k in ("q", "k", "v")))
+        dq, dk, dv = backward(jnp.asarray(feed["cot"]))
+        return dict(y=y, dq=dq, dk=dk, dv=dv)
+
+    original = outputs(pinned)
+    actual = outputs(bounded)
+    for key, target in expected.items():
+        error = float(np.max(np.abs(original[key] - target)))
+        print("unmodified scanned mask", key, "maximum error", error, flush=True)
+        np.testing.assert_allclose(
+            actual[key], target, atol=1e-6, rtol=1e-5, err_msg=key
+        )
 
 
 def check_bounds():
@@ -38,6 +64,8 @@ def check_bounds():
         bounded = BoundedMask(
             is_causal=True, segment_ids=causal.segment_ids, fa4_bounds=bounds
         )
+        if window == 2:
+            check_pullback(ids, window, pinned, bounded)
         expected = np.empty((batch, length))
         for b, row in enumerate(ids):
             for t in range(length):

@@ -140,7 +140,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             let rq = grug_qk(q, pos, edits, edits.mla_q_norm).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
             let rk = grug_qk(k, pos, edits, edits.mla_k_norm)
             if config.linked {
-                packed_attention(rq, rk, v, allowed)
+                packed_attention(rq, rk, v, allowed, if local { edits.sliding_window } else { 0 })
             } else {
                 let mask = if local { causal_mask(segments, edits.sliding_window) } else { allowed }
                 attention(rq, align_heads(rk, c.heads), align_heads(v, c.heads), mask, .F32)

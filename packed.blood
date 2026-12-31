@@ -2,25 +2,35 @@ namespace erythro
 
 /// A first-order call boundary. The host links both functions from Grug
 /// before compilation, keeping the specialized kernels in the same module.
-priv fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+priv fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor, window: u64) -> Tensor needs { Trace } {
     assert q.rank() == 4 && k.rank() == 4 && k.shape() == v.shape()
     assert q.dtype() == k.dtype() && k.dtype() == v.dtype() && q.is_float()
     let s = q.shape()
     let t = k.shape()
     assert s[0] == t[0] && s[1] == t[1] && s[2] % t[2] == 0 && s[3] == t[3]
     assert segments.shape() == [s[0], s[1]] && segments.dtype() == .I32
-    bind(.Packed(q, k, v, segments), s, q.dtype())
+    bind(.Packed(q, k, v, segments, window), s, q.dtype())
+}
+
+priv fn packed_symbol(window: u64) -> str {
+    if window == 0 { "packed" } else { "packed_window_$window" }
 }
 
 priv fn packed_declarations(p: Program, types: Vec<str>) -> str {
+    let seen: Vec<u64> = []
+    let declarations = ""
     for eq in p.equations {
-        if eq.op is .Packed(q, k, v, seg) {
+        if eq.op is .Packed(q, k, v, seg, window) {
+            if seen.contains(window) { continue }
+            seen.push(window)
+            let symbol = packed_symbol(window)
             let args = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
             let params = "$args, ${types[seg.id]}"
-            return "  func.func private @packed($params) -> ${types[q.id]}\n  func.func private @packed_vjp($params, ${types[q.id]}) -> ($args)\n"
+            declarations.push("  func.func private @$symbol($params) -> ${types[q.id]}\n")
+            declarations.push("  func.func private @${symbol}_vjp($params, ${types[q.id]}) -> ($args)\n")
         }
     }
-    ""
+    declarations
 }
 
 priv fn embedding_vjp_probe(c: Training) -> Artifact needs { Trace } {
@@ -59,9 +69,9 @@ priv fn packed_probe(c: Training) -> Artifact needs { Trace } {
     let seg = input("segments", [m.batch, m.length], .I32)
     let cot = input("cot", q.shape(), d)
     let y = if c.linked_attention {
-        packed_attention(q, k, v, seg)
+        packed_attention(q, k, v, seg, m.variants.sliding_window)
     } else {
-        attention(q, align_heads(k, m.heads), align_heads(v, m.heads), causal_mask(seg, 0), .F32)
+        attention(q, align_heads(k, m.heads), align_heads(v, m.heads), causal_mask(seg, m.variants.sliding_window), .F32)
     }
     let g = vjp(y, cot, [q, k, v])
     let p = freeze([y.named("y"), g[0].named("dq"), g[1].named("dk"), g[2].named("dv")])

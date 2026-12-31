@@ -23,9 +23,9 @@ from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from host import bytecode
 
 
-def attention_functions(backend):
+def attention_functions(backend, window=None):
     def forward(q, k, v, segments):
-        mask = AttentionMask.causal().with_segment_ids(segments)
+        mask = AttentionMask.causal(sliding_window=window).with_segment_ids(segments)
         if backend == "gpu_fa4_cute":
             return gpu_fa4_cute_attention(q, k, v, mask)
         if backend == "reference":
@@ -63,8 +63,8 @@ def merge_kernel(module, name, lowered):
 
 
 @lru_cache(maxsize=4)
-def _attention_pair(backend):
-    return tuple(map(jax.jit, attention_functions(backend)))
+def _attention_pair(backend, window):
+    return tuple(map(jax.jit, attention_functions(backend, window)))
 
 
 @lru_cache(maxsize=8)
@@ -122,10 +122,6 @@ def link_kernels(spec, config, backend, mesh):
         (batch, length), jnp.int32, sharding=NamedSharding(mesh, P("data", None))
     )
     kernels = {}
-    if config.get("linked_attention"):
-        forward, backward = _attention_pair(backend)
-        kernels["packed"] = forward.lower(q, k, k, seg)
-        kernels["packed_vjp"] = backward.lower(q, k, k, seg, q)
     if config.get("linked_embedding"):
         cot = jax.ShapeDtypeStruct(
             (batch, length, shape["width"]),
@@ -153,6 +149,21 @@ def link_kernels(spec, config, backend, mesh):
         ).lower(x, w, seg, scores)
     with mlir.make_ir_context(), ir.Location.unknown():
         module = ir.Module.parse(spec["mlir"])
+        if config.get("linked_attention"):
+            symbols = ir.SymbolTable(module.operation)
+            window = shape.get("variants", {}).get("sliding_window")
+            candidates = {"packed": None}
+            if window:
+                candidates[f"packed_window_{window}"] = window
+            if not any(name in symbols for name in candidates):
+                raise ValueError(
+                    "missing attention declaration for the requested window"
+                )
+            for name, size in candidates.items():
+                if name in symbols:
+                    forward, backward = _attention_pair(backend, size)
+                    kernels[name] = forward.lower(q, k, k, seg)
+                    kernels[name + "_vjp"] = backward.lower(q, k, k, seg, q)
         for name, lowered in kernels.items():
             merge_kernel(module, name, lowered)
         if not module.operation.verify():

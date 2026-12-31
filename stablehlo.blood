@@ -72,12 +72,14 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
             return s
         }
-        .Packed(q, k, v, seg) => {
-            return "%v$id = func.call @packed(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
+        .Packed(q, k, v, seg, window) => {
+            let symbol = packed_symbol(window)
+            return "%v$id = func.call @$symbol(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
         }
-        .PackedGrad(q, k, v, seg, g) => {
+        .PackedGrad(q, k, v, seg, g, window) => {
+            let symbol = packed_symbol(window)
             let signature = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
-            let s = "%partial$id:3 = func.call @packed_vjp(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}, %v${g.id}) : ($signature, ${types[seg.id]}, ${types[g.id]}) -> ($signature)\n"
+            let s = "%partial$id:3 = func.call @${symbol}_vjp(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}, %v${g.id}) : ($signature, ${types[seg.id]}, ${types[g.id]}) -> ($signature)\n"
             s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
             return s
         }

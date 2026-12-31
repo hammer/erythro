@@ -13,7 +13,7 @@ from host import Runtime, emit, load_module
 from packed import link_kernels
 
 
-def dense(feed):
+def dense(feed, window=None):
     """Independent FP32 causal softmax and analytic pullback, per example."""
     s = feed["segments"]
     q, k, v, cot = [
@@ -25,6 +25,8 @@ def dense(feed):
     key = np.repeat(k, groups, axis=1)
     value = np.repeat(v, groups, axis=1)
     mask = np.tril(s[:, :, None] == s[:, None, :])[:, None]
+    if window:
+        mask = np.triu(mask, 1 - window)
     scores = np.where(mask, (q * scale) @ key.swapaxes(-1, -2), -np.inf)
     numer = np.exp(scores - scores.max(-1, keepdims=True))
     weights = numer / numer.sum(-1, keepdims=True)
@@ -55,13 +57,15 @@ def score_shapes(executable, length):
     return sorted(shapes)
 
 
-def probe(mesh, backend, length):
+def probe(mesh, backend, length, window=None):
     gpu = backend == "gpu_fa4_cute"
     if gpu != (jax.default_backend() == "gpu"):
         raise ValueError("select the reference on CPU or gpu_fa4_cute on GPU")
     batch = 2 * mesh.size
     width = 128 if gpu else 8
     shape = dict(batch=batch, length=length, heads=4, kv_heads=2, width=4 * width)
+    if window:
+        shape["variants"] = dict(sliding_window=window)
     config = dict(model=shape, compute="bf16" if gpu else "fp32")
     if mesh.size > 1:
         config["axes"] = [dict(name=k, size=v) for k, v in mesh.shape.items()]
@@ -81,7 +85,7 @@ def probe(mesh, backend, length):
         )
         x[:, 3] = x[:, 2]
         feed[key] = x
-    reference = dense(feed)
+    reference = dense(feed, window)
     for linked in [False, True]:
         config["linked_attention"] = linked
         spec = json.loads(emit("packed", json.dumps(config)))
@@ -94,7 +98,12 @@ def probe(mesh, backend, length):
         for name, expected in reference.items():
             value = outputs[name].astype(np.float32)
             diff = abs(value - expected)
-            relative = float(np.linalg.norm(diff) / np.linalg.norm(expected))
+            norm = np.linalg.norm(expected)
+            relative = (
+                float(np.linalg.norm(diff) / norm)
+                if norm
+                else float(np.linalg.norm(diff))
+            )
             errors[name] = dict(
                 max_abs=float(diff.max()),
                 mean_abs=float(diff.mean()),
@@ -126,10 +135,13 @@ if __name__ == "__main__":
         "--backend", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     parser.add_argument("--length", type=int, default=256)
+    parser.add_argument("--sliding-window", type=int)
     args = parser.parse_args()
+    if args.sliding_window is not None and args.sliding_window < 1:
+        parser.error("window must be positive")
     if not 16 <= args.length <= 512 or args.length == 128:
         parser.error(
             "choose 16–512 positions, distinct from the GPU head dimension 128"
         )
     with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):
-        probe(mesh, args.backend, args.length)
+        probe(mesh, args.backend, args.length, args.sliding_window)

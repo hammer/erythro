@@ -93,8 +93,8 @@ def validate(parser, options):
         options.local_kv_heads < 1 or options.mla_latent is not None
     ):
         parser.error("--local-kv-heads requires a positive count and GQA")
-    if options.scan_layers or options.link_attention or options.replay == "attention":
-        parser.error("windowed candidates require unrolled, materialized attention")
+    if options.scan_layers:
+        parser.error("windowed candidates require unrolled layers")
     if (
         options.attention != "reference"
         and jax.default_backend() != "gpu"
