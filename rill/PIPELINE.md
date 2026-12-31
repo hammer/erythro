@@ -22,6 +22,25 @@ The last command uses NumPy as an independent checkpoint reader. It compares eac
 
 `window` bounds the number of pieces in flight. Start with 1 to minimize activation storage. Raise it to overlap work across groups. Within each window, the runtime sends a diagonal of independent programs to PJRT before waiting. A stage keeps its incoming hidden state for recomputation. Backward follows the same sample order, transferring cotangents in the other direction. Gradient sums stay in FP32. The runtime computes a single clipping norm across all stages and updates Adam once per global batch.
 
+### Split the output vocabulary
+
+With two owners and an even vocabulary, set `shard_head` on the outer pipeline specification to split the terminal projection by vocabulary row. It defaults to `false`. Each owner stores half the head, its accumulated gradient and both Adam moments. The embedding remains on the first stage. The objective, clipping rule and requested precision stay the same.
+
+XLA can keep logits and their gradients local, reducing a few numbers per token for the loss and summing the hidden-state gradients across owners. This is most useful when the last stage is the slowest. Small vocabularies and slow interconnects can favor replication. Floating-point reduction order changes, so compare losses and gradients before using the split for a long run. Start from matching initial weights for both layouts. Resume requires the same placement as the saved checkpoint.
+
+~~~sh
+jq '.shard_head = true' /tmp/staged.json > /tmp/split.json
+./rill/run pipeline .pjrt /tmp/split.json
+python rill/check_pipeline.py .pjrt --shard-head
+python integrations/levanter/check_stage_adam.py --pjrt-dir .pjrt --expert-parallel 2 --shard-head
+python integrations/levanter/check_deepseek_stages.py --pjrt-dir .pjrt \
+    --expert-parallel 2 --shard-head --compute bf16
+~~~
+
+The final two checks use the [optional validation environment](../integrations/levanter/VALIDATION.md). They test clipped Adam with nonzero moments and compare four stages with an unpartitioned update, including labels at both ends of each shard.
+
+To measure speed, alternate replicated and split runs on the same devices and inputs. Keep the window, precision, training data and kernels fixed. Use separate output directories. Compare median `update_ns` after warmup, `backward_group_ns`, held loss and per-device peak bytes. On a separate diagnostic run, set `XLA_FLAGS="--xla_dump_to=/tmp/head-hlo --xla_dump_hlo_as_text"` with an empty local directory and a fresh compilation. The optimized terminal graph should project half the vocabulary per owner, with no gather of full logits unless an observation explicitly requests them. Use the device trace below to compare exposed communication on the terminal pair.
+
 ### Budget for boundary activations
 
 In a four-stage training run, a window of `r` microbatches requires `r + 2` forward and `r + 3` backward groups. The fourth stage runs its forward work in the backward graph. Each group waits for its slowest member. Increasing the window reduces the number of times the pipeline fills and drains.

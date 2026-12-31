@@ -13,7 +13,7 @@ priv fn stage_main() needs { Trace, std.sys.Env, std.sys.Stdio } fails { Usage, 
         std.sys.Stdio.write_out(std.json.encode(stage.compile(config)))?
         return
     }
-    let weights = provide { Trace.Local } { stage_weights(stage.program(config).ports().0) }
+    let weights = provide { Trace.Local } { stage_weights(stage.compile(config).inputs) }
     let owners = stage.expert_parallel
     let graph = match command {
         "zero" => stage_zero(weights, owners)

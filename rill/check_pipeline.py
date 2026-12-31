@@ -1,6 +1,7 @@
 """Compare actual optimizer states across a stage boundary, device group and restart."""
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,25 @@ import numpy as np
 from bench_linker import ROOT, RUN, slots
 
 
-def attempt(args, stages, owners, recipe, *, reject=False, profile_step=0, binary=RUN):
+def attempt(
+    args,
+    stages,
+    owners,
+    recipe,
+    *,
+    reject=False,
+    profile_step=0,
+    binary=RUN,
+    shard_head=False,
+):
     cmd = "pipeline" if stages else "train"
     config = (
         dict(stages=stages, owners=owners, recipe=recipe, window=3)
         if stages
         else recipe
     )
+    if stages and shard_head:
+        config["shard_head"] = True
     if profile_step:
         config["profile_step"] = profile_step
     if args.cuda:
@@ -76,11 +89,10 @@ def check(args, root):
             text=True,
         )
         recipe = json.loads(bound)
+    pipeline = partial(attempt, args, shard_head=args.shard_head)
     for stages in args.stages:
         path = root / f"split-{stages}"
-        full = attempt(
-            args, stages, 2, recipe | dict(checkpoint=str(path)), profile_step=2
-        )
+        full = pipeline(stages, 2, recipe | dict(checkpoint=str(path)), profile_step=2)
         measured = [step for step in full["steps"] if "profile" in step]
         assert [step["step"] for step in measured] == [2]
         step = measured[0]
@@ -105,21 +117,24 @@ def check(args, root):
                 state[name], ref[name], rtol=2e-5, atol=2e-6, err_msg=name
             )
         early, resumed = root / "early", root / "resumed"
-        attempt(args, stages, 2, recipe | dict(checkpoint=str(early), stop_after=2))
+        pipeline(stages, 2, recipe | dict(checkpoint=str(early), stop_after=2))
         run = recipe | dict(resume=str(early), checkpoint=str(resumed))
         broken = dict(run, trial=dict(recipe["trial"], seeds=[99]))
-        attempt(args, stages, 2, broken, reject=True)
+        pipeline(stages, 2, broken, reject=True)
+        if args.shard_head:
+            # The graph fingerprint covers the stage placement on restart.
+            attempt(args, stages, 2, run, reject=True)
         if stages > 1:
             # A crash partway through a save can leave individually valid stages
             # at different, individually resumable steps. Keep the older one last.
             first = root / "first"
-            attempt(args, stages, 2, recipe | dict(checkpoint=str(first), stop_after=1))
+            pipeline(stages, 2, recipe | dict(checkpoint=str(first), stop_after=1))
             stale = early / f"stage-{stages - 1}"
             original = stale.read_bytes()
             stale.write_bytes((first / stale.name).read_bytes())
-            attempt(args, stages, 2, run, reject=True)
+            pipeline(stages, 2, run, reject=True)
             stale.write_bytes(original)
-        continued = attempt(args, stages, 2, run)
+        continued = pipeline(stages, 2, run)
         assert [step["step"] for step in continued["steps"]] == [3, 4]
         assert all("profile" not in step for step in continued["steps"])
         for i in range(stages):
@@ -148,5 +163,6 @@ if __name__ == "__main__":
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--stages", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--link", type=Path)
+    parser.add_argument("--shard-head", action="store_true")
     with tempfile.TemporaryDirectory() as directory:
         check(parser.parse_args(), Path(directory))

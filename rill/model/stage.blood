@@ -9,6 +9,7 @@ pub struct Stage {
     last: u64
     mode: str = "forward"
     expert_parallel: u64 = 1
+    shard_head: bool = false
     observe: bool = false
     routes: bool = false
 }
@@ -35,6 +36,9 @@ pub fn Stage.validation_error(s: Stage, c: Training) -> Option<str> {
     }
     if !(s.expert_parallel is 1 | 2) || c.model.variants.moe_experts % s.expert_parallel != 0 {
         return .Some("expert_parallel must be 1 or 2 and divide moe_experts")
+    }
+    if s.shard_head && (s.expert_parallel != 2 || c.model.vocab % 2 != 0) {
+        return .Some("shard_head requires two owners and an even vocabulary")
     }
     if c.linked_embedding || c.remat_layers {
         return .Some("stage uses built-in embeddings and recomputes the forward pass on backward")
@@ -127,7 +131,13 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
 pub fn Stage.compile(s: Stage, c: Training) -> Artifact needs { Trace } {
     let p = s.program(c)
     if s.expert_parallel == 1 { return p.lower() }
-    p.partition(expert_mesh(p, s.expert_parallel))
+    let mesh = expert_mesh(p, s.expert_parallel)
+    if s.shard_head && s.last == c.model.layers {
+        // Split vocabulary rows on the same two owners. Shardy can keep the
+        // dot, loss and pullbacks local through the vocabulary reductions.
+        place_weight(mut mesh, "lm_head.weight", ["expert", ""])
+    }
+    p.partition(mesh)
 }
 
 /// Dense-only stages use no expert bindings. Forward and validation stages

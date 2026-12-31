@@ -7,6 +7,7 @@ priv struct Pipeline {
     recipe: Recipe
     stages: u64
     owners: u64
+    shard_head: bool = false
     window: u64 = 1
     profile_step: u64 = 0
 }
@@ -23,6 +24,7 @@ priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.s
     }
     let stage = erythro.stage_range(c.model.layers, job.stages, 0)
     stage.expert_parallel = job.owners
+    stage.shard_head = job.shard_head
     if stage.validation_error(c) is .Some(message) {
         std.sys.Stdio.eprintln(message)
         fail erythro.PjrtError.InvalidTrial
@@ -46,6 +48,7 @@ priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs
     let first = index * owners
     let s = erythro.stage_range(c.model.layers, job.stages, index)
     s.expert_parallel = owners
+    s.shard_head = job.shard_head
     let f = provide { erythro.Trace.Local } { s.linked(c)? }
     let graph = std.hash.fnv1a(f.graph.mlir)
     let forward = p.prepare_linked_at(f, first)?

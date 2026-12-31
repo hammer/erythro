@@ -34,7 +34,7 @@ def fixture(ports, model):
     return feed
 
 
-def check(plugin, compute, expert_parallel):
+def check(plugin, compute, expert_parallel, shard_head=False):
     recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
     cfg = recipe["training"] | {"compute": compute, "audit": True, "trace_routes": True}
     cfg["optimizer"]["clip"] = 0.0
@@ -42,6 +42,10 @@ def check(plugin, compute, expert_parallel):
     param = json.dumps(cfg)
     with Executable(json.loads(emit("train", param)), plugin) as run:
         feed = fixture(run.inputs, cfg["model"])
+        if shard_head:
+            # Include both sides of the vocabulary split and the two end rows.
+            vocab = cfg["model"]["vocab"]
+            feed["tokens"][0, 1:5] = [0, vocab // 2 - 1, vocab // 2, vocab - 1]
         expected = run(feed)
     with Executable(json.loads(emit("score", param)), plugin) as run:
         scores = run({p.name: feed[p.name] for p in run.inputs})
@@ -51,6 +55,8 @@ def check(plugin, compute, expert_parallel):
         desc = dict(first=index, last=index + 1, mode=mode, observe=True)
         if expert_parallel > 1:
             desc["expert_parallel"] = expert_parallel
+        if shard_head:
+            desc["shard_head"] = True
         artifact = json.loads(emit("stage", param, json.dumps(desc)))
         with Executable(artifact, plugin) as run:
             inputs = feed | boundary
@@ -103,9 +109,19 @@ def main():
     parser.add_argument("--pjrt-dir", type=Path, required=True)
     parser.add_argument("--compute", choices=["fp32", "bf16"], default="fp32")
     parser.add_argument("--expert-parallel", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--shard-head", action="store_true")
     args = parser.parse_args()
+    if args.shard_head and args.expert_parallel != 2:
+        parser.error("--shard-head requires --expert-parallel 2")
     print(
-        json.dumps(check(args.pjrt_dir.resolve(), args.compute, args.expert_parallel))
+        json.dumps(
+            check(
+                args.pjrt_dir.resolve(),
+                args.compute,
+                args.expert_parallel,
+                args.shard_head,
+            )
+        )
     )
 
 

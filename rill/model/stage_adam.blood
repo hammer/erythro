@@ -11,12 +11,25 @@ pub fn stage_weights(inputs: Vec<Port>) -> Vec<Port> {
     weights
 }
 
-priv fn stage_outputs(out: Vec<Output>, owners: u64, donate: bool) -> Artifact needs { Trace } {
+// Model, gradient, accumulator and optimizer slots share the same placement.
+// Preserve the compiled model layout across all independently lowered calls.
+priv fn place_weight(mut mesh: Mesh, name: str, layout: Vec<str>) {
+    for key in [name.clone(), "grad/$name", "sum/$name", "mu/$name", "nu/$name"] {
+        if mesh.inputs.lookup(key) is .Some(_) { mesh.inputs.insert(key.clone(), layout.clone()) }
+        if mesh.outputs.lookup(key) is .Some(_) { mesh.outputs.insert(key.clone(), layout.clone()) }
+    }
+}
+
+priv fn stage_outputs(out: Vec<Output>, weights: Vec<Port>, owners: u64, donate: bool) -> Artifact needs { Trace } {
     assert owners is 1 | 2
     let p = freeze(out)
     p.donate = donate
     if owners == 1 { return p.lower() }
-    p.partition(expert_mesh(p, owners))
+    let mesh = expert_mesh(p, owners)
+    for port in weights {
+        if port.axes.contains("expert") { place_weight(mut mesh, port.name, port.axes) }
+    }
+    p.partition(mesh)
 }
 
 /// Initialize device-resident FP32 gradient accumulators without host transfers.
@@ -24,7 +37,7 @@ pub fn stage_zero(weights: Vec<Port>, owners: u64) -> Artifact needs { Trace } {
     let out: Vec<Output> = []
     let zero = scalar(0.0)
     for port in weights { out.push(zero.expand(port.shape, []).named("sum/${port.name}")) }
-    stage_outputs(out, owners, false)
+    stage_outputs(out, weights, owners, false)
 }
 
 /// Donate the running sum. The microbatch gradient is read once.
@@ -36,7 +49,7 @@ pub fn stage_add(weights: Vec<Port>, owners: u64) -> Artifact needs { Trace } {
         let acc = input(key, port.shape, .F32)
         out.push(acc.add(g).named(key))
     }
-    stage_outputs(out, owners, true)
+    stage_outputs(out, weights, owners, true)
 }
 
 priv fn stage_mean(port: Port, count: u64) -> Tensor needs { Trace } {
@@ -54,7 +67,7 @@ pub fn stage_squared(weights: Vec<Port>, owners: u64, count: u64) -> Artifact ne
         let g = stage_mean(port, count)
         total = total.add(g.mul(g).total())
     }
-    stage_outputs([total.named("squared")], owners, false)
+    stage_outputs([total.named("squared")], weights, owners, false)
 }
 
 /// Update the stage with the global norm and zero-based completed step count.
@@ -72,5 +85,5 @@ pub fn stage_adam(weights: Vec<Port>, owners: u64, count: u64, a: Adam) -> Artif
         let decay = !port.name.ends_with("norm.weight")
         update_adam(mut out, a, f, param, port.name, g, norm, keep, decay)
     }
-    stage_outputs(out, owners, true)
+    stage_outputs(out, weights, owners, true)
 }

@@ -77,3 +77,33 @@ test "stage accumulation donates only the sums and Adam donates only model and m
         assert !port.name.starts_with("sum/")
     }
 }
+
+test "the terminal vocabulary split survives accumulation, norm and optimizer lowering" {
+    let c = tiny_deepseek()
+    let stage = Stage { first: 1, last: 2, mode: "accumulate", expert_parallel: 2, shard_head: true }
+    let accum = provide { Trace.Local } { stage.compile(c) }
+    let weights = stage_weights(accum.inputs)
+    let zero = provide { Trace.Local } { stage_zero(weights, 2) }
+    let squared = provide { Trace.Local } { stage_squared(weights, 2, 3) }
+    let adam = provide { Trace.Local } { stage_adam(weights, 2, 3, c.optimizer) }
+    stage.mode = "backward"
+    let reverse = provide { Trace.Local } { stage.compile(c) }
+    let slots = 0u64
+    for graph in [accum, zero, squared, adam, reverse] {
+        for ports in [graph.inputs.clone(), graph.outputs.clone()] {
+            for port in ports {
+                if port.name.ends_with("lm_head.weight") {
+                    assert port.axes == ["expert", ""] && port.shape == [64, 16]
+                    slots += 1
+                }
+                if port.name is "dx" | "loss" | "hidden" | "tokens" | "squared" {
+                    assert !port.axes.contains("expert")
+                }
+            }
+        }
+    }
+    // Accumulate (3), zero (1), squared (1), Adam (4 in + 3 out), backward (2).
+    assert slots == 14
+    c.model.vocab = 65
+    assert stage.validation_error(c) == .Some("shard_head requires two owners and an even vocabulary")
+}

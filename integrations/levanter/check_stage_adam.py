@@ -16,7 +16,7 @@ def invoke(program, feed):
     return program({p.name: feed[p.name] for p in program.inputs})
 
 
-def check(plugin, owners, clip):
+def check(plugin, owners, clip, shard_head=False):
     recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
     cfg = recipe["training"] | {"microbatches": 2}
     cfg["optimizer"].update(clip=clip, warmup=2, steps=8, min_ratio=0.1, decay=0.03)
@@ -33,6 +33,8 @@ def check(plugin, owners, clip):
 
     def graph(i, mode, operation="model"):
         desc = dict(first=i, last=i + 1, mode=mode, expert_parallel=owners)
+        if shard_head:
+            desc["shard_head"] = True
         artifact = json.loads(emit("stage", param, json.dumps(desc), operation))
         return Executable(artifact, plugin)
 
@@ -91,8 +93,14 @@ def main():
     parser.add_argument("--pjrt-dir", type=Path, required=True)
     parser.add_argument("--expert-parallel", type=int, choices=[1, 2], default=1)
     parser.add_argument("--clip", type=float, default=0.05)
+    parser.add_argument("--shard-head", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(check(args.pjrt_dir.resolve(), args.expert_parallel, args.clip)))
+    if args.shard_head and args.expert_parallel != 2:
+        parser.error("--shard-head requires --expert-parallel 2")
+    result = check(
+        args.pjrt_dir.resolve(), args.expert_parallel, args.clip, args.shard_head
+    )
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

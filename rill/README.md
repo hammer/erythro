@@ -114,7 +114,7 @@ Use `compare-cuda` for the CUDA backend. In the [example](examples/compare.json)
 
 To compare a custom kernel with the built-in implementation, run `./rill/run compare .pjrt rill/examples/kernels.json`. The [kernel guide](../examples/kernels/README.md) covers StableHLO functions, trusted FFI libraries and checkpoint compatibility.
 
-See [staged DeepSeek training](PIPELINE.md) to split layers and routed experts across device groups.
+See [staged DeepSeek training](PIPELINE.md) to split layers and routed experts across device groups. The last stage can also [split the output vocabulary](PIPELINE.md#split-the-output-vocabulary) over two owners.
 
 ## Observe expert routing
 
