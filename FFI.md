@@ -9,6 +9,20 @@ JAX_PLATFORMS=cpu .venv/bin/python -m unittest test_ffi
 
 [The CPU example](ffi_gate.cc) implements a masked squared ReLU gate and a squared norm. [The test](test_ffi.py) compares the residual output, scalar loss, input gradient and weight gradient against independent JAX expressions with mixed, disabled and fully enabled masks. It repeats each calculation with activation checkpointing. The gate checks that XLA actually supplies the same buffer for its first input and output.
 
+## Run the same check on one H100
+
+Use [the GPU environment](BELAY.md#set-up-one-h100-host) with the CUDA toolkit on the host. Build against the headers from the Python environment that will load the library.
+
+```sh
+include=$(.venv/bin/python -c 'import jax; print(jax.ffi.include_dir())')
+build=$(mktemp -d)
+/usr/local/cuda/bin/nvcc -O2 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 \
+  --shared -Xcompiler=-fPIC -I"$include" ffi_gate_cuda.cu -o "$build/libgate_cuda.so"
+JAX_PLATFORMS=cuda,cpu .venv/bin/python test_ffi.py --cuda-library "$build/libgate_cuda.so"
+```
+
+[The CUDA implementation](ffi_gate_cuda.cu) launches the gate, squared norm and both pullbacks on the stream supplied by XLA. The test reports maximum absolute errors over all six combinations of mask and checkpoint policy. The 7 × 5 example uses one thread per gate column and a serial norm reduction. It tests native calls and gradients. Use the [Belay harness](BELAY.md) for performance measurements.
+
 ## Bind a handler
 
 1. Export the two typed XLA FFI handler symbols from a trusted shared library. Handler names must be ASCII identifiers. Check dimensions before reading or writing any buffer.
@@ -33,4 +47,4 @@ register_ffi_target(library, "erythro_norm2_vjp")
 
 The optional `layouts` field gives one minor-to-major permutation per input and one for the output. Omit it for row-major order. The backward pass uses the same orders. An optional `alias: .Some(i)` asks XLA to reuse operand `i` for the result, which requires identical shape, dtype and layout. XLA can copy a still-live input to preserve it for reverse mode. Entry-point donation is separate.
 
-The [host](host.py) uses JAX's typed registration API version 1. [The lowering](ffi.blood) emits StableHLO `api_version = 4` with a dictionary `backend_config` for F32 and I64 attributes. This interface supports pure calls and first derivatives. It excludes batching via `vmap`, higher derivatives, side effects and multiple forward results. A CUDA implementation needs compatible XLA FFI handlers, stream handling and separate tests. Existing [linked Grug kernels](packed.py) continue to use JAX lowering. See [issue #6](https://github.com/hammer/erythro/issues/6) for the remaining work.
+The [host](host.py) uses JAX's typed registration API version 1. [The lowering](ffi.blood) emits StableHLO `api_version = 4` with a dictionary `backend_config` for F32 and I64 attributes. This interface supports pure calls and first derivatives. It excludes batching via `vmap`, higher derivatives, side effects and multiple forward results. Existing [linked Grug kernels](packed.py) continue to use JAX lowering. See [issue #6](https://github.com/hammer/erythro/issues/6) for the remaining work.
