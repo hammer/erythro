@@ -1,7 +1,7 @@
 """Check packed NVFP4 and MXFP8 products with cuBLASLt on Blackwell.
 
 Run python integrations/levanter/native_fp4.py with NumPy and PyTorch 2.9.1
-built for CUDA 12.8 or newer. Add --erythro ./erythro to replay the Blood
+built for CUDA 12.8 or newer. Add --hemax ./hemax to replay the Blood
 reference's forward and backward packets.
 """
 
@@ -329,13 +329,13 @@ def check_capture(binary, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--erythro", help="Blood executable for projection replay")
+    parser.add_argument("--hemax", help="Blood executable for projection replay")
     parser.add_argument(
         "--projections", type=Path, help="JSON from check_muonc --export-projections"
     )
     args = parser.parse_args()
-    if args.projections and not args.erythro:
-        parser.error("--projections requires --erythro")
+    if args.projections and not args.hemax:
+        parser.error("--projections requires --hemax")
 
     import torch
 
@@ -369,11 +369,11 @@ def main():
                 ),
                 flush=True,
             )
-    if args.erythro:
-        check_projections(args.erythro)
-        compare_repeats(args.erythro)
+    if args.hemax:
+        check_projections(args.hemax)
+        compare_repeats(args.hemax)
         if args.projections:
-            check_capture(args.erythro, args.projections)
+            check_capture(args.hemax, args.projections)
 
 
 if __name__ == "__main__":

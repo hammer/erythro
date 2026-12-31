@@ -82,7 +82,7 @@ def measure(mesh, engine, depth):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["jax", "erythro"])
+    parser.add_argument("engine", choices=["jax", "hemax"])
     parser.add_argument("layers", type=int)
     args = parser.parse_args()
     if jax.default_backend() != "cpu" or jax.device_count() != 1:

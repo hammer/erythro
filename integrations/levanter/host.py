@@ -1,4 +1,4 @@
-"""Execute trusted Erythro artifacts on local devices or a distributed mesh."""
+"""Execute trusted Hemax artifacts on local devices or a distributed mesh."""
 
 import ctypes
 import io

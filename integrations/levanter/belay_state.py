@@ -11,15 +11,15 @@ from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.formats import TextLmDatasetFormat
 
 
-def save_pair(path: Path, recipe, native, erythro):
+def save_pair(path: Path, recipe, native, hemax):
     """Store both donated states at the same step. Refuse to replace an existing file."""
     arrays = {f"jax/{i}": x for i, x in enumerate(jax.device_get(native))}
-    arrays.update({f"erythro/{name}": x for name, x in jax.device_get(erythro).items()})
+    arrays.update({f"hemax/{name}": x for name, x in jax.device_get(hemax).items()})
     with path.open("xb") as f:
         np.savez(f, recipe=json.dumps(recipe, sort_keys=True), **arrays)
 
 
-def load_pair(path: Path, recipe, native, erythro):
+def load_pair(path: Path, recipe, native, hemax):
     """Check the recipe and restore each flat Grug leaf to its original sharding."""
     with np.load(path, allow_pickle=False) as saved:
         if saved["recipe"].item() != json.dumps(recipe, sort_keys=True):
@@ -30,7 +30,7 @@ def load_pair(path: Path, recipe, native, erythro):
             if value.shape != arr.shape or value.dtype != arr.dtype:
                 raise ValueError(f"Grug leaf {i} differs in shape or dtype")
             restored.append(jax.device_put(value, arr.sharding))
-        weights = {name: saved[f"erythro/{name}"] for name in erythro}
+        weights = {name: saved[f"hemax/{name}"] for name in hemax}
     return restored, weights
 
 

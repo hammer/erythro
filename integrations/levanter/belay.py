@@ -340,7 +340,7 @@ def offline_metrics(root, experiment, offset, durations, samples, flops, peak_to
     shape = experiment["model"]
     with wandb.init(
         mode="offline",
-        project="erythro-belay",
+        project="hemax-belay",
         dir=str(root),
         config=experiment,
         save_code=False,
@@ -412,7 +412,7 @@ def compare(reference, actual, baseline=None):
     return result
 
 
-def compile_erythro(config, runtime, mesh, backend, *, strict=False):
+def compile_hemax(config, runtime, mesh, backend, *, strict=False):
     start = perf_counter()
     blob = emit("train", json.dumps(config))
     emitted = perf_counter()
@@ -429,7 +429,7 @@ def compile_erythro(config, runtime, mesh, backend, *, strict=False):
         blood = compile_artifact(blob, runtime=runtime, strict=strict)
     end = perf_counter()
     report(
-        impl="erythro",
+        impl="hemax",
         emit=emitted - start,
         link=lowered - emitted,
         lower=lowered - start,
@@ -645,7 +645,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         experiment["reference_window_bounds"] = options.reference_window_bounds
     report(**experiment)
     if options.compile_only:
-        compile_erythro(config, runtime, mesh, options.attention)
+        compile_hemax(config, runtime, mesh, options.attention)
         return
     if options.batch // options.microbatches == 1:
         raise ValueError(
@@ -708,7 +708,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     )
     first = next(source)
     jax.block_until_ready(first)
-    order = ("jax", "erythro") if options.first == "jax" else ("erythro", "jax")
+    order = ("jax", "hemax") if options.first == "jax" else ("hemax", "jax")
     controls = {}
     if options.runtime_scale:
         scale = jax.device_put(
@@ -735,7 +735,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                     options.audit,
                 )
             else:
-                blood, compile_time[name] = compile_erythro(
+                blood, compile_time[name] = compile_hemax(
                     config, runtime, mesh, options.attention
                 )
     else:
@@ -756,17 +756,17 @@ def benchmark(options, mesh, reuse: Pair | None = None):
             options.audit,
             strict=True,
         )
-        strict_blood, _ = compile_erythro(
+        strict_blood, _ = compile_hemax(
             config, runtime, mesh, options.attention, strict=True
         )
     if options.replay == "heads":
         other = "compute" if options.head_backward == "fp32" else "fp32"
-        probes[other, options.link_attention], _ = compile_erythro(
+        probes[other, options.link_attention], _ = compile_hemax(
             config | {"head_backward": other}, runtime, mesh, options.attention
         )
     if options.replay == "attention":
         other_link = not options.link_attention
-        probes[options.head_backward, other_link], _ = compile_erythro(
+        probes[options.head_backward, other_link], _ = compile_hemax(
             config | {"linked_attention": other_link}, runtime, mesh, options.attention
         )
     ports = {p.name: i for i, p in enumerate(blood.inputs)}
@@ -781,7 +781,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     )
     jax.block_until_ready(args)
     del weights, state
-    durations = {"jax": [], "erythro": []}
+    durations = {"jax": [], "hemax": []}
     samples = {}
     triggered = set()
     for i in range(options.steps):
@@ -837,7 +837,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 report(
                     replay_index=offset + i,
                     replay_impl="jax",
-                    incoming="erythro",
+                    incoming="hemax",
                     replay_loss=float(reverse_metrics["train/loss"]),
                     target_loss=float(results[out["loss"]]),
                     **compare(
@@ -867,7 +867,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 raise ArithmeticError((loss_jax, loss_er))
             samples[offset + i] = {
                 "jax/loss": loss_jax,
-                "erythro/loss": loss_er,
+                "hemax/loss": loss_er,
                 "lr": lr,
             }
             reference = unpack(ref_state, options.scan_layers)
@@ -893,7 +893,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                         grug_delta=compare(reference, strict_state, before),
                         strict_pair=compare(strict_state, strict_weights, before),
                         strict_jax_loss=float(strict_metrics["train/loss"]),
-                        strict_erythro_loss=float(strict_result["loss"]),
+                        strict_hemax_loss=float(strict_result["loss"]),
                     )
                 repeated, second_metrics, _ = compiled(duplicate, native_batch)
                 repeated_state = unpack(tree.unflatten(repeated), options.scan_layers)
@@ -916,7 +916,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 )
                 report(
                     replay_index=offset + i,
-                    replay_impl="erythro",
+                    replay_impl="hemax",
                     incoming="jax",
                     replay_head=head,
                     replay_linked=linked,
@@ -932,7 +932,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 index=offset + i,
                 lr=lr,
                 jax=loss_jax,
-                erythro=loss_er,
+                hemax=loss_er,
                 grad_norm=float(results[out["grad_norm"]]),
                 **diff,
             )
@@ -943,7 +943,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     if evaluator is not None:
         reference = tree.unflatten(arrays).params
         recovered = as_grug_model(reference, final, options.scan_layers)
-        for name, model in (("jax", reference), ("erythro", recovered)):
+        for name, model in (("jax", reference), ("hemax", recovered)):
             if options.runtime_scale:
                 model = ScaledCompute(mp, scale).with_scale(model)
             scores = train.eval_model(evaluator, model, prefix="eval")
@@ -1062,17 +1062,17 @@ def parse_args(argv=None):
     layer_mode.add_argument(
         "--remat-layers",
         action="store_true",
-        help="recompute unrolled Erythro layers in backward, incompatible with --scan-layers",
+        help="recompute unrolled Hemax layers in backward, incompatible with --scan-layers",
     )
     layer_mode.add_argument(
         "--scan-layers",
         action="store_true",
-        help="stack Erythro weights and loop through the layers in both directions",
+        help="stack Hemax weights and loop through the layers in both directions",
     )
     parser.add_argument(
         "--link-attention",
         action="store_true",
-        help="link Grug's selected attention and pullback into Erythro",
+        help="link Grug's selected attention and pullback into Hemax",
     )
     parser.add_argument(
         "--link-loss",
@@ -1145,7 +1145,7 @@ def parse_args(argv=None):
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--steps", type=int, default=37)
     parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--first", choices=["jax", "erythro"], default="erythro")
+    parser.add_argument("--first", choices=["jax", "hemax"], default="hemax")
     parser.add_argument(
         "--edit",
         type=float,

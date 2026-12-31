@@ -218,7 +218,7 @@ def rounding_probe(fn, grug, feed, k):
 
     def mismatches(logits):
         order = np.argsort(-(logits + bias), axis=1, stable=True)[:, :k]
-        return dict(erythro=int(np.sum(ids != order)), grug=int(np.sum(other != order)))
+        return dict(hemax=int(np.sum(ids != order)), grug=int(np.sum(other != order)))
 
     return dict(
         slot_differences=int(np.sum(ids != other)),

@@ -1,4 +1,4 @@
-"""Compare Blackwell conversion bytes with ./erythro nvfp4-reference.
+"""Compare Blackwell conversion bytes with ./hemax nvfp4-reference.
 
 Run from the workspace root with NumPy, nvcc and an SM100 GPU. The CUDA
 kernel receives full words and the scalar reference receives lane draws.
@@ -83,7 +83,7 @@ def reference(x, draws):
         dy_dw_draw=(draws & 0xFF00).ravel().tolist(),
     )
     raw = subprocess.check_output(
-        ["./erythro", "nvfp4-reference"], input=json.dumps(request).encode()
+        ["./hemax", "nvfp4-reference"], input=json.dumps(request).encode()
     )
     packets = json.loads(raw)
     return np.stack(

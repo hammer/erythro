@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { Trace.Local } {

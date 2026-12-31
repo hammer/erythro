@@ -43,22 +43,22 @@ def compare(before, after):
         raise ValueError("recipes differ beyond JAX attention")
     step = before["jax/0"].item()
     for saved in (before, after):
-        for key in ("jax/0", f"jax/{GRUG_COUNT}", "erythro/step"):
+        for key in ("jax/0", f"jax/{GRUG_COUNT}", "hemax/step"):
             if saved[key].item() != step:
                 raise ValueError(f"checkpoint step differs at {key}")
     jax = distance(before, after, [f"jax/{i}" for i in range(1, GRUG_COUNT)])
-    erythro = distance(
+    hemax = distance(
         before,
         after,
         [
             k
             for k in before.files
-            if k.startswith(("erythro/model.", "erythro/lm_head."))
+            if k.startswith(("hemax/model.", "hemax/lm_head."))
         ],
     )
-    if jax["parameters"] != erythro["parameters"]:
+    if jax["parameters"] != hemax["parameters"]:
         raise ValueError("incomplete dense model mapping")
-    return dict(step=step, attention=attention, jax=jax, erythro=erythro)
+    return dict(step=step, attention=attention, jax=jax, hemax=hemax)
 
 
 if __name__ == "__main__":

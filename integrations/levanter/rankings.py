@@ -36,7 +36,7 @@ def compare(runs):
     """Count a pair as resolved only when observed loss ranges are disjoint."""
     base = runs[0]
     anchor = next(iter(base.values()))
-    groups = {"jax": [], "erythro": []}
+    groups = {"jax": [], "hemax": []}
     for run in runs:
         if any(
             row.get("candidate_count", len(run)) != len(run) for row in run.values()
@@ -112,7 +112,7 @@ def compare(runs):
     for k in range(1, len(base) + 1):
         estimates = [
             replay(screen, control, k)
-            for screen in groups["erythro"]
+            for screen in groups["hemax"]
             for control in groups["jax"]
         ]
         missed, combined, budget = zip(*estimates, strict=True)

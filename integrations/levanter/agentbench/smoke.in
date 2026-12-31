@@ -11,7 +11,7 @@ if Path("cli/edit.blood").is_file():
     for command in (
         ["blood", "check"],
         ["blood", "test"],
-        ["blood", "build", "erythro.main", "--release", "-o", "erythro"],
+        ["blood", "build", "hemax.main", "--release", "-o", "hemax"],
     ):
         subprocess.run(command, check=True, stdout=sys.stderr)
 

@@ -1,4 +1,4 @@
-"""Replay changing packed batches through independent Levanter and Erythro optimizers."""
+"""Replay changing packed batches through independent Levanter and Hemax optimizers."""
 
 import argparse
 import json

@@ -26,7 +26,7 @@ def change(path, old, new):
 def build(root):
     start = perf_counter()
     subprocess.run(
-        ["blood", "build", "erythro.main", "--release", "-o", "erythro"],
+        ["blood", "build", "hemax.main", "--release", "-o", "hemax"],
         cwd=root,
         check=True,
         stdout=sys.stderr,
@@ -91,7 +91,7 @@ def benchmark(root, repeats):
                 )
                 change(root / EDIT_STEP, f"beta1={beta})", f"beta1={new})")
                 beta = new
-            engines = ["jax", "erythro"] if i % 2 == 0 else ["erythro", "jax"]
+            engines = ["jax", "hemax"] if i % 2 == 0 else ["hemax", "jax"]
             losses = [
                 trial(
                     root,
@@ -99,7 +99,7 @@ def benchmark(root, repeats):
                     i,
                     engine,
                     3 if i % 2 == 0 else 2,
-                    edit == "optimizer" and engine == "erythro",
+                    edit == "optimizer" and engine == "hemax",
                 )
                 for engine in engines
             ]
@@ -114,7 +114,7 @@ if __name__ == "__main__":
     if args.repeats < 1:
         parser.error("provide a positive repeat count")
     with TemporaryDirectory() as tmp:
-        root = Path(tmp) / "erythro"
+        root = Path(tmp) / "hemax"
         root.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         benchmark(root, args.repeats)

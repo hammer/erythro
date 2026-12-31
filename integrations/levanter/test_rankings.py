@@ -26,7 +26,7 @@ class RankingTest(unittest.TestCase):
             [
                 trial("jax", [3, 2, 1]),
                 trial("jax", [2, 3, 1]),
-                trial("erythro", [1, 3, 2]),
+                trial("hemax", [1, 3, 2]),
             ]
         )
         self.assertEqual(result["unresolved"], [["base", "deep"]])
@@ -37,7 +37,7 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(result["worst_grug_loss_missed"], {1: 2, 2: 0, 3: 0})
 
     def test_mean_hides_a_reversal_with_one_initialization(self):
-        runs = [trial(e, [2, 2.5, 4]) for e in ("jax", "erythro")]
+        runs = [trial(e, [2, 2.5, 4]) for e in ("jax", "hemax")]
         for run in runs:
             for name, row in run.items():
                 row["recipe"] = {"initialization_seeds": [1, 9]}
@@ -52,7 +52,7 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(result["by_initialization"][9]["reversed"], [])
 
     def test_order_reverses_the_preference_at_fixed_initialization(self):
-        runs = [trial(e, [2, 2.5, 4]) for e in ("jax", "erythro")]
+        runs = [trial(e, [2, 2.5, 4]) for e in ("jax", "hemax")]
         for run in runs:
             for name, row in run.items():
                 row["recipe"] = {
@@ -84,7 +84,7 @@ class RankingTest(unittest.TestCase):
             compare_initializations(runs)
 
     def test_cutoff_ties_keep_both_candidates(self):
-        result = compare([trial("jax", [2, 1, 4]), trial("erythro", [1, 1, 3])])
+        result = compare([trial("jax", [2, 1, 4]), trial("hemax", [1, 1, 3])])
         self.assertEqual(result["worst_grug_loss_missed"][1], 0)
         # Each candidate takes two seconds. The top-one tie requires two confirmations.
         replay = result["confirmation_replay"][1]
@@ -92,7 +92,7 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(replay["break_even_screen_seconds"], [2, 2])
 
     def test_both_logs_truncated_to_the_same_prefix(self):
-        runs = [trial(name, [1, 2, 4]) for name in ("jax", "erythro")]
+        runs = [trial(name, [1, 2, 4]) for name in ("jax", "hemax")]
         for run in runs:
             for row in run.values():
                 row["candidate_count"] = 4
@@ -102,6 +102,6 @@ class RankingTest(unittest.TestCase):
     def test_candidate_data_or_recipe_changed(self):
         for field in ("data_hash", "recipe", "model"):
             with self.subTest(field=field), self.assertRaises(ValueError):
-                edited = trial("erythro", [3, 2, 1])
+                edited = trial("hemax", [3, 2, 1])
                 edited["deep"][field] = "changed"
                 compare([trial("jax", [3, 2, 1]), edited])

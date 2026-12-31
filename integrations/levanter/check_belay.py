@@ -133,7 +133,7 @@ def main():
         scores = {r["impl"]: r["validation"] for r in complete if "validation" in r}
         for metric in (f"eval/{suite}/macro_loss", f"eval/{suite}/macro_bpb"):
             np.testing.assert_allclose(
-                scores["erythro"][metric],
+                scores["hemax"][metric],
                 scores["jax"][metric],
                 atol=1e-6,
                 rtol=1e-6,

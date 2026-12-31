@@ -39,8 +39,8 @@ def stage(name, command, *, cpu=True, show=False):
                 for line in process.stdout.splitlines()
                 if line.startswith("{") and "validation" in (row := json.loads(line))
             }
-            if set(record["validation"]) != {"jax", "erythro"}:
-                raise ValueError("expected both Grug and Erythro validation scores")
+            if set(record["validation"]) != {"jax", "hemax"}:
+                raise ValueError("expected both Grug and Hemax validation scores")
     except (OSError, ValueError) as error:
         record.update(passed=False, diagnostic=str(error))
     record["seconds"] = perf_counter() - start

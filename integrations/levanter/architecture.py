@@ -153,7 +153,7 @@ def run_candidate(
                 False,
                 strict=strict_training,
             )[0]
-        return belay.compile_erythro(
+        return belay.compile_hemax(
             config,
             Runtime(backend=jax.default_backend()),
             mesh,
@@ -185,7 +185,7 @@ def run_candidate(
         step = compile_step(state)
         score_fn = evaluate
 
-    if engine == "erythro":
+    if engine == "hemax":
         scan = options.scan_layers
         resident = ResidentStep(step, options.microbatches)
         names, restore = state_projection(state.params, scan)
@@ -316,7 +316,7 @@ def main():
         metavar="SEED",
         help="repeat all initializations on a permutation of the same training batches",
     )
-    p.add_argument("--engine", choices=("jax", "erythro"), required=True)
+    p.add_argument("--engine", choices=("jax", "hemax"), required=True)
     p.add_argument(
         "--levanter",
         type=Path,

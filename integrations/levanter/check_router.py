@@ -1,4 +1,4 @@
-"""Compare Erythro's sharded QB router against the pinned Belay release."""
+"""Compare Hemax's sharded QB router against the pinned Belay release."""
 
 import argparse
 import json

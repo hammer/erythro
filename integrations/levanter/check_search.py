@@ -66,7 +66,7 @@ if __name__ == "__main__":
         data = architecture.batches(options, mesh, source=None, validation_batches=3)
         np.testing.assert_allclose(
             check("jax", mesh, options, data),
-            check("erythro", mesh, options, data),
+            check("hemax", mesh, options, data),
             rtol=1e-6,
             atol=1e-6,
             equal_nan=False,

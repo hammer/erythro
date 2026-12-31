@@ -49,7 +49,7 @@ def trial(fn, seed):
     (out, final), pullback = jax.vjp(jax.jit(oracle), *args, state, segments)
     expected = pullback((dout, ds))
     prep, prep_back = jax.vjp(jax.jit(prepare), *args, segments)
-    # Grug uses [groups, chunks, ...] and Erythro scans the leading axis.
+    # Grug uses [groups, chunks, ...] and Hemax scans the leading axis.
     feed = {
         name: np.asarray(value).swapaxes(0, 1) for name, value in prep._asdict().items()
     }

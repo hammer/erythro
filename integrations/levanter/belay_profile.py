@@ -24,7 +24,7 @@ def profile_pair(root, native, arrays, batch, blood, args, slots):
             with jax.profiler.StepTraceAnnotation("train", step_num=i):
                 arrays, metrics, _ = native(arrays, batch)
                 jax.block_until_ready((arrays, metrics))
-    with jax.profiler.trace(root / "erythro", profiler_options=profile):
+    with jax.profiler.trace(root / "hemax", profiler_options=profile):
         for i in range(PROFILE_STEPS):
             with jax.profiler.StepTraceAnnotation("train", step_num=i):
                 results = blood.execute(args)
@@ -82,5 +82,5 @@ if __name__ == "__main__":
         help="directory given to integrations/levanter/belay.py --profile",
     )
     root = parser.parse_args().root
-    for backend in ("jax", "erythro"):
+    for backend in ("jax", "hemax"):
         describe(root / backend)

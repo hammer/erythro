@@ -21,7 +21,7 @@ def run(mesh, path, value, flags, pair=None):
     records = [
         json.loads(line) for line in log.getvalue().splitlines() if line.startswith("{")
     ]
-    losses = [(row["jax"], row["erythro"]) for row in records if "index" in row]
+    losses = [(row["jax"], row["hemax"]) for row in records if "index" in row]
     print(
         value,
         "reused" if pair else "compiled",

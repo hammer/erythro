@@ -68,7 +68,7 @@ def audit_step(state, watch, results, out):
             adam.mu.token_embed,
             adam.nu.token_embed,
         ),
-        erythro=row(
+        hemax=row(
             *(
                 results[out[k]]
                 for k in (

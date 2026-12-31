@@ -25,7 +25,7 @@ def check(mesh, scan):
     )(jax.random.key(43))
     leaves, tree = jax.tree.flatten(state)
     native, _ = belay.compile_grug(opt, mp, 1, tree, leaves, data[0], False)
-    step, _ = belay.compile_erythro(
+    step, _ = belay.compile_hemax(
         config, Runtime(jax.default_backend()), mesh, options.attention
     )
     segment = AdamSegment(step, options, state)

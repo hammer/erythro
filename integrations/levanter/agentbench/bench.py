@@ -30,7 +30,7 @@ TASKS = {
     "attention": "For each batch compute softmax((x @ y.T)/sqrt(8)) @ y. Transpose only the last two axes.",
     "causal": "For each token return x + sigmoid(y)*previous(x) with a zero previous value at time zero.",
 }
-BLOOD = """namespace erythro
+BLOOD = """namespace hemax
 
 priv fn edit(x: Tensor, y: Tensor) -> Tensor needs { Trace } {
     x.add(y)

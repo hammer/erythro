@@ -1,4 +1,4 @@
-"""Execute trusted Erythro graphs in a persistent native Blood subprocess."""
+"""Execute trusted Hemax graphs in a persistent native Blood subprocess."""
 
 import json
 import subprocess
