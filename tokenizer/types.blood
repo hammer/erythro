@@ -1,0 +1,7 @@
+namespace tokenizer
+
+/// Error returned while loading or validating a tokenizer definition.
+@derive(Show)
+pub struct LoadError {
+    pub msg: str
+}

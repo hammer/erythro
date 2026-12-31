@@ -12,15 +12,35 @@ test "dry run counts the training graph and excludes the dense prefix from trace
 
 test "resume key follows examples and schedule but ignores early stop and output locations" {
     let r = Recipe { checkpoint: "a", stop_after: 3 }
-    let batches: Vec<Vec<i32>> = [[2, 3], [0, 1]]
-    let key = identity(r, 42, batches, 17)
+    let key = identity(r, 42, "bytes/123", 17)
     r.stop_after = 0
     r.checkpoint = "b"
-    assert identity(r, 42, batches, 17) == key
-    assert identity(r, 42, batches, 18) != key
-    assert identity(r, 42, [[2, 3], [1, 0]], 17) != key
+    assert identity(r, 42, "bytes/123", 17) == key
+    assert identity(r, 42, "bytes/123", 18) != key
+    assert identity(r, 42, "bytes/456", 17) != key
     r.training.optimizer.warmup = 1
-    assert identity(r, 42, batches, 17) != key
+    assert identity(r, 42, "bytes/123", 17) != key
+}
+
+test "streaming token trials validate dense Llama lookahead, shuffle, and segment packing" {
+    let r = std.json.decode<Recipe>(r#"{"training":{"model":{"shifted_labels":true,"vocab":512}},"trial":{"token_files":["train.bin","val.bin"],"shuffle":true,"pack_segments":true}}"#)?
+    assert r.validation_error() is .None
+    let a = provide { hemax.Trace.Local } { r.training.compile() }
+    let plan = inspect(r.training, r.trial.steps, a)
+    assert plan.scored_targets_per_batch == 2 * 8
+
+    // Mutually exclusive source options and incompatible flags are rejected.
+    let bad_both = r.clone()
+    bad_both.trial.manifest = "manifest.json"
+    assert bad_both.validation_error() is .Some(_)
+
+    let bad_order = r.clone()
+    bad_order.trial.row_order = "order.bin"
+    assert bad_order.validation_error() is .Some(_)
+
+    let bad_cudnn = r.clone()
+    bad_cudnn.training.cudnn_attention = true
+    assert bad_cudnn.validation_error() is .Some(_)
 }
 
 test "a paired sweep cannot overwrite previous seeds' artifacts" {

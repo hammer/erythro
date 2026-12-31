@@ -18,8 +18,8 @@ priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.s
     check_recipe(r)?
     hemax.require_ffi_opt_in(c.kernels, allow_ffi)?
     if job.window < 1 || job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
-        c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch {
-        std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam and unmodified cross-entropy")
+        c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch || r.trial.pack_segments {
+        std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam, no pack_segments and unmodified cross-entropy")
         fail hemax.PjrtError.InvalidTrial
     }
     let stage = hemax.stage_range(c.model.layers, job.stages, 0)
@@ -376,7 +376,7 @@ priv struct PipelineReport {
     peak_bytes: Vec<u64> = []
 }
 
-priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, std.sys.IoError, std.Malformed, StorageError } {
+priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, std.sys.IoError, std.Malformed, std.json.Bad, StorageError } {
     let r = job.recipe
     let c = r.training
     let blocks: Vec<Block> = []
@@ -392,19 +392,21 @@ priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tas
         stats.compile_ns.push(std.sys.Clock.now() - t)
     }
     let seed = r.trial.seeds[0]
-    let batches = hemax.native_batches(c.model, r.trial)?
-    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, graph, batches, seed) }
-    let source: Option<hemax.SafeWeights> = .None
+    let source = open_source(c.model, r.trial)?
+    let held = source.held()?
+    let data_fp = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { source.fingerprint()? }
+    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, graph, data_fp, seed) }
+    let source_weights: Option<hemax.SafeWeights> = .None
     if !r.trial.initial_weights.is_empty() {
         let hf = hemax.open_weights(r.trial.initial_weights, weights)?
         if !key.is_empty() { key = "$key/hf/${hf.fingerprint(weights)?}" }
-        source = .Some(move hf)
+        source_weights = .Some(move hf)
     }
     let states: Vec<Map<str, u64>> = []
     let start = 0u64
     for i in 0..job.stages {
         if r.resume.is_empty() {
-            states.push(start_block(p, blocks[i], seed, c.model.layers, source)?)
+            states.push(start_block(p, blocks[i], seed, c.model.layers, source_weights)?)
         } else {
             let (step, state) = load_state("${r.resume}/stage-$i", "$key/stage-$i", p, blocks[i].adam)?
             if (i > 0 && step != start) || step >= r.end() { fail StorageError.Incompatible }
@@ -414,12 +416,13 @@ priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tas
     }
     if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
     if !r.checkpoint.is_empty() { std.sys.Fs.make_dir_all(r.checkpoint)? }
-    stats.initial_loss = advance_pipeline(p, blocks, mut states, job, batches[0], start, false)?.loss
+    stats.initial_loss = advance_pipeline(p, blocks, mut states, job, held.tokens, start, false)?.loss
     for i in start..r.end() {
         let step = i + 1
-        let item = advance_pipeline(p, blocks, mut states, job, batches[step], step, true)?
+        let batch = source.train_step(step)?
+        let item = advance_pipeline(p, blocks, mut states, job, batch.tokens, step, true)?
         if step == r.end() || (r.validate_every > 0 && step % r.validate_every == 0) {
-            item.held = .Some(advance_pipeline(p, blocks, mut states, job, batches[0], step, false)?.loss)
+            item.held = .Some(advance_pipeline(p, blocks, mut states, job, held.tokens, step, false)?.loss)
         }
         if !r.checkpoint.is_empty() && (step == r.end() || (r.save_every > 0 && step % r.save_every == 0)) {
             for j in 0..job.stages {

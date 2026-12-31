@@ -1,0 +1,12 @@
+namespace corpus
+
+/// Errors returned while reading, validating, or packing a token corpus.
+@derive(Show)
+pub enum CorpusError {
+    InvalidFormat { msg: str }
+    InvalidData { msg: str }
+    Overlap { msg: str }
+    VocabMismatch { expected: u64, found: u64 }
+    MissingField { field: str }
+    Unsupported { msg: str }
+}

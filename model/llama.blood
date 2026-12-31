@@ -12,8 +12,14 @@ pub struct Llama {
     layers: u64 = 2
     heads: u64 = 4
     kv_heads: u64 = 2
+    shifted_labels: bool = false
     variants: Variants = Variants {}
     deepseek: Option<DeepSeek> = .None
+}
+
+/// True when each input row carries `length + 1` tokens so the last position has a real next-token label.
+pub fn Llama.has_lookahead(model: Llama) -> bool {
+    model.deepseek is .Some(_) || model.shifted_labels
 }
 
 /// Master weights and loss stay in FP32. Upcast rotates before widening Q and K.
@@ -358,7 +364,7 @@ priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, token
     } else {
         let scores = contract_to(final, head, left, right, .F32, backward)
         logits = .Some(scores.cast(compute))
-        let labels = if c.deepseek is .Some(_) { data.slice(1, 1, c.length + 1, 1) } else { next_position(tokens) }
+        let labels = if c.has_lookahead() { data.slice(1, 1, c.length + 1, 1) } else { next_position(tokens) }
         if recipe is .Vanilla(cfg) && cfg.output is .Sample {
             bank.trace_outputs.push(labels.named("labels"))
             bank.trace_outputs.push(scores.named("logits"))

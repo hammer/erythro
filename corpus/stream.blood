@@ -1,0 +1,347 @@
+namespace corpus
+
+/// One materialized training or validation batch ready for PJRT upload.
+pub struct TokenBatch {
+    pub tokens: Vec<i32>
+    pub segments: Option<Vec<i32>> = .None
+    pub weights: Option<Vec<f32>> = .None
+}
+
+/// Deterministic 4-round Feistel cycle-walking permutation on `0..n` in O(1) memory.
+@overflow(wrap)
+priv fn feistel_mix(x: u64, key: u64) -> u64 {
+    let z = (x ^ key) + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Map `index` in `0..n` bijectively to another index in `0..n` using `seed`.
+@overflow(wrap)
+pub fn permute_index(index: u64, n: u64, seed: u64) -> u64 {
+    assert index < n
+    if n <= 1 { return 0 }
+    let bits = 1u64
+    while (1u64 << (bits * 2)) < n { bits += 1 }
+    let mask = (1u64 << bits) - 1
+    let v = index
+    loop {
+        let lo = v & mask
+        let hi = (v >> bits) & mask
+        for round in 0u64..4u64 {
+            let k = feistel_mix(seed ^ (round * 0x517cc1b727220a95u64), n)
+            let next_lo = hi
+            let next_hi = lo ^ (feistel_mix(hi, k) & mask)
+            lo = next_lo
+            hi = next_hi
+        }
+        v = (hi << bits) | lo
+        if v < n { return v }
+    }
+}
+
+/// Load an explicit permutation file of little-endian u32 row IDs (PithTrain `indices` format).
+pub fn load_row_order(path: str, required: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let n = std.sys.Fs.size(fd)?
+    let pool = n / 4
+    if pool < required || n % 4 != 0 || pool > 16777216 {
+        fail .InvalidData { msg: "invalid row_order length in $path" }
+    }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, n)?
+    let seen = Vec.filled<bool>(pool, false)
+    let order = Vec.with_capacity<u64>(pool)
+    for row in 0..pool {
+        let id = std.bytes.load_u32_le(raw, row * 4).to_u64()
+        if id >= pool || seen[id] {
+            fail .InvalidData { msg: "row_order is not a permutation in $path" }
+        }
+        seen[id] = true
+        order.push(id)
+    }
+    order
+}
+
+/// One split backed by one or more `.bin` shard files.
+pub struct SplitStream {
+    pub shards: Vec<ShardLayout>
+    pub shard_offsets: Vec<u64>
+    pub total_tokens: u64
+    pub has_splits: bool
+}
+
+pub fn SplitStream.open(paths: [str]) -> SplitStream needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if paths.is_empty() {
+        fail .InvalidData { msg: "expected at least one shard file" }
+    }
+    let shards: Vec<ShardLayout> = []
+    let offsets: Vec<u64> = []
+    let total = 0u64
+    let all_splits = true
+    for path in paths {
+        let layout = inspect_shard(path)?
+        if layout.token_count == 0 {
+            fail .InvalidData { msg: "empty token shard: $path" }
+        }
+        if layout.doc_count == 0 { all_splits = false }
+        offsets.push(total)
+        total += layout.token_count
+        shards.push(move layout)
+    }
+    SplitStream { shards, shard_offsets: offsets, total_tokens: total, has_splits: all_splits }
+}
+
+/// Number of complete rows available at row stride `length` with `extra` look-ahead tokens.
+pub fn SplitStream.available_rows(s: SplitStream, length: u64, extra: u64) -> u64 {
+    if length == 0 || s.total_tokens <= extra { return 0 }
+    (s.total_tokens - extra) / length
+}
+
+priv fn SplitStream.locate_shard(s: SplitStream, pos: u64) -> u64 {
+    let lo = 0u64
+    let hi = s.shards.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.shard_offsets[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Read `count` consecutive tokens starting at global offset `pos` across shard boundaries.
+pub fn SplitStream.read_tokens_into(s: SplitStream, pos: u64, count: u64, vocab: u64, mut out: Vec<i32>) needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if pos + count > s.total_tokens {
+        fail .InvalidData { msg: "requested token range exceeds split size" }
+    }
+    let rem = count
+    let cur = pos
+    let idx = s.locate_shard(cur)
+    while rem > 0 {
+        let shard = s.shards[idx]
+        let local = cur - s.shard_offsets[idx]
+        let take = std.num.min(rem, shard.token_count - local)
+        read_shard_tokens(shard, local, take, vocab, mut out)?
+        cur += take
+        rem -= take
+        idx += 1
+    }
+}
+
+/// Collect global document boundary offsets intersecting `[start, end)`.
+pub fn SplitStream.splits_in_range(s: SplitStream, start: u64, end: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if !s.has_splits || start >= end { return [] }
+    let out: Vec<u64> = []
+    let cur = start
+    let idx = s.locate_shard(cur)
+    while cur < end && idx < s.shards.len() {
+        let shard = s.shards[idx]
+        let base = s.shard_offsets[idx]
+        let local_start = cur - base
+        let local_end = std.num.min(shard.token_count, end - base)
+        let local_splits = read_shard_splits_in_range(shard, local_start, local_end)?
+        for v in local_splits { out.push(base + v) }
+        cur = base + local_end
+        idx += 1
+    }
+    out
+}
+
+/// Deterministic streaming fingerprint of all shard bytes (O(1) RAM).
+pub fn SplitStream.fingerprint(s: SplitStream) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = std.hash.FNV_BASIS
+    for shard in s.shards {
+        let fh = file_fnv1a_streaming(shard.path)?
+        let tmp: Vec<u8> = []
+        tmp.push_u64_le(shard.token_count)
+        tmp.push_u64_le(fh)
+        h = std.hash.fnv1a_from(h, tmp)
+    }
+    h
+}
+
+/// Configuration for opening a `TokenStream`.
+pub struct StreamConfig {
+    pub batch: u64
+    pub length: u64
+    pub vocab: u64
+    pub steps: u64
+    pub lookahead: bool = false
+    pub shuffle: bool = false
+    pub data_seed: u64 = 0
+    pub pack_segments: bool = false
+    pub row_order: str = ""
+}
+
+/// Streaming O(batch)-RAM reader over train and validation token splits.
+pub struct TokenStream {
+    pub train: SplitStream
+    pub validation: SplitStream
+    pub batch: u64
+    pub length: u64
+    pub lookahead: bool
+    pub vocab: u64
+    pub steps: u64
+    pub shuffle: bool
+    pub data_seed: u64
+    pub pack_segments: bool
+    pub row_order: Vec<u64>
+    pub pool_rows: u64
+    pub manifest_vocab: Option<u64> = .None
+}
+
+/// Open explicit train and validation shard path lists.
+pub fn TokenStream.open(train_paths: [str], val_paths: [str], cfg: StreamConfig) -> TokenStream needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if cfg.batch == 0 || cfg.length < 2 || cfg.steps == 0 {
+        fail .InvalidData { msg: "batch, length >= 2, and steps must be positive" }
+    }
+    let extra = if cfg.lookahead { 1u64 } else { 0u64 }
+    let train = SplitStream.open(train_paths)?
+    let validation = SplitStream.open(val_paths)?
+    let required_rows = cfg.steps * cfg.batch
+    let avail_train = train.available_rows(cfg.length, extra)
+    let avail_val = validation.available_rows(cfg.length, extra)
+    if avail_train < required_rows {
+        fail .InvalidData { msg: "train split has $avail_train rows, need $required_rows" }
+    }
+    if avail_val < cfg.batch {
+        fail .InvalidData { msg: "validation split has $avail_val rows, need ${cfg.batch}" }
+    }
+    if cfg.pack_segments && (!train.has_splits || !validation.has_splits) {
+        fail .InvalidFormat { msg: "pack_segments requires document split tables in both train and validation shards" }
+    }
+    let order: Vec<u64> = if cfg.row_order.is_empty() { [] } else { load_row_order(cfg.row_order, required_rows)? }
+    let pool_rows = if order.is_empty() { avail_train } else { order.len() }
+    if !order.is_empty() && avail_train < pool_rows {
+        fail .InvalidData { msg: "row_order references $pool_rows rows but train split has $avail_train" }
+    }
+    let stream = TokenStream {
+        train, validation, batch: cfg.batch, length: cfg.length, lookahead: cfg.lookahead,
+        vocab: cfg.vocab, steps: cfg.steps, shuffle: cfg.shuffle, data_seed: cfg.data_seed,
+        pack_segments: cfg.pack_segments, row_order: order, pool_rows,
+    }
+    if required_rows <= 4096 {
+        stream.check_small_disjoint()?
+    }
+    stream
+}
+
+/// Open a corpus described by a `manifest.json`, validating `vocab_size` against `cfg.vocab`.
+pub fn TokenStream.open_manifest(manifest_path: str, cfg: StreamConfig) -> TokenStream needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, CorpusError } {
+    let m = load_manifest(manifest_path)?
+    if m.vocab_size > 0 && m.vocab_size != cfg.vocab {
+        fail .VocabMismatch { expected: m.vocab_size, found: cfg.vocab }
+    }
+    let train_paths = resolve_split_paths(manifest_path, m.train, "train.bin")
+    let val_paths = resolve_split_paths(manifest_path, m.validation, "validation.bin")
+    let s = TokenStream.open(train_paths, val_paths, cfg)?
+    s.manifest_vocab = if m.vocab_size > 0 { .Some(m.vocab_size) } else { .None }
+    s
+}
+
+priv fn TokenStream.check_small_disjoint(s: TokenStream) needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let val_hashes: Set<u64> = Set.new()
+    let buf = Vec.with_capacity<i32>(s.length)
+    for j in 0..s.batch {
+        buf.clear()
+        s.validation.read_tokens_into(j * s.length, s.length, s.vocab, mut buf)?
+        val_hashes.insert(hash_row_i32(buf))
+    }
+    for i in 0..(s.steps * s.batch) {
+        let row = s.train_row_index(i)
+        buf.clear()
+        s.train.read_tokens_into(row * s.length, s.length, s.vocab, mut buf)?
+        if val_hashes.contains(hash_row_i32(buf)) {
+            let vbuf = Vec.with_capacity<i32>(s.length)
+            for j in 0..s.batch {
+                vbuf.clear()
+                s.validation.read_tokens_into(j * s.length, s.length, s.vocab, mut vbuf)?
+                if buf == vbuf {
+                    fail .Overlap { msg: "training and validation splits share an identical sequence" }
+                }
+            }
+        }
+    }
+}
+
+pub fn TokenStream.train_row_index(s: TokenStream, flat_index: u64) -> u64 {
+    if !s.row_order.is_empty() { return s.row_order[flat_index] }
+    if s.shuffle { return permute_index(flat_index, s.pool_rows, s.data_seed) }
+    flat_index
+}
+
+priv fn TokenStream.build_batch(s: TokenStream, split: SplitStream, row_ids: [u64]) -> TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let input_len = if s.lookahead { s.length + 1 } else { s.length }
+    let tokens = Vec.with_capacity<i32>(row_ids.len() * input_len)
+    for id in row_ids {
+        split.read_tokens_into(id * s.length, input_len, s.vocab, mut tokens)?
+    }
+    if !s.pack_segments {
+        return TokenBatch { tokens }
+    }
+    let segments = Vec.with_capacity<i32>(row_ids.len() * s.length)
+    let weights = Vec.with_capacity<f32>(row_ids.len() * s.length)
+    for id in row_ids {
+        let start = id * s.length
+        let end = start + input_len
+        let boundaries = split.splits_in_range(start, end)?
+        let b_idx = 0u64
+        let seg_id = 0i32
+        let row_segs = Vec.with_capacity<i32>(input_len)
+        for j in 0..input_len {
+            let pos = start + j
+            while b_idx < boundaries.len() && pos >= boundaries[b_idx] {
+                b_idx += 1
+                seg_id += 1
+            }
+            row_segs.push(seg_id)
+        }
+        for j in 0..s.length {
+            segments.push(row_segs[j])
+            if s.lookahead {
+                weights.push(if row_segs[j] == row_segs[j + 1] { 1.0f32 } else { 0.0f32 })
+            } else if j + 1 == s.length {
+                weights.push(0.0f32)
+            } else {
+                weights.push(if row_segs[j] == row_segs[j + 1] { 1.0f32 } else { 0.0f32 })
+            }
+        }
+    }
+    TokenBatch { tokens, segments: .Some(move segments), weights: .Some(move weights) }
+}
+
+/// Read the fixed held-out validation batch (`row 0..batch`).
+pub fn TokenStream.held_batch(s: TokenStream) -> TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let rows: Vec<u64> = [i for i in 0..s.batch]
+    s.build_batch(s.validation, rows)?
+}
+
+/// Read training batch for 1-indexed `step` (`1..=steps`).
+pub fn TokenStream.train_batch(s: TokenStream, step: u64) -> TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    assert step >= 1 && step <= s.steps
+    let base = (step - 1) * s.batch
+    let rows = Vec.with_capacity<u64>(s.batch)
+    for i in 0..s.batch { rows.push(s.train_row_index(base + i)) }
+    s.build_batch(s.train, rows)?
+}
+
+/// Deterministic streaming fingerprint covering both splits, permutation mode, and packing.
+pub fn TokenStream.fingerprint(s: TokenStream) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let th = s.train.fingerprint()?
+    let vh = s.validation.fingerprint()?
+    let oh = std.hash.FNV_BASIS
+    if !s.row_order.is_empty() {
+        let tmp = Vec.with_capacity<u8>(s.row_order.len() * 8)
+        for id in s.row_order { tmp.push_u64_le(id) }
+        oh = std.hash.fnv1a(tmp)
+    }
+    let sh = if s.shuffle { "1" } else { "0" }
+    let pk = if s.pack_segments { "1" } else { "0" }
+    let la = if s.lookahead { "1" } else { "0" }
+    "tokens/$th/$vh/$oh/$sh/$pk/$la/${s.data_seed}/${s.pool_rows}"
+}
+
+priv fn hash_row_i32(row: [i32]) -> u64 {
+    let bytes = Vec.with_capacity<u8>(row.len() * 4)
+    for id in row { bytes.push_u32_le(id.to_u32()) }
+    std.hash.fnv1a(bytes)
+}

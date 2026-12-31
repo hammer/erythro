@@ -70,10 +70,11 @@ priv fn check_comparison(c: Comparison) needs { std.sys.Stdio } fails { hemax.Pj
 
 /// Alternate execution order across seeds, holding only one live training state.
 /// Score with held-out next-token cross-entropy, independent of training penalties.
-pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, std.Malformed, StorageError, std.sys.IoError } {
+pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_comparison(c)?
     let begin = std.sys.Clock.now()
-    let batches = hemax.native_batches(c.baseline.model, c.trial)?
+    let source = open_source(c.baseline.model, c.trial)?
+    let held = source.held()?
     let a = Recipe { training: c.baseline.clone(), trial: c.trial.clone() }
     let b = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
     let base = prepare(p, a)?
@@ -86,11 +87,11 @@ pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Uns
     for seed in c.trial.seeds {
         let candidate_first = pairs.len() % 2 == 1
         let (baseline, candidate) = if candidate_first {
-            let edited = outcome(train_seed(edit, p, b, batches, seed, mut first)?)
-            (outcome(train_seed(base, p, a, batches, seed, mut first)?), edited)
+            let edited = outcome(train_seed(edit, p, b, source, held, "", seed, mut first)?)
+            (outcome(train_seed(base, p, a, source, held, "", seed, mut first)?), edited)
         } else {
-            let original = outcome(train_seed(base, p, a, batches, seed, mut first)?)
-            (original, outcome(train_seed(edit, p, b, batches, seed, mut first)?))
+            let original = outcome(train_seed(base, p, a, source, held, "", seed, mut first)?)
+            (original, outcome(train_seed(edit, p, b, source, held, "", seed, mut first)?))
         }
         let loss_delta = candidate.loss - baseline.loss
         total += loss_delta.to_f64()

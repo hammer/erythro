@@ -119,32 +119,32 @@ priv fn dump_routes(p: hemax.Pjrt, m: hemax.Llama, count: u64, result: Map<str, 
 
 /// Run a synchronous update. Consume the returned state on the next call.
 /// Timing covers batch transfer, execution, and metric reads, excluding file I/O.
-pub fn Engine.advance(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+pub fn Engine.advance(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let staged: Map<str, u64> = Map.new()
-    e.advance_staged(p, mut state, tokens, step, routes, mut staged, [])?
+    e.advance_staged(p, mut state, batch, step, routes, mut staged, .None)?
 }
 
 // At most one update is in flight. The next batch may upload while it runs,
 // but no donated state can be inspected until the completion event is ready.
-priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str, mut staged: Map<str, u64>, following: [i32]) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let m = e.training.model
-    if tokens.len() != m.batch * m.input_length() || e.training.trace_routes != !routes.is_empty() {
+    if batch.tokens.len() != m.batch * m.input_length() || e.training.trace_routes != !routes.is_empty() {
         fail hemax.PjrtError.InvalidFeed
     }
-    for token in tokens {
+    for token in batch.tokens {
         if token < 0 || token.to_u64() >= m.vocab { fail hemax.PjrtError.InvalidFeed }
     }
     let begin = std.sys.Clock.now()
     let feed = state.clone()
     if staged.is_empty() {
-        add_training_batch(p, mut feed, e.training, tokens)?
+        add_training_batch(p, mut feed, e.training, batch)?
     } else {
         for key in staged.keys_view() { feed.insert(key.clone(), hemax.get_buffer(staged, key)?) }
         staged = Map.new()
     }
     let pending = p.submit(e.update, feed)?
-    if !following.is_empty() {
-        prefetch_native_batch(p, mut staged, feed, e.training, following) catch {
+    if following is .Some(next_batch) {
+        prefetch_native_batch(p, mut staged, feed, e.training, next_batch) catch {
             err => {
                 let _ = p.finish(move pending)?
                 fail err
@@ -169,12 +169,12 @@ priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>
     Step { step, train_loss, learning_rate, gradient_norm, clip_scale, update_ns }
 }
 
-pub fn Engine.evaluate(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+pub fn Engine.evaluate(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
-priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, StorageError, std.sys.IoError } {
-    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, batches, seed) }
+priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, held: corpus.TokenBatch, data_fp: str, seed: u64, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, StorageError, std.sys.IoError } {
+    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, data_fp, seed) }
     let weights: Option<hemax.SafeWeights> = if r.trial.initial_weights.is_empty() {
         .None
     } else {
@@ -201,17 +201,28 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, 
         std.sys.Stdio.eprintln("checkpoint step must precede the requested end")
         fail StorageError.Incompatible
     }
-    let (initial_loss, _) = e.evaluate(p, state, batches[0])?
+    let (initial_loss, _) = e.evaluate(p, state, held)?
     let steps: Vec<Step> = []
     let staged: Map<str, u64> = Map.new()
+    let pending_batch: Option<corpus.TokenBatch> = .None
     for i in (start + 1)..=r.end() {
+        let current = match std.mem.replace(mut pending_batch, .None) {
+            .Some(b) => move b
+            .None => source.train_step(i)?
+        }
         let validate = r.validate_every > 0 && i % r.validate_every == 0 && i < r.end()
         // Evaluation releases non-state buffers. Start the next pipeline after it.
-        let following: [i32] = if r.prefetch && !validate && i < r.end() { batches[i + 1] } else { [] }
-        let item = e.advance_staged(p, mut state, batches[i], i, r.routes, mut staged, following)?
+        let following: Option<corpus.TokenBatch> = if r.prefetch && !validate && i < r.end() {
+            let next_b = source.train_step(i + 1)?
+            pending_batch = .Some(next_b.clone())
+            .Some(move next_b)
+        } else {
+            .None
+        }
+        let item = e.advance_staged(p, mut state, current, i, r.routes, mut staged, following)?
         if first == 0 { first = std.sys.Clock.now() }
         if validate {
-            let (loss, _) = e.evaluate(p, state, batches[0])?
+            let (loss, _) = e.evaluate(p, state, held)?
             item.validation = .Some(loss)
         }
         if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
@@ -219,29 +230,31 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, 
         }
         steps.push(item)
     }
-    let (loss, expert_counts) = e.evaluate(p, state, batches[0])?
+    let (loss, expert_counts) = e.evaluate(p, state, held)?
     steps[steps.len() - 1].validation = .Some(loss)
     if !r.export_hf.is_empty() { export_weights(r.export_hf, p, e.update.inputs, r.training, state)? }
     p.keep(Map.new())?
     Run { seed, start, initial_loss, loss, steps, expert_counts }
 }
 
-/// Train one recipe across paired seeds, reusing both executables and all batches.
-pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, std.Malformed, StorageError, std.sys.IoError } {
+/// Train one recipe across paired seeds, reusing both executables and streaming batches.
+pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_recipe(r)?
     if !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
         std.sys.Stdio.eprintln("export_hf requires a fresh directory")
         fail hemax.PjrtError.InvalidTrial
     }
     let begin = std.sys.Clock.now()
-    let batches = hemax.native_batches(r.training.model, r.trial)?
+    let source = open_source(r.training.model, r.trial)?
+    let held = source.held()?
+    let data_fp = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { source.fingerprint()? }
     if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
     let compile_begin = std.sys.Clock.now()
     let engine = prepare(p, r)?
     let trace_compile_ns = std.sys.Clock.now() - compile_begin
     let runs: Vec<Run> = []
     let first = 0u64
-    for seed in r.trial.seeds { runs.push(train_seed(engine, p, r, batches, seed, mut first)?) }
+    for seed in r.trial.seeds { runs.push(train_seed(engine, p, r, source, held, data_fp, seed, mut first)?) }
     let peak_bytes = if r.profile_memory { p.peak_bytes(engine.plan.partitions)? } else { [] }
     Report { plan: engine.plan, runs, peak_bytes, link_ns: engine.link_ns, prepare_ns: engine.prepare_ns, first_update_ns: first - opened_at, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
 }
