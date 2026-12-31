@@ -57,3 +57,19 @@ test "DCLM provides next-token labels across row and update boundaries" {
         assert invalid is .None
     }
 }
+
+test "native DeepSeek validation holds only one local microbatch and returns aggregated diagnostics" {
+    let c = tiny_deepseek()
+    c.model.batch = 32
+    c.microbatches = 4
+    c.axes = [Axis { name: "data", size: 2 }]
+    let graph = provide { Trace.Local } { c.native_score(false).0 }
+    let inputs: Map<str, Vec<u64>> = Map.new()
+    for port in graph.inputs { inputs.insert(port.name.clone(), port.shape.clone()) }
+    assert inputs.lookup("tokens") == .Some([4, 5])
+    assert inputs.lookup("weights") == .Some([4, 4])
+    assert inputs.lookup("step") is .None
+    assert graph.outputs.len() == 2
+    assert graph.outputs[0].name == "loss"
+    assert graph.outputs[1].name == "model.layers.1.mlp.counts"
+}

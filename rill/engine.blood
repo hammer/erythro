@@ -73,7 +73,7 @@ pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.
     let update = p.prepare_linked(linked)?
     let update_ns = std.sys.Clock.now() - start
     let (evaluation, score_sites) = provide { erythro.Trace.Local } {
-        if r.check_finite { r.training.checked_score() } else { (r.training.score(), Vec.new<str>()) }
+        r.training.native_score(r.check_finite)
     }
     let score_start = std.sys.Clock.now()
     let scorer = p.prepare(evaluation)?

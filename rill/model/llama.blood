@@ -398,6 +398,10 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
 
 /// Score an unrolled decoder with the same forward math and no training z-loss.
 priv fn score_program(c: Training) -> Program needs { Trace } {
+    score_outputs(c, true)
+}
+
+priv fn score_outputs(c: Training, examples: bool) -> Program needs { Trace } {
     assert c.validation_error() is .None
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
     let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
@@ -405,7 +409,7 @@ priv fn score_program(c: Training) -> Program needs { Trace } {
     let forward = forward_pass(c.model, compute, .Vanilla(v), 0.0)
     let outputs: Vec<Output> = [forward.loss.named("loss")]
     if c.audit {
-        if c.model.deepseek is .Some(_) {
+        if examples && c.model.deepseek is .Some(_) {
             let logits = forward.logits ?? forward.loss
             outputs.push(logits.named("logits"))
         }
@@ -413,7 +417,7 @@ priv fn score_program(c: Training) -> Program needs { Trace } {
             let path = "model.layers.${i + c.model.variants.moe_dense_layers}.mlp"
             let ids = forward.bank.routes[i]
             let shape: Vec<u64> = [c.model.batch, c.model.length, c.model.variants.moe_top_k]
-            outputs.push(ids.reshape(shape).named("$path.routes"))
+            if examples { outputs.push(ids.reshape(shape).named("$path.routes")) }
             outputs.push(assignment_counts(ids, c.model.variants.moe_experts).named("$path.counts"))
         }
     }

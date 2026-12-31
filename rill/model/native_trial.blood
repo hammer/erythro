@@ -140,7 +140,7 @@ pub fn checked_loss(p: Pjrt, results: Map<str, u64>) -> f32 needs { std.Unsafe, 
 
 // The score graph always names layers individually. Unstack only at the
 // validation boundary, leaving all optimizer steps resident on the device.
-pub fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, sites: Vec<str>, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+priv fn evaluate_chunk(p: Pjrt, train: PjrtProgram, score: PjrtProgram, sites: Vec<str>, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in score.inputs {
         if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
@@ -157,7 +157,7 @@ pub fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, sites: V
             }
         }
     }
-    // The scorer uses the full validation batch and replica zero.
+    // The scorer executes one validation chunk on replica zero.
     upload_batch(p, mut feed, c, held, 1, -1)?
     let results = p.execute(score, feed)?
     if !sites.is_empty() { check_numerics(p, results, sites, "validation")? }
@@ -236,7 +236,7 @@ pub fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs 
     let begin = std.sys.Clock.now()
     let a = provide { Trace.Local } { c.compile() }
     let train = p.prepare_linked(link_files(move a, c.kernels)?)?
-    let score = provide { Trace.Local } { p.prepare(c.score())? }
+    let score = provide { Trace.Local } { p.prepare(c.native_score(false).0)? }
     let trace_compile_ns = std.sys.Clock.now() - begin
     let trials: Vec<NativeResult> = []
     for seed in t.seeds { trials.push(run_native(p, train, score, c, batches, seed, t.initial_weights)?) }

@@ -184,9 +184,8 @@ def verify_resume(recipe, plugin):
         data = recipe["trial"] | {"files": ["train.bin", "held.bin"]}
 
         def run(name, **kwargs):
-            spec = dict(
-                training=recipe["training"], trial=data, checkpoint=name, **kwargs
-            )
+            training = recipe["training"] | {"audit": True} | kwargs.pop("training", {})
+            spec = dict(training=training, trial=data, checkpoint=name, **kwargs)
             return json.loads(
                 subprocess.check_output(
                     [RILL, "train", plugin, json.dumps(spec)], cwd=root
@@ -201,6 +200,13 @@ def verify_resume(recipe, plugin):
         assert (Path(root) / "full").read_bytes() == (
             Path(root) / "resumed"
         ).read_bytes()
+        streamed = run("micro", training={"microbatches": 2})
+        for metric in ["initial_loss", "loss"]:
+            np.testing.assert_allclose(
+                streamed[metric], full[metric], atol=2e-6, rtol=0
+            )
+        assert streamed["expert_counts"] == full["expert_counts"]
+        assert sum(full["expert_counts"]["model.layers.1.mlp.counts"]) == 2 * 8 * 6
 
 
 def main():
