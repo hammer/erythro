@@ -26,3 +26,11 @@ For a smoke test use a new root and add `--task Q7 --rounds 1` for two sessions.
 The shared subset covers configuration, rotary positions, the feed-forward block, normalization and clipping. The other seven questions and eight operational or implementation challenges have different prerequisites. This is a subset with a different model and review procedure from the paper. The scripts contain neither benchmark answers nor a replacement for human grading.
 
 Run `python -m unittest discover -s benchmarks/ate` for offline checks without launching agents.
+
+## Check whether a bad edit survives local validation
+
+Run `python benchmarks/ate/check_local.py .pjrt` after setting up [CPU PJRT](../../PJRT.md). The driver copies only Blood sources into a temporary workspace and builds a clean executable and four independent faulty versions. It reverses causality, halves gather gradients, drops the next-token shift, and zeros first moments on restore. It uses the [tiny DeepSeek recipe](../../rill/examples/deepseek-tiny.json) at three initialization seeds, disables the PJRT executable cache and checks a fresh clean process at every seed. It does not launch GPU jobs or agent sessions.
+
+Each JSON line includes the measured build time, wall time for one [comparison](../../tools/diagnose.py) and first difference. A broken build or command is a failed experiment. A faulty executable must produce the expected diagnosis and a nonzero exit status. The summary counts how many faulty candidates would have passed the CPU gate. The combined time charges one build per diagnostic, even though the driver reuses each binary across seeds. Build times can include compiler cache hits.
+
+These public mutations are development checks for [#10](https://github.com/hammer/erythro/issues/10). Keep this directory outside agent archives, as the [driver](run.py) does. In held-out comparisons use different edits, a fresh checkout per attempt and an external grader. Record every diagnosis, repair and GPU admission alongside agent time and token use. Passing the CPU checks alone establishes neither agent productivity nor production-scale correctness.

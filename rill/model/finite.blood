@@ -3,7 +3,7 @@ namespace erythro
 /// Instrument the unrolled, single-device training update, including its gradients.
 pub fn Training.checked_update(c: Training) -> (Artifact, Vec<str>) needs { Trace } {
     assert c.axes.is_empty()
-    checked_program(training_program(c))
+    checked_program(training_program(c, .Update))
 }
 
 /// Instrument held-out evaluation independently of the training update.

@@ -94,3 +94,20 @@ test "active expert branch changes at the microbatch assignment threshold" {
     r.training.microbatches = 2
     assert branches(r).lookup("experts") == .Some("erythro.gathered_swiglu")
 }
+
+test "sampling preserves update slots, exposes raw gradients and confines probes to diagnostics" {
+    let c = erythro.Training { donate: true, model: erythro.Llama { layers: 1 } }
+    let normal = provide { erythro.Trace.Local } { c.compile() }
+    let observed = provide { erythro.Trace.Local } { c.sample_update() }
+    let shapes: Map<str, Vec<u64>> = Map.new()
+    for port in observed.outputs { shapes.insert(port.name.clone(), port.shape.clone()) }
+    assert shapes.lookup("causal_mask") == .Some([2, 8, 8])
+    assert shapes.lookup("labels") == .Some([2, 8])
+    for port in normal.outputs {
+        assert shapes.lookup(port.name) == .Some(port.shape.clone())
+        if port.name.ends_with(".weight") && !port.name.starts_with("mu/") && !port.name.starts_with("nu/") {
+            assert shapes.lookup("grad/${port.name}") == .Some(port.shape.clone())
+        }
+        assert !port.name.starts_with("grad/") && port.name != "causal_mask"
+    }
+}

@@ -29,9 +29,9 @@ pub fn Training.branches(c: Training) -> Map<str, str> {
         }
     }
     if c.linked_loss {
-        active.insert("loss", "forward_pass")
+        active.insert("loss", "head_loss")
     } else {
-        active.insert("labels", if ds { "forward_pass" } else { "next_position" })
+        active.insert("labels", if ds { "head_loss" } else { "next_position" })
         active.insert("loss", "cross_entropy")
     }
     if c.scan_layers { active.insert("scan", "differentiate_layers") }

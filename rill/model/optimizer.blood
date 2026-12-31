@@ -102,9 +102,18 @@ pub fn Llama.update(c: Llama) -> Program needs { Trace } {
 }
 
 priv fn with_loss(run: Pass, a: Adam) -> Program needs { Trace } {
-    let out = adam_state(run, a)
-    out.push(run.model.loss.named("loss"))
-    for output in run.model.bank.trace_outputs { out.push(output.clone()) }
+    let state = adam_state(run, a)
+    let out: Vec<Output> = []
+    if run.model.bank.recipe is .Vanilla(cfg) && cfg.output is .Sample {
+        for output in run.model.bank.trace_outputs { out.push(output.clone()) }
+        out.push(run.model.loss.named("loss"))
+        for i in 0..run.grads.len() { out.push(run.grads[i].named("grad/${run.model.bank.names[i]}")) }
+        for output in state { out.push(output.clone()) }
+    } else {
+        out = move state
+        out.push(run.model.loss.named("loss"))
+        for output in run.model.bank.trace_outputs { out.push(output.clone()) }
+    }
     let p = freeze(out)
     p.set_layers(run.layers)
     p

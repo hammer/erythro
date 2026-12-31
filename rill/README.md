@@ -137,6 +137,25 @@ python tools/query.py --symbol train_seed --callers 2
 
 The mesh example partitions dimension one of the microbatched tokens over eight devices. Each device receives shape `[2,1,8]` and holds a full copy of parameters and optimizer slots. The optional Python query maps branch symbols to source lines via Blood’s language server. Use a port name substring to include matching tensors. With a symbol, the query reports individual calls as file, line and one-based UTF-16 column. Caller lists are static across recipes. A missing location means the server did not resolve it. Rerun the Blood build after source edits.
 
+## Locate a divergence on CPU
+
+Before an edit, save one trusted CPU update. Rebuild after the edit and run the comparison. Both commands default to [tiny DeepSeek](examples/deepseek-tiny.json). Pass the same `--recipe` to each for another small model.
+
+```sh
+python tools/diagnose.py .pjrt --record .pjrt/reference.json
+# Edit the model, then rebuild.
+blood build rill.main --release -o rill/run
+python tools/diagnose.py .pjrt --reference .pjrt/reference.json
+```
+
+Alternatively, `python tools/diagnose.py .pjrt --baseline /path/to/clean/rill/run` runs both binaries. Use two builds that support `sample`. Keep recordings local. They contain unredacted inputs, learned parameters and optimizer state. Review changes intentionally affecting the objective against an independent reference before recording a new baseline.
+
+The [Blood sampler](sample.blood) performs the first training update, saves it to a scratch checkpoint, drops device state and restores every slot. It reports the inputs, target weights, global causal mask, route choices, per-layer hidden states, labels, logits, loss, raw gradients, update and restored state. The [standard-library comparison](../tools/diagnose.py) independently checks the global causal mask, next-token objective and bit-exact checkpoint round trip. It reports the first divergent named observation and row-major coordinate. A shared mistake in both gradient implementations can still pass. Run an independent gradient check before accepting new math.
+
+Exit codes are 0 for agreement, 1 for a difference and 2 for a failed check or invalid invocation. Floating-point values use exact numerical equality by default. Supply `--atol` and `--rtol` only with a justified error budget. Integer comparisons and checkpoint round trips stay exact.
+
+Use one seed, one CPU microbatch, built-in kernels and unrolled layers. Omit output paths and runtime instrumentation. Each probe observes one update regardless of trial duration, with a limit of two million graph output elements. Instrumentation may change compilation and fusion. Confirm the intended configuration separately with ordinary training.
+
 ## Follow an update
 
 Start with the change you want to make. The modules below are in execution order. To inspect a definition with Blood, try `blood show Training.compile` from the workspace root. Add `--callers` to find its users.

@@ -87,7 +87,7 @@ priv fn training_layout(c: Training, p: Program) -> Mesh {
     Mesh { axes: c.axes.clone(), inputs, outputs }
 }
 
-priv fn training_program(c: Training) -> Program needs { Trace } {
+priv fn training_program(c: Training, output: OutputMode) -> Program needs { Trace } {
     assert c.validation_error() is .None
     let m = c.model.clone()
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
@@ -98,7 +98,7 @@ priv fn training_program(c: Training) -> Program needs { Trace } {
         mult: scale, backward, scan: c.scan_layers, remat: c.remat_layers, linked: c.linked_attention,
         cudnn: c.cudnn_attention, linked_experts: c.linked_experts,
         linked_loss: c.linked_loss, linked_embedding: c.linked_embedding, audit: c.audit,
-        trace_routes: c.trace_routes, balance: c.balance
+        trace_routes: c.trace_routes, balance: c.balance, output
     }
     let p = vanilla_step(m, compute, config, c.z_loss, c.optimizer, c.microbatches)
     p.donate = c.donate
@@ -107,11 +107,18 @@ priv fn training_program(c: Training) -> Program needs { Trace } {
 }
 
 pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
-    lower_training(c, training_program(c))
+    lower_training(c, training_program(c, .Update))
 }
 
 priv fn lower_training(c: Training, move p: Program) -> Artifact {
     if c.axes.is_empty() { return p.lower() }
     if c.cudnn_attention { p.fmha_axis = .Some(c.axes[0].clone()) }
     p.partition(training_layout(c, p))
+}
+
+/// Expose named training values and raw gradients on a tiny unrolled CPU graph.
+pub fn Training.sample_update(c: Training) -> Artifact needs { Trace } {
+    assert c.axes.is_empty() && c.microbatches == 1 && !c.scan_layers && !c.remat_layers
+    assert !c.cudnn_attention && !c.linked_loss && !c.linked_attention && !c.trace_routes
+    training_program(c, .Sample).lower()
 }

@@ -21,6 +21,9 @@ pub struct Llama {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
+priv enum OutputMode { Update, Sample }
+
+@derive(Copy)
 priv struct Vanilla {
     mult: Tensor
     backward: DType
@@ -35,6 +38,7 @@ priv struct Vanilla {
     audit: bool
     trace_routes: bool = false
     balance: f32 = 0.0
+    output: OutputMode = .Update
 }
 
 @derive(Copy)
@@ -159,7 +163,7 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
     let (ids, scale) = if deepseek { deepseek_routes(logits.softmax(), k) } else { decoder_routes(logits, k) }
     bank.routes.push(ids)
     if bank.recipe is .Vanilla(config) {
-        if config.trace_routes {
+        if config.trace_routes || config.output is .Sample {
             let shape: Vec<u64> = [c.batch, c.length, k]
             bank.trace_outputs.push(ids.reshape(shape).named("$path.routes"))
             let exported = if deepseek { scale.div(scale.sum(1).along(scale, 1)) } else { scale }
@@ -349,6 +353,10 @@ priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, token
         let scores = contract_to(final, head, left, right, .F32, backward)
         logits = .Some(scores.cast(compute))
         let labels = if c.deepseek is .Some(_) { data.slice(1, 1, c.length + 1, 1) } else { next_position(tokens) }
+        if recipe is .Vanilla(cfg) && cfg.output is .Sample {
+            bank.trace_outputs.push(labels.named("labels"))
+            bank.trace_outputs.push(scores.named("logits"))
+        }
         cross_entropy(scores, labels, weights, z_loss)
     }
     (logits, loss)
@@ -372,6 +380,11 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
     let compute: DType = if precision is .Full { .F32 } else { .BF16 }
     let scores: DType = if precision is .Mixed { .BF16 } else { .F32 }
     let bank = Parameters { recipe, compute, scores, names: [], values: [] }
+    let sample = match recipe { .Vanilla(config) => config.output is .Sample, .Llama => false }
+    if sample {
+        bank.trace_outputs.push(weights.named("target_weights"))
+        bank.trace_outputs.push(allowed.cast(.I32).named("causal_mask"))
+    }
     let x = embed_tokens(mut bank, c, tokens)
     if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
     if c.variants.attn_res_blocks > 0 { x = bank.start_history(c, x) }
@@ -390,6 +403,7 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
         for i in 0..c.layers {
             let boundary = checkpoint()
             x = block(c, mut bank, i, x, allowed, pos, segments)
+            if sample { bank.trace_outputs.push(x.cast(.F32).named("model.layers.$i.hidden")) }
             if remat { x = boundary.finish(x, []) }
         }
     }
