@@ -65,6 +65,11 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .Broadcast(x, dims) => .Broadcast(x, mapped_axes(dims))
             .Permute(x, dims) => .Permute(x, mapped_axes(dims))
             .Reverse(x, k) => .Reverse(x, k + 1)
+            .Slice(x, k, start, limit, stride) => .Slice(x, k + 1, start, limit, stride)
+            .Pad(x, k, low, high, interior) => .Pad(x, k + 1, low, high, interior)
+            .Concat(x, y, k) => .Concat(x, y, k + 1)
+            .Take(x, ids, k) => .Take(x, ids, k + 1)
+            .TakeGrad(x, ids, k) => .TakeGrad(x, ids, k + 1)
             .Sum(x, dims) => .Sum(x, shifted_axes(dims))
             .Max(x, k) => .Max(x, k + 1)
             .Gather(_, _) | .Scatter(_, _) => fail .IndexedRows

@@ -98,6 +98,20 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         .Permute(x, order) => accumulate(mut grads, x, g.permute(inverse(order)))
         .Reshape(x) => accumulate(mut grads, x, g.reshape(x.shape()))
         .Reverse(x, dim) => accumulate(mut grads, x, g.flip(dim))
+        .Slice(x, axis, start, _, stride) => {
+            let last = start + (g.shape()[axis] - 1) * stride
+            accumulate(mut grads, x, g.pad(axis, start, x.shape()[axis] - last - 1, stride - 1))
+        }
+        .Pad(x, axis, low, high, interior) => {
+            accumulate(mut grads, x, g.slice(axis, low, g.shape()[axis] - high, interior + 1))
+        }
+        .Concat(x, z, axis) => {
+            let split = x.shape()[axis]
+            accumulate(mut grads, x, g.slice(axis, 0, split, 1))
+            accumulate(mut grads, z, g.slice(axis, split, g.shape()[axis], 1))
+        }
+        .Take(x, ids, axis) => accumulate(mut grads, x, bind(.TakeGrad(g, ids, axis), x.shape(), x.dtype()))
+        .TakeGrad(x, ids, axis) => accumulate(mut grads, x, g.take_along_axis(ids, axis))
         .Sum(x, dims) => accumulate(mut grads, x, g.expand(x.shape(), without(axes(x.rank()), dims)))
         .Max(x, dim) => {
             let mask = x.equal(y.along(x, dim)).cast(x.dtype())

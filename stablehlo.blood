@@ -103,10 +103,28 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
         .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
         .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
+        .Slice(x, k, start, limit, stride) => {
+            let dims = slice_text(k, start, limit, stride, p.equations[x.id].shape)
+            "slice %v${x.id} $dims : (${types[x.id]}) -> $result"
+        }
+        .Pad(x, k, low, high, interior) => {
+            let n = eq.shape.len()
+            let init = if eq.dtype is .F32 | .BF16 { "0.0" } else { "0" }
+            let s = "%pad$id = stablehlo.constant dense<$init> : tensor<$elem>\n    "
+            s.push("%v$id = stablehlo.pad %v${x.id}, %pad$id, low = ${pad_text(k, low, n)}, high = ${pad_text(k, high, n)}, interior = ${pad_text(k, interior, n)} : (${types[x.id]}, tensor<$elem>) -> $result")
+            return s
+        }
+        .Concat(x, y, k) => "concatenate %v${x.id}, %v${y.id}, dim = $k : (${types[x.id]}, ${types[y.id]}) -> $result"
         .Sum(x, k) => return reduction(id, x, k, "add", "0.0", eq.dtype, types[x.id], result)
         .Max(x, k) => {
             let neg_inf = if eq.dtype == .BF16 { "0xFF80" } else { "0xFF800000" }
             return reduction(id, x, [k], "maximum", neg_inf, eq.dtype, types[x.id], result)
+        }
+        .Take(x, ids, axis) => {
+            let rank = eq.shape.len()
+            let dims = without(axes(rank), [axis])
+            let sizes: Vec<str> = Vec.filled(rank, "1")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $rank>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
         .Pick(x, ids) => {
             let k = eq.shape.len()
@@ -119,9 +137,12 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let width = eq.shape[k]
             return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = $k>, slice_sizes = array<i64: 1, $width>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
-        .Scatter(g, ids) | .Put(g, ids) => {
+        .Scatter(g, ids) | .Put(g, ids) | .TakeGrad(g, ids, _) => {
             let k = p.equations[ids.id].shape.len()
-            let layout = if eq.op is .Put(_, _) {
+            let layout = if eq.op is .TakeGrad(_, _, axis) {
+                let dims = without(axes(k), [axis])
+                "inserted_window_dims = [$axis], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$axis]"
+            } else if eq.op is .Put(_, _) {
                 let dims = axes(k)
                 "inserted_window_dims = [$k], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$k]"
             } else {
