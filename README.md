@@ -27,7 +27,9 @@ The [matched systems test](https://github.com/hammer/erythro/issues/6#issuecomme
 | Also loop over layers | 65.18 ms | 64.61 ms | 3.83 | 3.82 |
 | Also reduce the loss tile to 2,048 | 65.81 ms | 64.32 ms | **2.56** | 3.82 |
 
-The fastest step saved 19% of its control’s time. It needed 2.76 times as much estimated memory. The smallest configuration saved 33% in XLA’s memory estimate while taking 2.3% longer. Grug kept its release loss tile throughout. Compilation, input preparation and validation are outside this timer.
+The speedup persisted for [720 updates](https://github.com/hammer/erythro/issues/6#issuecomment-8240338219). With the unrolled decoder and three linked kernels, the median was **53.40 ms versus 65.76 ms** for Grug. That saved 18.8% in step time and used 2.76 times the estimated memory. The distance between the final weights reached 74.3% of the Grug weight norm despite nearly equal losses on random data.
+
+For a smaller footprint, a follow-up with the layer loop and a 4,096-column tile used **2.56 GiB** at 65.07 ms versus 64.30 ms for Grug over 60 timed updates. Grug kept its release loss tile throughout. Compilation, input preparation and validation are outside these timers.
 
 [Two-way replay](https://github.com/hammer/erythro/issues/2#issuecomment-8239801932) found that even from identical weights and moments, individual updates can differ substantially. Disabling XLA excess precision on both trainers shrank some discrepancies and also moved the Grug control. Track gradient drift and rankings alongside speed. The [release data test](BELAY.md#what-would-qualify-as-a-belay-comparison) remains open.
 

@@ -167,7 +167,7 @@ For a full-shape systems run on eight H100s, use the GPU environment above.
     --attention gpu_fa4_cute --link-attention --link-loss --link-embedding
 ```
 
-The default vocabulary tile is 8,192. Add `--scan-layers --vocab-tile 2048` to trade some speed for a lower allocation. The tile setting affects only Erythro. Hold the Grug tile constant when reproducing the table.
+The default vocabulary tile is 8,192. Add `--scan-layers --vocab-tile 4096` to trade some speed for a lower allocation. Use `--vocab-tile 2048` with the same layer loop for the original smaller-tile comparison. The tile setting affects only Erythro. Hold the Grug tile constant when reproducing the table.
 
 ### Diagnose an update
 
