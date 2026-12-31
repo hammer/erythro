@@ -23,6 +23,20 @@ priv fn packed_declarations(p: Program, types: Vec<str>) -> str {
     ""
 }
 
+priv fn loss_probe(c: Training) -> Artifact needs { Trace } {
+    let m = c.model
+    let d: DType = if c.compute is "bf16" { .BF16 } else { .F32 }
+    let x = input("hidden", [m.batch, m.length, m.width], d)
+    let head = input("head", [m.vocab, m.width], d)
+    let tokens = input("tokens", [m.batch, m.length], .I32)
+    let weights = input("weights", tokens.shape(), .F32)
+    let loss = bind(.Objective(x, head, tokens, weights), [], .F32)
+    let g = grad(loss, [x, head])
+    let p = freeze([loss.named("loss"), g[0].named("dx"), g[1].named("dw")])
+    if c.axes.is_empty() { return p.lower() }
+    p.partition(training_layout(c, p))
+}
+
 priv fn packed_probe(c: Training) -> Artifact needs { Trace } {
     let m = c.model
     assert m.width % m.heads == 0 && c.microbatches == 1

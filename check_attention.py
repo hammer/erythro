@@ -10,7 +10,7 @@ import numpy as np
 from levanter.grug.sharding import compact_grug_mesh
 
 from host import Runtime, emit, load_module
-from packed import link_attention
+from packed import link_kernels
 
 
 def dense(feed):
@@ -86,7 +86,7 @@ def probe(mesh, backend, length):
         config["linked_attention"] = linked
         spec = json.loads(emit("packed", json.dumps(config)))
         if linked:
-            spec = link_attention(spec, config, backend, mesh)
+            spec = link_kernels(spec, config, backend, mesh)
         exe = load_module(spec, Runtime(jax.default_backend()))
         outputs = jax.device_get(exe(feed))
         shapes = score_shapes(exe, length)

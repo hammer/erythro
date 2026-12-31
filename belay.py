@@ -29,7 +29,7 @@ from levanter.schedule import BatchSchedule
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
 from host import Executable, Runtime, compile_artifact, emit, load_module
-from packed import link_attention
+from packed import link_kernels
 
 STEPS = 720
 BATCH = 128
@@ -289,8 +289,8 @@ def compile_erythro(config, runtime, mesh, backend):
     start = perf_counter()
     blob = emit("train", json.dumps(config))
     emitted = perf_counter()
-    if config.get("linked_attention"):
-        spec = link_attention(json.loads(blob), config, backend, mesh)
+    if config.get("linked_attention") or config.get("linked_loss"):
+        spec = link_kernels(json.loads(blob), config, backend, mesh)
         lowered = perf_counter()
         blood = load_module(spec, runtime)
     else:
@@ -385,7 +385,9 @@ def benchmark(options, mesh, reuse: Pair | None = None):
             vocab_size=32,
             initializer_std=0.125,
         )
-    m = dataclasses.replace(m, max_seq_len=options.length)
+    m = dataclasses.replace(
+        m, max_seq_len=options.length, num_layers=options.layers or m.num_layers
+    )
     shape = dict(
         batch=options.batch,
         length=m.max_seq_len,
@@ -406,6 +408,9 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         microbatches=options.microbatches,
         optimizer=dict(lr=peak),
     )
+    if options.link_loss:
+        config["linked_loss"] = True
+        config["vocab_tile"] = options.vocab_tile
     if options.link_attention:
         config["linked_attention"] = True
     if options.scan_layers:
@@ -439,6 +444,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         reused=reuse is not None,
         scan_layers=options.scan_layers,
         link_attention=options.link_attention,
+        link_loss=options.link_loss,
+        vocab_tile=options.vocab_tile if options.link_loss else None,
     )
 
     report(**experiment)
@@ -757,6 +764,22 @@ def parse_args(argv=None):
         action="store_true",
         help="link Grug's selected attention and pullback into Erythro",
     )
+    parser.add_argument(
+        "--link-loss",
+        action="store_true",
+        help="link Grug's fused loss and its gradient",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        help="vary depth on both implementations with the base schedule",
+    )
+    parser.add_argument(
+        "--vocab-tile",
+        type=int,
+        default=8192,
+        help="columns per tile for the linked loss only",
+    )
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -804,6 +827,14 @@ def parse_args(argv=None):
     changes = [options.qk_mult, *options.edit]
     if not np.isfinite(changes).all() or len(set(changes)) != len(changes):
         parser.error("query multipliers must be finite and distinct")
+    if options.vocab_tile < 1 or (options.vocab_tile != 8192 and not options.link_loss):
+        parser.error("--vocab-tile requires a positive tile with --link-loss")
+    if options.layers is not None and options.layers < 1:
+        parser.error("layers must be positive")
+    if options.link_loss and (
+        options.head_backward != "fp32" or options.replay == "heads"
+    ):
+        parser.error("Grug's linked objective controls its own backward precision")
     if options.runtime_scale and options.compile_only:
         parser.error("runtime scales require a training run")
     if options.replay == "heads" and options.compute != "bf16":

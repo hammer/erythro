@@ -57,6 +57,12 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
     let result = types[id]
     let body = match eq.op {
         .Input(_) | .LoopValue => return ""
+        .Objective(x, head, tokens, weights) => {
+            let signature = "${types[x.id]}, ${types[head.id]}"
+            let s = "%partial$id:3 = func.call @objective(%v${x.id}, %v${head.id}, %v${tokens.id}, %v${weights.id}) : ($signature, ${types[tokens.id]}, ${types[weights.id]}) -> ($result, $signature)\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
         .Packed(q, k, v, seg) => {
             return "%v$id = func.call @packed(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
         }
@@ -199,6 +205,13 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
     let declarations = packed_declarations(p, types)
+    for eq in p.equations {
+        if eq.op is .Objective(x, head, tokens, weights) {
+            let sig = "${types[x.id]}, ${types[head.id]}"
+            declarations.push("  func.func private @objective($sig, ${types[tokens.id]}, ${types[weights.id]}) -> (tensor<f32>, $sig)\n")
+            break
+        }
+    }
     let mlir = "${declarations}  func.func $signature_name($signature) -> ($results) {\n"
     let start: u64 = 0
     if p.accumulation is .Some(fold) {

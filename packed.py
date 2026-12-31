@@ -1,15 +1,20 @@
-"""Link a packed Grug attention forward and VJP into a Blood training module."""
+"""Link Grug kernels and their derivatives into a Blood training module."""
+
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
+from experiments.grug.fast_track.model import _CE_BLOCK_SIZES, BlockSizes
 from jax._src.interpreters import mlir
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from jaxlib.mlir import ir
 from levanter.grug.attention import (
     AttentionMask,
     gpu_fa4_cute_attention,
     reference_attention,
 )
+from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 
 from host import bytecode
 
@@ -53,8 +58,40 @@ def merge_kernel(module, name, lowered):
         raise ValueError(f"duplicate linked function {name}")
 
 
-def link_attention(spec, config, backend, mesh):
-    """Lower one pair of Grug functions and return a verified module for XLA."""
+@lru_cache(maxsize=4)
+def _attention_pair(backend):
+    return tuple(map(jax.jit, attention_functions(backend)))
+
+
+@lru_cache(maxsize=8)
+def _objective(z_loss, tile):
+    """Compute both trainable partials in the same call as the scalar loss."""
+
+    def loss(x, weight, tokens, scores):
+        labels = jnp.pad(tokens[:, 1:], ((0, 0), (0, 1)))
+        # A masked zero denominator in Grug's mean can still poison its VJP.
+        # Divide the global sum by a safe weight count before differentiation.
+        total = fused_linear_softmax_cross_entropy_loss(
+            x,
+            weight.T,
+            labels,
+            weight=scores,
+            reduction="sum",
+            logsumexp_weight=z_loss or None,
+            implementation="xla_fast_bwd",
+            block_sizes=BlockSizes(
+                b_block_size=_CE_BLOCK_SIZES.b_block_size, v_block_size=tile
+            ),
+        )
+
+        count = scores.sum()
+        return total / jnp.where(count == 0, 1.0, count)
+
+    return jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))
+
+
+def link_kernels(spec, config, backend, mesh):
+    """Resolve only requested declarations in the training program."""
     shape = config["model"]
     batch = shape["batch"] // config.get("microbatches", 1)
     length = shape["length"]
@@ -70,13 +107,31 @@ def link_attention(spec, config, backend, mesh):
     seg = jax.ShapeDtypeStruct(
         (batch, length), jnp.int32, sharding=NamedSharding(mesh, P("data", None))
     )
-    forward, backward = attention_functions(backend)
-    fwd = jax.jit(forward).lower(q, k, k, seg)
-    bwd = jax.jit(backward).lower(q, k, k, seg, q)
+    kernels = {}
+    if config.get("linked_attention"):
+        forward, backward = _attention_pair(backend)
+        kernels["packed"] = forward.lower(q, k, k, seg)
+        kernels["packed_vjp"] = backward.lower(q, k, k, seg, q)
+    if config.get("linked_loss"):
+        x = jax.ShapeDtypeStruct(
+            (batch, length, shape["width"]),
+            dtype,
+            sharding=NamedSharding(mesh, P("data", None, None)),
+        )
+        w = jax.ShapeDtypeStruct(
+            (shape["vocab"], shape["width"]),
+            dtype,
+            sharding=NamedSharding(mesh, P(None, None)),
+        )
+        scores = jax.ShapeDtypeStruct(seg.shape, jnp.float32, sharding=seg.sharding)
+        kernels["objective"] = _objective(
+            config.get("z_loss", 1e-4),
+            config.get("vocab_tile", _CE_BLOCK_SIZES.v_block_size),
+        ).lower(x, w, seg, scores)
     with mlir.make_ir_context(), ir.Location.unknown():
         module = ir.Module.parse(spec["mlir"])
-        merge_kernel(module, "packed", fwd)
-        merge_kernel(module, "packed_vjp", bwd)
+        for name, lowered in kernels.items():
+            merge_kernel(module, name, lowered)
         if not module.operation.verify():
             raise ValueError("invalid linked module")
         return spec | {"mlir": bytecode(module)}

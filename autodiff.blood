@@ -55,6 +55,13 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, pair.0)
             accumulate(mut grads, z, pair.1)
         }
+        .Objective(x, head, _, _) => {
+            // The linked value_and_grad returns both partials at unit cotangent.
+            let dx = bind(.Sibling(y, 1), x.shape(), x.dtype())
+            let dw = bind(.Sibling(y, 2), head.shape(), head.dtype())
+            accumulate(mut grads, x, dx.mul(g.cast(x.dtype()).expand(x.shape(), [])))
+            accumulate(mut grads, head, dw.mul(g.cast(head.dtype()).expand(head.shape(), [])))
+        }
         .Packed(q, k, v, segments) => {
             let dq = bind(.PackedGrad(q, k, v, segments, g), q.shape(), q.dtype())
             let dk = bind(.Sibling(dq, 1), k.shape(), k.dtype())

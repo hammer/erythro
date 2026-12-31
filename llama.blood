@@ -23,6 +23,7 @@ priv struct Vanilla {
     backward: DType
     scan: bool
     linked: bool
+    linked_loss: bool
 }
 
 @derive(Copy)
@@ -108,7 +109,7 @@ priv struct Pass {
     bank: Parameters
     layers: Option<LayerLoop> = .None
     grads: Vec<Tensor>
-    logits: Tensor
+    logits: Option<Tensor>
     loss: Tensor
     weights: Tensor
 }
@@ -158,9 +159,15 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         .Llama => .F32
         .Vanilla(config) => config.backward
     }
-    let loss_logits = contract_to(final, head, left, right, .F32, backward)
-    let logits = loss_logits.cast(compute)
-    let loss = cross_entropy(loss_logits, next_position(tokens), weights, z_loss)
+    let fused = match recipe { .Vanilla(config) => config.linked_loss, .Llama => false }
+    let logits: Option<Tensor> = .None
+    let loss = if fused {
+        bind(.Objective(final, head, tokens, weights), [], .F32)
+    } else {
+        let scores = contract_to(final, head, left, right, .F32, backward)
+        logits = .Some(scores.cast(compute))
+        cross_entropy(scores, next_position(tokens), weights, z_loss)
+    }
     if forward is .Some(f) {
         let back = differentiate_layers(f, loss, bank.values, bank.rows)
         return Pass { bank, grads: back.0, layers: .Some(back.1), logits, loss, weights }
@@ -171,7 +178,9 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
 
 pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Trace } {
     let run = train(c, precision, .Llama, 0.0)
-    let out: Vec<Output> = [run.logits.named("logits"), run.loss.named("loss"), run.weights.named("mask")]
+    assert run.logits is .Some(_)
+    let logits = run.logits ?? run.loss
+    let out: Vec<Output> = [logits.named("logits"), run.loss.named("loss"), run.weights.named("mask")]
     for i in 0..run.grads.len() { out.push(run.grads[i].named("grad/${run.bank.names[i]}")) }
     freeze(out)
 }
