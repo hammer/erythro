@@ -20,7 +20,9 @@ Erythro traces tensor operations in Blood, differentiates the graph and lowers i
 | [Erythro PJRT](pjrt/) | [PJRT C API bindings and runtime](docs/PJRT.md), device groups, executable cache and FFI handler registration. |
 | [Erythro CLI](cli/main.blood) | Commands to inspect graphs, check numerical results and probe devices. |
 | [Erythro models](model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives and optimizers with no FFI capability. [Follow one update through the source](rill/README.md#follow-an-update). |
-| [Rill trainer](rill/README.md) | Run planning, [paired comparisons](rill/README.md#compare-two-training-recipes), [routing traces](rill/README.md#observe-expert-routing) and [checkpoint recovery](rill/README.md#a-reproducible-edit). |
+| [Erythro tokenizer](tokenizer/) | Standalone pure-Blood Hugging Face BPE and WordLevel tokenizer with Unicode General Category/NFC tables, normalizers, pre-tokenizers and bounded per-worker piece caches (no FFI). |
+| [Erythro corpus](corpus/) | Standalone pure-Blood streaming corpus packer and NPY token reader supporting `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz` and native `.parquet` with document deduplication, deterministic Feistel shuffling and document packing (no FFI). |
+| [Rill trainer](rill/README.md) | Corpus preparation, run planning, [paired comparisons](rill/README.md#compare-two-training-recipes), [routing traces](rill/README.md#observe-expert-routing), [checkpoint recovery](rill/README.md#a-reproducible-edit), HF Llama export and text generation. |
 | [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions or [typed native handlers](docs/FFI.md). |
 | [Validation tools](docs/VALIDATION.md) | Tools to [locate the first differing tensor](rill/README.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](rill/README.md#compare-two-builds-across-four-updates). |
 | [Benchmarks](benchmarks/) | Experiments on [expert load balancing](benchmarks/balance/README.md) and [coding agent effort](benchmarks/ate/SUITE.md). |
