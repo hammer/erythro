@@ -12,6 +12,10 @@ Erythro is an experimental array compiler written in [Blood](https://blood-lang.
 
 The [architecture experiment](SEARCH.md) trains six small models on Levanter source code. It scores each on held-out test files. In the [first sweep](https://github.com/hammer/erythro/issues/9#issuecomment-8239667783) Erythro and Grug agreed on all 15 pairwise choices. With [a different seed](https://github.com/hammer/erythro/issues/9#issuecomment-8239881206) they agreed on nine. Grug preferred the attention output gate. Erythro narrowly preferred the base model. The two sweeps each took about 56 seconds per trainer on eight H100s. Repeating Grug changed two rankings even at fixed seed. Carry several finalists into confirmation runs.
 
+**Replicate before ranking.** [Reusing one executable across five initializations](https://github.com/hammer/erythro/issues/2#issuecomment-8240231686) let both trainers test six designs, 30 trials in all, in about 39 seconds each. The extra initializations added less than four seconds because each run used only 24 updates. Both trainers put the gate first on mean loss. Check sensitivity to training order separately.
+
+[The AdamW bridge](SEARCH.md#hand-a-trained-state-back-to-grug) also lets Grug continue an Erythro trajectory. An independent Grug run is still needed to assess the effect of changing trainers.
+
 ## Where does Erythro save time or memory?
 
 The [matched systems test](https://github.com/hammer/erythro/issues/6#issuecomment-8239627516) holds FlashAttention-4 (FA4) fixed. All rows use fresh synthetic tokens, BF16, batch 128 and length 4,096 on eight H100s. The median covers 32 synchronized updates after five warmups. Each row had its own Grug control.
@@ -37,7 +41,9 @@ The fastest step saved 19% of its control’s time. It needed 2.76 times as much
 | Optimizer source | `.venv/bin/python edit_workflow.py` includes the Blood rebuild. [Two CPU source changes](https://github.com/hammer/erythro/issues/2#issuecomment-8238559526) favored Grug. |
 | Arrays and gradients | [Check custom derivatives, loops, rematerialization, distributed shards and Block AttnRes](ARRAYS.md). |
 | GPU kernels | [Bind a CPU or CUDA function and its pullback](FFI.md). |
-| Expert parallelism | [Compare routing, capacity drops, gradients and optimizer state](EXPERTS.md). Check [MXFP8 encoding and simulated products](MXFP8.md) separately. |## Try it on CPU
+| Expert parallelism | [Compare routing, capacity drops, gradients and optimizer state](EXPERTS.md). Check [MXFP8 encoding and simulated products](MXFP8.md) separately. |
+
+## Try it on CPU
 
 Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, Python 3.12 and uv. The core example needs no Marin checkout, pretrained weights, GPU or cloud account.
 

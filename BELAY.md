@@ -2,7 +2,9 @@
 
 The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Erythro emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
 
-For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](README.md#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.## Install
+For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](README.md#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.
+
+## Install
 
 Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run from the Erythro repository. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
 

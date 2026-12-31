@@ -39,6 +39,10 @@ The [pinned Grug scan](https://github.com/marin-community/marin/blob/1cc084d40a6
 
 For matched reference runs, explicitly pass `--reference-window-bounds`. This [policy](windows.py) applies the scan's selected bounds during reference computation and evaluation. The checks compare this policy and a static local mask to independent means for four windows, compare the outputs and all three gradients to NumPy, then test the full model with a periodic and a forced final global layer. FA4 consumes the bounds directly and runs unchanged. Use contiguous packed documents with distinct segment IDs within each row.
 
+### Test Inkling relative positions
+
+Run `JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_inkling.py` in the pinned environment. [The standalone projection](inkling.blood) constructs position bands for a 384-token example with 128-token blocks and extent 128. The [comparison](check_inkling.py) checks the band pullback and a grouped-query attention pass on both contiguous and packed documents in FP32 and BF16. The reference attention computation expands the band into a quadratic bias. Integration with the full decoder and linked FA4 remains open.
+
 ### Reproduce an MLA precision discrepancy
 
 ```sh
