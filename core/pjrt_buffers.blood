@@ -92,8 +92,14 @@ pub fn Pjrt.matches_buffer(p: Pjrt, id: u64, dtype: str, shape: Vec<u64>) -> boo
 
 /// Check the entire new live set before releasing any previous buffers.
 pub fn Pjrt.keep(p: Pjrt, live: Map<str, u64>) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    p.keep_ids(live.values_view())?
+}
+
+/// Retain a collection of buffers without assigning names to intermediate
+/// results. Validate every shard before releasing anything, as in keep.
+pub fn Pjrt.keep_ids(p: Pjrt, live: [u64]) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     let keep: Map<u64, bool> = Map.new()
-    for id in live.values_view() {
+    for id in live {
         let b = device_buffer(p, id)?
         for shard in b.shards { require_live_shard(p.api, shard)? }
         keep.insert(id, true)

@@ -22,6 +22,21 @@ The last command uses NumPy as an independent checkpoint reader. It compares eac
 
 `window` bounds the number of pieces in flight. Start with 1 to minimize activation storage. Raise it to overlap work across groups. Within each window, the runtime sends a diagonal of independent programs to PJRT before waiting. A stage keeps its incoming hidden state for recomputation. Backward follows the same sample order, transferring cotangents in the other direction. Gradient sums stay in FP32. The runtime computes a single clipping norm across all stages and updates Adam once per global batch.
 
+### Budget for boundary activations
+
+In a four-stage training run, a window of `r` microbatches requires `r + 2` forward and `r + 3` backward groups. The fourth stage runs its forward work in the backward graph. Each group waits for its slowest member. Increasing the window reduces the number of times the pipeline fills and drains.
+
+For the 512-microbatch DeepSeek example, a BF16 boundary tensor holds `2 × 2048 × 2048` values, or 16 MiB on each receiving GPU.
+
+| Window | Forward groups per update | Backward groups per update | Saved inputs per receiving GPU |
+| ---: | ---: | ---: | ---: |
+| 8 | 640 | 704 | 128 MiB |
+| 32 | 544 | 560 | 512 MiB |
+| 128 | 520 | 524 | 2 GiB |
+| 512 | 514 | 515 | 8 GiB |
+
+These figures count saved stage inputs only. Allow extra memory for training state, transfer buffers, temporary arrays and workspace. Validation releases each stage input after use. Compare an intermediate window to a larger one on the target hardware before committing to a long run.
+
 The report separates compilation by stage, synchronized forward and backward group times, zeroing, gradient norm, Adam, total update time and the validation loss. Each backward group accumulates directly into its stage’s FP32 buffers. Transfer submission time covers the host calls. The destination program can still wait on a submitted transfer. Set `recipe.profile_memory` on CUDA to record the allocator peak on each GPU.
 
 ## Use GPUs and save results

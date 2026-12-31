@@ -90,16 +90,12 @@ priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: O
 }
 
 priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>, hidden: Vec<u64>, dy: Vec<u64>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
-    let live: Map<str, u64> = Map.new()
-    for i in 0..states.len() {
-        for k in states[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(states[i], k)?) }
-        if i < sums.len() {
-            for k in sums[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(sums[i], k)?) }
-        }
-    }
-    for id in hidden { if id != 0 { live.insert("activation/$id", id) } }
-    for id in dy { if id != 0 { live.insert("cotangent/$id", id) } }
-    p.keep(live)?
+    let live: Vec<u64> = []
+    for state in states { for id in state.values_view() { live.push(id) } }
+    for partial in sums { for id in partial.values_view() { live.push(id) } }
+    for id in hidden { if id != 0 { live.push(id) } }
+    for id in dy { if id != 0 { live.push(id) } }
+    p.keep_ids(live)?
 }
 
 priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, running: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
@@ -179,6 +175,8 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                 stats.forward_group_ns += std.sys.Clock.now() - start_group
                 for i in first..last {
                     let out = results[i - first]
+                    // Only a training pass needs activations for recomputation.
+                    if !train_step { hidden[(tick - i) * job.stages + i] = 0 }
                     if i + 1 == job.stages {
                         loss += erythro.checked_loss(p, out)?.to_f64()
                     } else {
