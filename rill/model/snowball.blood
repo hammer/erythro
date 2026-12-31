@@ -92,22 +92,22 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
-    assert k <= 16777216
     let ids = selected.reshape([n * k])
     let order = ids.argsort()
     let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     if owners > 1 {
         return owner_swiglu(x, sorted, scale, order, gate, up, down, owners, linked)
     }
-    let tokens = order.div(order.fill(k.to_f32()))
-    let rows = x.rows_accumulating(tokens, .F32)
+    let inverse = order.argsort()
+    let expanded = x.cast(.F32).expand([n, k, width], [0, 2])
+    let rows = expanded.reshape([n * k, width]).reorder(order, inverse).cast(x.dtype())
     let values = if linked {
         linked_swiglu(rows, sorted, gate, up, down)
     } else {
         grouped_swiglu(rows, sorted, gate, up, down)
     }
     // Undo the permutation before the top-k reduction to preserve slot order.
-    let unpacked = bind(.Scatter(values, order), [n * k, width], x.dtype())
+    let unpacked = values.reorder(inverse, order)
     let outputs = unpacked.reshape([n, k, width]).cast(.F32)
     outputs.mul(scale.expand(outputs.shape(), [0, 1])).sum(1).cast(x.dtype())
 }
