@@ -24,7 +24,7 @@ The [scalar Blood program](../../nvfp4_reference.blood) reads one JSON request o
 
 [The PJRT check](check_nvfp4.py) passes decoded operands to the [grouped and linked StableHLO products](../../nvfp4_products.blood). Both paths sort 194 assignments from 97 tokens, bypassing the small-bank gather. The fixture checks six expert loads of 1, 31, 32, 33, 97 and 0, widths 15, 16 and 17 and an output width of 33. Each activation draw address is the sorted row times the number of 16-lane tiles plus the tile index. The host checks those addresses against the draw table independently. A within-expert row swap followed by the inverse swap preserves the products but fails the trace check. Shifting a counter must also fail.
 
-This replay checks sorting, the linker, the two pullbacks and capture on already quantized inputs. The compiled graph uses FP32 products. The fixture uses fixed draws and does not reproduce the complete Grug training random stream.
+This replay checks sorting, the linker, the two pullbacks and capture on already quantized inputs. The compiled graph uses FP32 products. The host checks codes and scales. The graph reports the draw addresses implied by its sort order. Verifying which random words the production packer actually consumed requires a device capture.
 
 ## CPU optimizer and restart
 
@@ -38,7 +38,7 @@ export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=2
 .venv-pjrt/bin/python rill/check_observations.py .pjrt
 ```
 
-[The optimizer check](check_muonc.py) uses the d512 warmup schedule with four 8 × 12 matrices, synthetic logits, inputs and cotangents. Grug and Blood receive identical gradients. The expert gradients come from the scalar projection and are checked against NumPy. The CPU check compares router assignments and pending histograms, per-expert draw counts, rates, momentum, Adam moments and parameters. The draw counts index fixture streams by logical expert. The router and output projection receive synthetic gradients.
+[The optimizer check](check_muonc.py) uses the d512 warmup schedule with four 8 × 12 matrices, synthetic logits, inputs and cotangents. Grug and Blood receive identical gradients. The expert gradients come from the scalar projection and are checked against NumPy. The CPU check compares router assignments and the per-expert thresholds derived from the routing histogram, per-expert draw counts, rates, momentum, Adam moments and parameters. The draw counts index fixture streams by logical expert. The router and output projection receive synthetic gradients.
 
 At lengths 7 and 8, save after the zero-rate update, reverse the placement of two logical CPU devices and reawaken the idle expert. Swapping momentum must fail before any weight moves. Restore again after update two on the original layout and compare final checkpoint bytes after update four. At both lengths, `first_delta_l2.experts` reports the size of the first nonzero change at update two. Expect empty `byte_differences` and `numerical_failures` lists.
 
@@ -84,4 +84,10 @@ One Nebius NVIDIA B200 ran driver 580.196.07, nvcc 13.0.88, PyTorch 2.9.1+cu128 
 
 The isolated 97-term dot at `dW[27, 8]` reproduced the B200 result of −17.156808853149414. Sequential FP32 in Blood gave −17.156810760498047. The FP64 result of −17.15680980682373 lies exactly halfway between them. This example distinguishes accumulation from an operand mismatch.
 
-A native GB200 run with the production packer, Grug’s actual routes and keys, repeated Grug controls and training updates remains open. These probes do not measure training throughput or validation loss. The CUDA checks run standalone and introduce no native checkpoint handler.
+The B200 run preceded two scalar guard changes for tiny scales and nonfinite results, and a check for missing or duplicate assignments. A CPU replay of all 51 requests from the GPU checks produced byte-identical JSON with the original and final Blood executables.
+
+## Next check on GB200
+
+Start with one routed expert and one shared expert from the same Grug step. Record the live inputs, incoming gradients, routes, physical row order, keys, rounding draws, codes and scales. Compare the deterministic encodings exactly and check decoded values separately. Replay the same batch after restoring the zero-rate checkpoint and changing expert ownership. Compare the first nonzero update by logical expert ID.
+
+For numerical differences, use [Marin’s fixed-state repeat test](https://github.com/marin-community/marin/issues/13695#issuecomment-7890429835). Require exact agreement wherever Grug repeats agree. Elsewhere compare the L2 and maximum errors against twice the corresponding spread across Grug repeats. These probes do not measure training throughput or validation loss. The CUDA checks run standalone and introduce no native checkpoint handler.
