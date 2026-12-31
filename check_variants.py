@@ -58,20 +58,27 @@ def check(mesh, flags, compute, seed, scan, *, strict=False, layers=2):
             jax.device_put(sample, gate.sharding),
         )
 
-    if model.sconv:
-        # Exercise all taps even on the first batch, including mixed document lengths.
+    if model.sconv or model.attn_res:
+        # Move the identity taps and zero queries away from initialization.
         rng = np.random.default_rng(seed + 2)
 
         def perturb(taps):
             noise = rng.normal(0, 0.15, taps.shape).astype(np.float32)
             return taps + jax.device_put(noise, taps.sharding)
 
-        def taps(s):
+        def selected(s):
             layers = s.params.stacked_blocks.stacked
             sites = (layers.sconv_attn, layers.sconv_mlp, layers.attn.sconv_k)
-            return tuple(conv.weight for conv in sites if conv is not None)
+            tensors = tuple(conv.weight for conv in sites if conv is not None)
+            if model.attn_res:
+                tensors += (
+                    layers.attn_res_query_attn,
+                    layers.attn_res_query_mlp,
+                    s.params.attn_res_query_final,
+                )
+            return tensors
 
-        state = eqx.tree_at(taps, state, replace_fn=perturb)
+        state = eqx.tree_at(selected, state, replace_fn=perturb)
 
     @jax.jit(compiler_options={"xla_allow_excess_precision": False} if strict else None)
     def grug(params, batch):
@@ -100,9 +107,11 @@ def check(mesh, flags, compute, seed, scan, *, strict=False, layers=2):
         optimizer=dict(b1=0.0, clip=0.0),
         compute=compute,
         scan_layers=scan,
-        axes=[dict(name=k, size=v) for k, v in mesh.shape.items()],
-        fsdp=True,
     )
+    if mesh.size > 1:
+        config.update(
+            axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
+        )
     step = jit("train", json.dumps(config), strict=strict)
     actual = jax.device_get(step(feed | belay.batch_inputs(batch, 1)))
     loss_delta = abs(float(actual["loss"]) - float(expected))
@@ -176,9 +185,15 @@ if __name__ == "__main__":
                     "none",
                 ],
                 query,
+                ["--attn-res-blocks", "2"],
             ]
             for i, case in enumerate(cases):
                 for compute in ("fp32", "bf16"):
                     check(
-                        mesh, case, compute, args.seed, i % 2 == 0, strict=args.strict
+                        mesh,
+                        case,
+                        compute,
+                        args.seed,
+                        i % 2 == 0 and "--attn-res-blocks" not in case,
+                        strict=args.strict,
                     )

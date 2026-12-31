@@ -96,6 +96,8 @@ def configure_variants(model, options):
         embed_gated_norm=options.embed_gated_norm,
         sublayer_gated_norm=options.sublayer_gated_norm,
         final_gated_norm=options.final_gated_norm,
+        attn_res=options.attn_res_blocks is not None,
+        attn_res_num_blocks=options.attn_res_blocks or model.attn_res_num_blocks,
         sconv=bool(options.sconv_sites),
         sconv_sites=tuple(options.sconv_sites) or model.sconv_sites,
         sconv_kernel=options.sconv_kernel or model.sconv_kernel,
@@ -122,6 +124,8 @@ def variant_fields(model):
             mla_q_norm=model.mla_q_norm,
             mla_k_norm=model.mla_k_norm,
         )
+    if model.attn_res:
+        variants["attn_res_blocks"] = model.attn_res_num_blocks
     if model.sconv:
         variants["sconv_kernel"] = model.sconv_kernel
         for site in model.sconv_sites:
@@ -143,6 +147,8 @@ def named(model, scan_layers):
     put("model.embed_norm", model.embed_norm.weight)
     put("lm_head", model.output_proj, transpose=True)
     put("model.norm", model.final_norm.weight)
+    if model.config.attn_res:
+        put("model.attn_res_query_final", model.attn_res_query_final)
     for site in ("embed_gated_norm", "final_gated_norm"):
         norm = getattr(model, site)
         if norm is not None:
@@ -154,6 +160,9 @@ def named(model, scan_layers):
         path = "model.layers" if scan_layers else f"model.layers.{i}"
         put(f"{path}.input_layernorm", layers.rms_attn.weight, i)
         put(f"{path}.post_attention_layernorm", layers.rms_mlp.weight, i)
+        if model.config.attn_res:
+            put(f"{path}.attn_res_query_attn", layers.attn_res_query_attn, i)
+            put(f"{path}.attn_res_query_mlp", layers.attn_res_query_mlp, i)
         for site in ("attn_gated_norm", "mlp_gated_norm"):
             norm = getattr(layers, site)
             if norm is not None:
@@ -1060,6 +1069,11 @@ def parse_args(argv=None):
     parser.add_argument("--sublayer-gated-norm", action="store_true")
     parser.add_argument("--final-gated-norm", action="store_true")
     parser.add_argument(
+        "--attn-res-blocks",
+        type=int,
+        help="mix residuals across N blocks (requires unrolled layers without --remat-layers)",
+    )
+    parser.add_argument(
         "--link-embedding",
         action="store_true",
         help="reduce embedding scatter gradients in Grug order",
@@ -1119,6 +1133,15 @@ def parse_args(argv=None):
             parser.error("choose --mla-norm or --no-qk-norm")
     elif options.mla_norm or options.mla_key_offset:
         parser.error("--mla-norm and --mla-key-offset require --mla-latent")
+    if options.attn_res_blocks is not None and (
+        options.attn_res_blocks < 1
+        or options.sliding_window
+        or options.scan_layers
+        or options.remat_layers
+    ):
+        parser.error(
+            "--attn-res-blocks needs a positive block count and excludes --sliding-window, --scan-layers and --remat-layers"
+        )
     if options.sconv_kernel is not None and (
         options.sconv_kernel < 1 or not options.sconv_sites
     ):

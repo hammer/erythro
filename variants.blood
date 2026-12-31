@@ -22,6 +22,7 @@ pub struct Variants {
     sconv_k: bool = false
     sconv_attn: bool = false
     sconv_mlp: bool = false
+    attn_res_blocks: u64 = 0
 }
 
 priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants, one_sided_norm: bool) -> Tensor needs { Trace } {

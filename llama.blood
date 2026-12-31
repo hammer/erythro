@@ -41,6 +41,7 @@ priv struct Parameters {
     values: Vec<Tensor>
     depth: u64 = 0
     rows: Vec<Tensor> = []
+    history: Option<ResidualHistory> = .None
 }
 
 priv fn Parameters.weight(mut bank: Parameters, path: str, shape: Vec<u64>) -> Tensor needs { Trace } {
@@ -52,6 +53,30 @@ priv fn Parameters.weight(mut bank: Parameters, path: str, shape: Vec<u64>) -> T
     let row = bind(.LoopValue, shape, .F32)
     bank.rows.push(row)
     row.cast(bank.compute)
+}
+
+priv fn Parameters.start_history(mut bank: Parameters, c: Llama, x: Tensor) -> Tensor needs { Trace } {
+    let rows: Vec<Tensor> = []
+    for i in 0..c.layers {
+        let path = "model.layers.$i"
+        rows.push(bank.weight("$path.attn_res_query_attn", [c.width]))
+        rows.push(bank.weight("$path.attn_res_query_mlp", [c.width]))
+    }
+    rows.push(bank.weight("model.attn_res_query_final", [c.width]))
+    let queries = rows[0].reshape([1, c.width])
+    for i in 1..rows.len() { queries = queries.concat(rows[i].reshape([1, c.width]), 0) }
+    let h = ResidualHistory { queries, epsilon: 1.0e-5, num_blocks: c.variants.attn_res_blocks }
+    let y = h.advance(x)
+    bank.history = .Some(h)
+    y
+}
+
+priv fn Parameters.residual(mut bank: Parameters, x: Tensor, delta: Tensor) -> Tensor needs { Trace } {
+    let .Some(saved) = bank.history else { return x.add(delta) }
+    let h = saved.clone()
+    let y = h.advance(delta)
+    bank.history = .Some(h)
+    y
 }
 
 priv fn Parameters.norm(bank: Parameters, x: Tensor, gain: Tensor) -> Tensor needs { Trace } {
@@ -154,7 +179,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
         let taps = bank.weight("$path.sconv_attn", [edits.sconv_kernel, c.width])
         branch = branch.short_conv(taps, segments)
     }
-    let residual = x.add(branch)
+    let residual = bank.residual(x, branch)
     let mid = bank.weight("$path.post_attention_layernorm", [c.width])
     let h = bank.norm(residual, mid)
     if edits.sublayer_gated_norm { h = gated_norm(mut bank, "$path.mlp_gated_norm", h) }
@@ -166,7 +191,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
         let taps = bank.weight("$path.sconv_mlp", [edits.sconv_kernel, c.width])
         mlp = mlp.short_conv(taps, segments)
     }
-    residual.add(mlp)
+    bank.residual(residual, mlp)
 }
 
 priv struct Pass {
@@ -206,6 +231,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         bank.norm(hidden, gain)
     }
     if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
+    if c.variants.attn_res_blocks > 0 { x = bank.start_history(c, x) }
     let forward: Option<LayerForward> = .None
     if scan {
         let start = bank.values.len()

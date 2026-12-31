@@ -29,6 +29,7 @@ def check(mesh, schedule, power, scan, seed):
         sublayer_gated_norm=True,
         embed_gated_norm=True,
         final_gated_norm=True,
+        attn_res=not scan,
         sconv=True,
         gpu_attention="reference",
     )

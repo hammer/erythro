@@ -67,7 +67,7 @@ def moments(state):
     """One momentum buffer for MuonH. Adam and AdamH also need a second moment."""
     groups = state.inner_states
     yield "mu", groups["muonh"].inner_state[0].momentum_buffer
-    for group in ("adam", "adamh"):
+    for group in ("adam", "adamh", "attn_res_query"):
         opt = groups[group].inner_state[0]
         yield "mu", opt.mu
         yield "nu", opt.nu
