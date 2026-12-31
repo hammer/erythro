@@ -28,6 +28,19 @@ export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_experimental_ragged_all_to_all_use_de
 .venv/bin/python check_expert_steps.py --implementation ragged_all_to_all
 ```
 
+## Check the d512 latent and shared experts
+
+Use the Belay environment above with two, four or eight devices. The [comparison](check_latent.py) defaults to 96 synthetic tokens per device, strict BF16 rounding and the full d512 weight shapes. Add `--tiny` to use model width 64. CPU uses fixed pooled transport for both shapes. On GPU, use the flags above. The basic track uses fixed pooled transport and S7 defaults to ragged transport.
+
+```sh
+.venv/bin/python check_latent.py --track moe
+.venv/bin/python check_latent.py --track s7
+```
+
+Both tracks route at width 512, normalize a 256-wide latent before dispatch, then expand the weighted expert output and add two shared experts. [Basic MoE](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L49) selects four of 128 experts. It inherits [width 256](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L239-L271) and uses SwiGLU. [S7](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_s7.py#L128-L145) selects eight of 384 and uses squared ReLU at width 384 in both paths.
+
+[Blood](latent.blood) implements the projection, normalization, shared experts and their derivatives around the linked expert bank. The check covers Grug's `moe_and_shared_fused` sublayer, from its input to the sum before short convolution. It checks dispatch and counts exactly, then reports relative L2 and maximum absolute error for each numerical result with a 0.1% relative L2 guard. It excludes attention, optimizer updates and training throughput.
+
 ## Follow a change in load across four updates
 
 [The trajectory check](check_expert_steps.py) starts with zero router bias. One third of the second batch concentrates on a single input pattern. The next two batches return to the original distribution. Blood and Grug independently carry forward their own FP32 weights, AdamW moments and pending quantile bias. Both use strict BF16 compute, a constant learning rate and no clipping. Blood runs the update on the expert mesh. The reference runs Grug's expert block and a separate Optax update. The check compares all outputs and states after every step and reconstructs the number of overflows from the selected expert IDs. The reported objective is the inner product with the synthetic output gradient.

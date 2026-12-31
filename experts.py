@@ -54,6 +54,7 @@ def routed_mlp(
     compute: str = "fp32",
     activation: str = "swiglu",
     optimizer: dict | None = None,
+    latent: bool = False,
 ):
     """Link a routed block, optionally carrying FP32 weights and AdamW moments.
 
@@ -81,7 +82,10 @@ def routed_mlp(
     )
     if optimizer is not None:
         model["optimizer"] = optimizer
-    spec = json.loads(emit("routed", json.dumps(model)))
+    if latent and (width % 2 or compute != "bf16" or optimizer is not None):
+        raise ValueError("latent path requires even width, bf16 and no optimizer")
+    spec = json.loads(emit("latent" if latent else "routed", json.dumps(model)))
+    expert_width = width // 2 if latent else width
     mesh = Mesh(runtime.devices(devices), ("expert",), axis_types=(AxisType.Explicit,))
 
     def shard(shape, kind=dtype):
@@ -92,12 +96,12 @@ def routed_mlp(
     step = expert_step(mesh, implementation, capacity_factor, nonlinearity)
     with jax.set_mesh(mesh):
         lowered = jax.jit(step).lower(
-            shard((tokens, width)),
+            shard((tokens, expert_width)),
             shard((tokens, k), jnp.int32),
             shard((tokens, k)),
-            shard((experts, width, up_width)),
-            shard((experts, hidden, width)),
-            shard((tokens, width)),
+            shard((experts, expert_width, up_width)),
+            shard((experts, hidden, expert_width)),
+            shard((tokens, expert_width)),
         )
     with mlir.make_ir_context(), ir.Location.unknown():
         module = ir.Module.parse(spec["mlir"])

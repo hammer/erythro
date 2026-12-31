@@ -67,6 +67,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name == "packed" {
             let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
             packed_probe(config)
+        } else if name == "latent" {
+            latent_mlp(std.json.decode<RoutedMlp>(std.sys.Env.arg(1) ?? "{}")?)
         } else if name == "routed" {
             let config = std.json.decode<RoutedMlp>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()
