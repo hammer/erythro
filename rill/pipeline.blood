@@ -7,6 +7,7 @@ priv struct Pipeline {
     recipe: Recipe
     stages: u64
     owners: u64
+    window: u64 = 1
 }
 
 priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
@@ -14,7 +15,7 @@ priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.s
     let c = r.training
     check_recipe(r)?
     erythro.require_ffi_opt_in(c.kernels, allow_ffi)?
-    if job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
+    if job.window < 1 || job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
         c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch {
         std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam and unmodified cross-entropy")
         fail erythro.PjrtError.InvalidTrial
@@ -81,7 +82,7 @@ priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: O
     state
 }
 
-priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>, hidden: Vec<u64>, dy: Vec<u64>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let live: Map<str, u64> = Map.new()
     for i in 0..states.len() {
         for k in states[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(states[i], k)?) }
@@ -89,10 +90,12 @@ priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<
             for k in sums[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(sums[i], k)?) }
         }
     }
+    for id in hidden { if id != 0 { live.insert("activation/$id", id) } }
+    for id in dy { if id != 0 { live.insert("cotangent/$id", id) } }
     p.keep(live)?
 }
 
-priv fn run_stage(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in prog.inputs {
         let id = match port.name {
@@ -103,7 +106,7 @@ priv fn run_stage(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u6
         }
         feed.insert(port.name.clone(), id)
     }
-    p.execute(prog, feed)?
+    feed
 }
 
 @derive(std.Json)
@@ -111,8 +114,9 @@ priv struct PipelineStep {
     step: u64
     loss: f32 = 0.0
     grad_norm: f32 = 0.0
-    forward_ns: Vec<u64>
-    backward_ns: Vec<u64>
+    forward_group_ns: u64 = 0
+    backward_group_ns: u64 = 0
+    accumulate_ns: u64 = 0
     transfer_submit_ns: u64 = 0
     update_ns: u64 = 0
     held: Option<f32> = .None
@@ -122,59 +126,109 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     let r = job.recipe
     let c = r.training
     let start = std.sys.Clock.now()
-    let stats = PipelineStep { step, forward_ns: Vec.filled(job.stages, 0), backward_ns: Vec.filled(job.stages, 0) }
+    let stats = PipelineStep { step }
     let sums: Vec<Map<str, u64>> = []
     if train_step {
         for b in blocks { sums.push(p.execute(b.zero, Map.new())?) }
     }
     let size = batch.len() / c.microbatches
     let loss = 0.0f64
-    for j in 0..c.microbatches {
-        let tokens = batch[j * size..(j + 1) * size]
-        let hidden = Vec.filled<u64>(job.stages, 0)
-        // The last stage computes the loss alongside its VJP on training steps.
+    // A diagonal contains at most one operation per device group. A
+    // bounded window limits saved boundary activations. Iterate the reverse
+    // pass in sample order to preserve the original FP32 summation order.
+    let offset = 0u64
+    while offset < c.microbatches {
+        let rows = std.num.min(job.window, c.microbatches - offset)
+        let hidden = Vec.filled<u64>(job.stages * rows, 0)
+        let dy = Vec.filled<u64>(rows, 0)
         let stop = if train_step { job.stages - 1 } else { job.stages }
-        for i in 0..stop {
-            let begin = std.sys.Clock.now()
-            let out = run_stage(p, blocks[i].forward, states[i], tokens, hidden[i], 0)?
-            stats.forward_ns[i] += std.sys.Clock.now() - begin
-            if i + 1 == job.stages {
-                loss += erythro.checked_loss(p, out)?.to_f64()
-            } else {
-                let t = std.sys.Clock.now()
-                hidden[i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
-                stats.transfer_submit_ns += std.sys.Clock.now() - t
+        if stop > 0 {
+            for tick in 0..(rows + stop - 1) {
+                let calls: Vec<erythro.PjrtProgram> = []
+                let feeds: Vec<Map<str, u64>> = []
+                let first = if tick < rows { 0u64 } else { tick - rows + 1 }
+                let last = std.num.min(stop, tick + 1)
+                for i in first..last {
+                    let row = tick - i
+                    let j = offset + row
+                    let tokens = batch[j * size..(j + 1) * size]
+                    let prog = blocks[i].forward
+                    calls.push(prog.clone())
+                    feeds.push(stage_feed(p, prog, states[i], tokens, hidden[row * job.stages + i], 0)?)
+                }
+                let start_group = std.sys.Clock.now()
+                let results = p.execute_parallel(calls, feeds)?
+                stats.forward_group_ns += std.sys.Clock.now() - start_group
+                for i in first..last {
+                    let out = results[i - first]
+                    if i + 1 == job.stages {
+                        loss += erythro.checked_loss(p, out)?.to_f64()
+                    } else {
+                        let t = std.sys.Clock.now()
+                        hidden[(tick - i) * job.stages + i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
+                        stats.transfer_submit_ns += std.sys.Clock.now() - t
+                    }
+                }
+                collect_live(p, states, sums, hidden, dy)?
             }
         }
         if train_step {
-            let dy = 0u64
-            for k in 0..job.stages {
-                let i = job.stages - 1 - k
-                let b = blocks[i]
+            for tick in 0..(rows + job.stages - 1) {
+                let calls: Vec<erythro.PjrtProgram> = []
+                let feeds: Vec<Map<str, u64>> = []
+                let first = if tick < rows { 0u64 } else { tick - rows + 1 }
+                let last = std.num.min(job.stages, tick + 1)
+                for k in first..last {
+                    let row = tick - k
+                    let j = offset + row
+                    let i = job.stages - 1 - k
+                    let tokens = batch[j * size..(j + 1) * size]
+                    let prog = blocks[i].backward
+                    calls.push(prog.clone())
+                    feeds.push(stage_feed(p, prog, states[i], tokens, hidden[row * job.stages + i], dy[row])?)
+                }
                 let begin = std.sys.Clock.now()
-                let out = run_stage(p, b.backward, states[i], tokens, hidden[i], dy)?
-                if k == 0 { loss += erythro.checked_loss(p, out)?.to_f64() }
-                if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
-                    let m = c.model.clone()
-                    m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
-                    m.layers = b.stage.last
-                    m.batch /= c.microbatches
-                    dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$i-row-$j.npz")?
+                let results = p.execute_parallel(calls, feeds)?
+                stats.backward_group_ns += std.sys.Clock.now() - begin
+                let additions: Vec<erythro.PjrtProgram> = []
+                let partials: Vec<Map<str, u64>> = []
+                for k in first..last {
+                    let row = tick - k
+                    let j = offset + row
+                    let i = job.stages - 1 - k
+                    let out = results[k - first]
+                    let b = blocks[i]
+                    if k == 0 { loss += erythro.checked_loss(p, out)?.to_f64() }
+                    if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
+                        let m = c.model.clone()
+                        m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
+                        m.layers = b.stage.last
+                        m.batch /= c.microbatches
+                        dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$i-row-$j.npz")?
+                    }
+                    let feed = sums[i].clone()
+                    for key in out.keys_view() {
+                        if key.starts_with("grad/") { feed.insert(key.clone(), erythro.get_buffer(out, key)?) }
+                    }
+                    additions.push(b.add.clone())
+                    partials.push(move feed)
+                    hidden[row * job.stages + i] = 0
+                    dy[row] = 0
+                    if i > 0 {
+                        let t = std.sys.Clock.now()
+                        dy[row] = p.transfer(erythro.get_buffer(out, "dx")?, blocks[i - 1].backward)?
+                        stats.transfer_submit_ns += std.sys.Clock.now() - t
+                    }
                 }
-                let feed = sums[i].clone()
-                for key in out.keys_view() {
-                    if key.starts_with("grad/") { feed.insert(key.clone(), erythro.get_buffer(out, key)?) }
-                }
-                sums[i] = p.execute(b.add, feed)?
-                stats.backward_ns[i] += std.sys.Clock.now() - begin
-                if i > 0 {
-                    let t = std.sys.Clock.now()
-                    dy = p.transfer(erythro.get_buffer(out, "dx")?, blocks[i - 1].backward)?
-                    stats.transfer_submit_ns += std.sys.Clock.now() - t
-                }
+                let add_at = std.sys.Clock.now()
+                let next = p.execute_parallel(additions, partials)?
+                stats.accumulate_ns += std.sys.Clock.now() - add_at
+                for k in first..last { sums[job.stages - 1 - k] = next[k - first].clone() }
+                collect_live(p, states, sums, hidden, dy)?
             }
         }
-        collect_live(p, states, sums)?
+        collect_live(p, states, sums, [], [])?
+        offset += rows
     }
     stats.loss = (loss / c.microbatches.to_f64()).to_f32()
     if train_step {
@@ -192,7 +246,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
             states[i] = p.execute(b.adam, feed)?
             states[i].insert("step", stage_scalar(p, b, step.to_f32())?)
         }
-        collect_live(p, states, [])?
+        collect_live(p, states, [], [], [])?
     }
     stats.update_ns = std.sys.Clock.now() - start
     stats

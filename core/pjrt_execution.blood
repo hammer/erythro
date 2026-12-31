@@ -184,3 +184,34 @@ pub fn Pjrt.execute(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Map<s
     let pending = p.submit(program, feed)?
     p.finish(move pending)?
 }
+
+/// Submit independent executables before waiting for the first completion.
+/// Track pending tickets in the linear session so a failure drains outstanding
+/// launches at close. Every program must use its own disjoint group of devices.
+pub fn Pjrt.execute_parallel(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map<str, u64>>) -> Vec<Map<str, u64>> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if programs.len() != feeds.len() { fail PjrtError.InvalidFeed }
+    let used: Vec<u64> = []
+    for prog in programs {
+        if prog.owner != p.session { fail PjrtError.InvalidFeed }
+        for device in prog.devices {
+            if used.contains(device) { fail PjrtError.InvalidFeed }
+            used.push(device)
+        }
+    }
+    let tickets: Vec<u64> = []
+    for i in 0..programs.len() {
+        let pending = p.submit(programs[i], feeds[i])?
+        match pending {
+            Launch { owner, ticket } => {
+                assert owner == p.session
+                tickets.push(ticket)
+            }
+        }
+    }
+    let outputs: Vec<Map<str, u64>> = []
+    for ticket in tickets {
+        let pending = Launch { owner: p.session, ticket }
+        outputs.push(p.finish(move pending)?)
+    }
+    outputs
+}

@@ -14,7 +14,11 @@ from bench_linker import ROOT, RUN, slots
 
 def attempt(args, stages, owners, recipe, *, reject=False):
     cmd = "pipeline" if stages else "train"
-    config = dict(stages=stages, owners=owners, recipe=recipe) if stages else recipe
+    config = (
+        dict(stages=stages, owners=owners, recipe=recipe, window=3)
+        if stages
+        else recipe
+    )
     if args.cuda:
         cmd += "-cuda"
     env = dict(os.environ)
@@ -49,7 +53,7 @@ def check(args, root):
     recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
     cfg = recipe["training"]
     cfg["model"].update(batch=4, layers=4)
-    cfg.update(microbatches=2)
+    cfg.update(microbatches=4)
     recipe.update(profile_memory=args.cuda)
     recipe["trial"].update(steps=4, files=[str(root / f"{n}.npy") for n in range(2)])
     rng = np.random.default_rng(43)
