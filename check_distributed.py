@@ -66,9 +66,9 @@ def check_decoder(runtime):
             )
 
 
-def check(coordinator: str, rank: int) -> None:
+def check(coordinator: str, rank: int, backend: str = "cpu") -> None:
     with distributed_runtime(
-        coordinator, 2, rank, backend="cpu", bind_address=coordinator, timeout=30
+        coordinator, 2, rank, backend=backend, bind_address=coordinator, timeout=90
     ) as runtime:
         fn = jit("mesh-weight-scan", runtime=runtime)
         data, expected = example()
@@ -119,5 +119,7 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif len(sys.argv) == 4 and sys.argv[3] == "gpu":
+        check(sys.argv[1], int(sys.argv[2]), "gpu")
     else:
         check(sys.argv[1], int(sys.argv[2]))
