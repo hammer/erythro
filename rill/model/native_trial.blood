@@ -45,7 +45,9 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     }
     if c.local_partitions() > 1 {
         for b in c.kernels {
-            if b.ffi is .Some(_) { return .Some("FFI kernels require a single device") }
+            if b.ffi is .Some(_) && (b.symbol != "embedding_vjp" || c.compute != "fp32") {
+                return .Some("multi-device FFI requires FP32 embedding_vjp")
+            }
         }
     }
     if t.steps < 1 || t.steps > c.optimizer.steps { return .Some("expected 1..optimizer.steps updates") }

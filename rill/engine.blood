@@ -6,6 +6,8 @@ pub struct Engine {
     plan: Plan
     update: erythro.PjrtProgram
     scorer: erythro.PjrtProgram
+    link_ns: u64
+    prepare_ns: u64
     priv update_sites: Vec<str>
     priv score_sites: Vec<str>
 }
@@ -36,6 +38,9 @@ pub struct Report {
     plan: Plan
     runs: Vec<Run>
     peak_bytes: Vec<u64>
+    link_ns: u64
+    prepare_ns: u64
+    first_update_ns: u64
     trace_compile_ns: u64
     total_ns: u64
 }
@@ -57,16 +62,23 @@ priv fn linked_update(r: Recipe) -> (erythro.LinkedProgram, Vec<str>) needs { st
     (erythro.link_files(move a, r.training.kernels)?, move sites)
 }
 
-pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
+pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
     check_recipe(r)?
-    let (linked, update_sites) = linked_update(r)?
+    let (graph, update_sites) = provide { erythro.Trace.Local } { update_graph(r) }
+    let link_start = std.sys.Clock.now()
+    let linked = erythro.link_files(move graph, r.training.kernels)?
+    let link_ns = std.sys.Clock.now() - link_start
     let plan = inspect(r.training, r.trial.steps, linked.graph)
+    let start = std.sys.Clock.now()
     let update = p.prepare_linked(linked)?
+    let update_ns = std.sys.Clock.now() - start
     let (evaluation, score_sites) = provide { erythro.Trace.Local } {
         if r.check_finite { r.training.checked_score() } else { (r.training.score(), Vec.new<str>()) }
     }
+    let score_start = std.sys.Clock.now()
     let scorer = p.prepare(evaluation)?
-    Engine { training: r.training.clone(), plan, update, scorer, update_sites, score_sites }
+    let prepare_ns = update_ns + (std.sys.Clock.now() - score_start)
+    Engine { training: r.training.clone(), plan, update, scorer, update_sites, score_sites, link_ns, prepare_ns }
 }
 
 priv fn scalar(p: erythro.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
@@ -160,7 +172,7 @@ pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: V
     erythro.evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
-priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
+priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64, mut first: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, batches, seed) }
     let (start, state) = if r.resume.is_empty() {
         (0u64, erythro.native_state(p, e.update, r.training, seed)?)
@@ -185,6 +197,7 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
         // Evaluation releases non-state buffers. Start the next pipeline after it.
         let following: [i32] = if r.prefetch && !validate && i < r.end() { batches[i + 1] } else { [] }
         let item = e.advance_staged(p, mut state, batches[i], i, r.routes, mut staged, following)?
+        if first == 0 { first = std.sys.Clock.now() }
         if validate {
             let (loss, _) = e.evaluate(p, state, batches[0])?
             item.validation = .Some(loss)
@@ -201,7 +214,7 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
 }
 
 /// Train one recipe across paired seeds, reusing both executables and all batches.
-pub fn train(p: erythro.Pjrt, r: Recipe) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+pub fn train(p: erythro.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
     check_recipe(r)?
     let begin = std.sys.Clock.now()
     let batches = erythro.native_batches(r.training.model, r.trial)?
@@ -210,7 +223,8 @@ pub fn train(p: erythro.Pjrt, r: Recipe) -> Report needs { std.Unsafe, std.mem.A
     let engine = prepare(p, r)?
     let trace_compile_ns = std.sys.Clock.now() - compile_begin
     let runs: Vec<Run> = []
-    for seed in r.trial.seeds { runs.push(train_seed(engine, p, r, batches, seed)?) }
+    let first = 0u64
+    for seed in r.trial.seeds { runs.push(train_seed(engine, p, r, batches, seed, mut first)?) }
     let peak_bytes = if r.profile_memory { p.peak_bytes(engine.plan.partitions)? } else { [] }
-    Report { plan: engine.plan, runs, peak_bytes, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
+    Report { plan: engine.plan, runs, peak_bytes, link_ns: engine.link_ns, prepare_ns: engine.prepare_ns, first_update_ns: first - opened_at, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
 }

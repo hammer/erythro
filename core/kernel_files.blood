@@ -119,12 +119,6 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
 }
 
 pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    for axis in program.graph.mesh {
-        if !program.handlers.is_empty() && axis.size > 1 {
-            std.sys.Stdio.eprintln("FFI kernels require a single device")
-            fail PjrtError.InvalidTrial
-        }
-    }
     for h in program.handlers {
         let f = h.binding
         if f.platform != p.platform && !(f.platform == "cuda" && p.platform == "gpu") {

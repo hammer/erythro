@@ -78,6 +78,7 @@ pub fn compare(p: erythro.Pjrt, c: Comparison) -> ComparisonReport needs { std.U
     let b = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
     let base = prepare(p, a)?
     let edit = prepare(p, b)?
+    let first = 0u64
     let pairs: Vec<Pair> = []
     let total = 0.0f64
     let candidate_wins = 0u64
@@ -85,11 +86,11 @@ pub fn compare(p: erythro.Pjrt, c: Comparison) -> ComparisonReport needs { std.U
     for seed in c.trial.seeds {
         let candidate_first = pairs.len() % 2 == 1
         let (baseline, candidate) = if candidate_first {
-            let edited = outcome(train_seed(edit, p, b, batches, seed)?)
-            (outcome(train_seed(base, p, a, batches, seed)?), edited)
+            let edited = outcome(train_seed(edit, p, b, batches, seed, mut first)?)
+            (outcome(train_seed(base, p, a, batches, seed, mut first)?), edited)
         } else {
-            let original = outcome(train_seed(base, p, a, batches, seed)?)
-            (original, outcome(train_seed(edit, p, b, batches, seed)?))
+            let original = outcome(train_seed(base, p, a, batches, seed, mut first)?)
+            (original, outcome(train_seed(edit, p, b, batches, seed, mut first)?))
         }
         let loss_delta = candidate.loss - baseline.loss
         total += loss_delta.to_f64()
