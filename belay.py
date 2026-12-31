@@ -412,7 +412,7 @@ def compare(reference, actual, baseline=None):
     return result
 
 
-def compile_erythro(config, runtime, mesh, backend):
+def compile_erythro(config, runtime, mesh, backend, *, strict=False):
     start = perf_counter()
     blob = emit("train", json.dumps(config))
     emitted = perf_counter()
@@ -423,10 +423,10 @@ def compile_erythro(config, runtime, mesh, backend):
     ):
         spec = link_kernels(json.loads(blob), config, backend, mesh)
         lowered = perf_counter()
-        blood = load_module(spec, runtime)
+        blood = load_module(spec, runtime, strict=strict)
     else:
         lowered = emitted
-        blood = compile_artifact(blob, runtime=runtime)
+        blood = compile_artifact(blob, runtime=runtime, strict=strict)
     end = perf_counter()
     report(
         impl="erythro",
@@ -483,13 +483,24 @@ def grug_step(optimizer, mp, microbatches, tree, runtime_scale, audit=False):
 
 
 def compile_grug(
-    optimizer, mp, microbatches, tree, arrays, first, runtime_scale, audit=False
+    optimizer,
+    mp,
+    microbatches,
+    tree,
+    arrays,
+    first,
+    runtime_scale,
+    audit=False,
+    *,
+    strict=False,
 ):
     start = perf_counter()
     native = grug_step(optimizer, mp, microbatches, tree, runtime_scale, audit)
     ref = native.lower(arrays, first)
     lowered = perf_counter()
-    compiled = ref.compile()
+    compiled = ref.compile(
+        compiler_options={"xla_allow_excess_precision": False} if strict else None
+    )
     end = perf_counter()
     report(
         impl="jax",
@@ -733,6 +744,21 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     probes = {}
     if options.replay:
         probes[options.head_backward, options.link_attention] = blood
+    if options.replay == "precision":
+        strict_native, _ = compile_grug(
+            optimizer,
+            mp,
+            options.microbatches,
+            tree,
+            arrays,
+            native_inputs(first),
+            options.runtime_scale,
+            options.audit,
+            strict=True,
+        )
+        strict_blood, _ = compile_erythro(
+            config, runtime, mesh, options.attention, strict=True
+        )
     if options.replay == "heads":
         other = "compute" if options.head_backward == "fp32" else "fp32"
         probes[other, options.link_attention], _ = compile_erythro(
@@ -764,7 +790,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
         sample = i in (0, 1, 7, 36, options.steps - 1) or (offset + i + 1) % 100 == 0
-        capture = options.replay == "both" and (sample or options.audit)
+        capture = options.replay in ("both", "precision") and (sample or options.audit)
         if capture:
             duplicate = [x.copy() for x in arrays]
             previous = {blood.inputs[t].name: args[t].copy() for t, _ in slots}
@@ -845,7 +871,30 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 "lr": lr,
             }
             reference = unpack(ref_state, options.scan_layers)
-            if options.replay in ("attention", "both"):
+            if options.replay in ("attention", "both", "precision"):
+                if options.replay == "precision":
+                    # Change arithmetic policy without changing parameters, moments or batch.
+                    strict_leaves, strict_metrics, _ = strict_native(
+                        [x.copy() for x in duplicate], native_batch
+                    )
+                    strict_state = unpack(
+                        tree.unflatten(strict_leaves), options.scan_layers
+                    )
+                    strict_result = strict_blood(
+                        {k: v.copy() for k, v in before.items()}
+                        | batch_inputs(batch, options.microbatches)
+                        | controls
+                    )
+                    strict_weights = jax.device_get(
+                        {k: strict_result[k] for k in reference}
+                    )
+                    report(
+                        precision_index=offset + i,
+                        grug_delta=compare(reference, strict_state, before),
+                        strict_pair=compare(strict_state, strict_weights, before),
+                        strict_jax_loss=float(strict_metrics["train/loss"]),
+                        strict_erythro_loss=float(strict_result["loss"]),
+                    )
                 repeated, second_metrics, _ = compiled(duplicate, native_batch)
                 repeated_state = unpack(tree.unflatten(repeated), options.scan_layers)
                 report(
@@ -974,8 +1023,8 @@ def parse_args(argv=None):
         "--replay",
         nargs="?",
         const="current",
-        choices=("current", "heads", "attention", "both"),
-        help="replay sampled JAX states with the selected step, both head precisions or both attention paths and repeated Grug",
+        choices=("current", "heads", "attention", "both", "precision"),
+        help="replay sampled updates. precision adds a strict pair from the same Grug state to the two-way control",
     )
     parser.add_argument(
         "--audit",
@@ -986,7 +1035,7 @@ def parse_args(argv=None):
         "--trigger",
         type=float,
         default=1.0,
-        help="replay the first crossing per backend with --audit --replay both",
+        help="replay the first crossing per backend with --audit --replay both or precision",
     )
     parser.add_argument("--head-backward", choices=["fp32", "compute"], default="fp32")
     parser.add_argument(
