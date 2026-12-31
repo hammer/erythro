@@ -70,14 +70,23 @@ priv fn stage_scalar(p: erythro.Pjrt, b: Block, value: f32) -> u64 needs { std.U
 
 priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: Option<erythro.SafeWeights>) -> Map<str, u64> needs { std.sys.Fs, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError } {
     let state: Map<str, u64> = Map.new()
-    for port in b.adam.inputs {
-        if port.name == "grad_norm" || port.name.starts_with("sum/") { continue }
-        let data = if source is .Some(w) && (port.name.starts_with("model.") || port.name == "lm_head.weight") {
+    let weights = erythro.stage_weights(b.adam.inputs)
+    state.insert("step", stage_scalar(p, b, 0.0)?)
+    for port in weights {
+        let data = if source is .Some(w) {
             w.parameter(port)?
         } else {
             erythro.native_parameter(port, seed, false, layers)
         }
         state.insert(port.name.clone(), p.stage_f32(b.adam, port, data)?)
+    }
+    // Adam donates each moment separately. Execute the accumulator initializer
+    // twice to allocate independent buffers with the same expert sharding.
+    for slot in ["mu", "nu"] {
+        let zeros = p.execute(b.zero, Map.new())?
+        for port in weights {
+            state.insert("$slot/${port.name}", erythro.get_buffer(zeros, "sum/${port.name}")?)
+        }
     }
     state
 }

@@ -30,3 +30,20 @@ test "safetensors assembles an expert bank in ID order across shards and dtypes"
         assert short is .None
     }
 }
+
+test "BF16 promotion preserves bits and rejects nonfinite values in vector lanes and the scalar tail" {
+    let finite: Vec<u16> = [0, 0x8000, 1, 0x8001, 0x007f, 0x0080, 0x7f7f, 0xff7f, 0x3f80, 0xbc00, 0x1234]
+    let bytes: Vec<u8> = []
+    for bits in finite { bytes.push_u16_le(bits) }
+    let values = Vec.filled<f32>(finite.len(), 0.0)
+    decode_weights(mut values, bytes, "BF16")?
+    for i in 0..finite.len() { assert values[i].to_bits() == finite[i].to_u32() << 16 }
+    for i in 0..finite.len() {
+        for bad in [0x7f80u16, 0xff80u16, 0x7f81u16, 0xffc0u16] {
+            let probe = bytes.clone()
+            probe[2 * i] = (bad & 255).to_u8()
+            probe[2 * i + 1] = (bad >> 8).to_u8()
+            assert (try decode_weights(mut values, probe, "BF16")) is .Err(PjrtError.InvalidTrial)
+        }
+    }
+}
