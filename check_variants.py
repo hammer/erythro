@@ -56,6 +56,21 @@ def check(mesh, flags, compute, seed, scan):
             jax.device_put(sample, gate.sharding),
         )
 
+    if model.sconv:
+        # Exercise all taps even on the first batch, including mixed document lengths.
+        rng = np.random.default_rng(seed + 2)
+
+        def perturb(taps):
+            noise = rng.normal(0, 0.15, taps.shape).astype(np.float32)
+            return taps + jax.device_put(noise, taps.sharding)
+
+        def taps(s):
+            layers = s.params.stacked_blocks.stacked
+            sites = (layers.sconv_attn, layers.sconv_mlp, layers.attn.sconv_k)
+            return tuple(conv.weight for conv in sites if conv is not None)
+
+        state = eqx.tree_at(taps, state, replace_fn=perturb)
+
     @jax.jit
     def grug(params, batch):
         (loss, _), grads = belay.train._loss_and_grads(params, batch, mp, 1.0e-4)
@@ -124,6 +139,7 @@ if __name__ == "__main__":
                 ["--rope", "half", "--attn-xsa", *GATES],
                 ["--rope", "none", "--no-qk-norm", *GATES],
                 ["--attn-xsa"],
+                ["--sconv-sites", "k", "attn", "mlp", "--sconv-kernel", "3"],
             ]
         ):
             for compute in ("fp32", "bf16"):

@@ -89,7 +89,7 @@ priv fn gate_heads(mut bank: Parameters, path: str, z: Tensor, context: Tensor) 
     scale.along(context, context.last()).mul(context)
 }
 
-priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor) -> Tensor needs { Trace } {
+priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor, segments: Tensor) -> Tensor needs { Trace } {
     let path = if bank.depth > 0 { "model.layers" } else { "model.layers.$index" }
     let dim = c.width / c.heads
     let kv_width = dim * c.kv_heads
@@ -103,7 +103,12 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     let wv = bank.weight("$attn.v_proj", [kv_width, c.width])
     let wo = bank.weight("$attn.o_proj", [c.width, c.width])
     let q = linear(z, wq).reshape([c.batch, c.length, c.heads, dim])
-    let k = linear(z, wk).reshape([c.batch, c.length, c.kv_heads, dim])
+    let k = linear(z, wk)
+    if edits.sconv_k {
+        let taps = bank.weight("$attn.sconv_k", [edits.sconv_kernel, kv_width])
+        k = k.short_conv(taps, segments)
+    }
+    k = k.reshape([c.batch, c.length, c.kv_heads, dim])
     let v = linear(z, wv).reshape(k.shape())
     let ctx = match bank.recipe {
         .Llama => {
@@ -123,14 +128,24 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     }
     if edits.attn_xsa { ctx = exclusive(ctx, v) }
     if edits.attn_output_gate { ctx = gate_heads(mut bank, attn, z, ctx) }
-    let residual = x.add(linear(ctx.reshape(x.shape()), wo))
+    let branch = linear(ctx.reshape(x.shape()), wo)
+    if edits.sconv_attn {
+        let taps = bank.weight("$path.sconv_attn", [edits.sconv_kernel, c.width])
+        branch = branch.short_conv(taps, segments)
+    }
+    let residual = x.add(branch)
     let mid = bank.weight("$path.post_attention_layernorm", [c.width])
     let h = bank.norm(residual, mid)
     if edits.sublayer_gated_norm { h = gated_norm(mut bank, "$path.mlp_gated_norm", h) }
     let gate = bank.weight("$path.mlp.gate_proj", [c.hidden, c.width])
     let up = bank.weight("$path.mlp.up_proj", [c.hidden, c.width])
     let down = bank.weight("$path.mlp.down_proj", [c.width, c.hidden])
-    residual.add(linear(linear(h, gate).silu().mul(linear(h, up)), down))
+    let mlp = linear(linear(h, gate).silu().mul(linear(h, up)), down)
+    if edits.sconv_mlp {
+        let taps = bank.weight("$path.sconv_mlp", [edits.sconv_kernel, c.width])
+        mlp = mlp.short_conv(taps, segments)
+    }
+    residual.add(mlp)
 }
 
 priv struct Pass {
@@ -175,13 +190,13 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         let start = bank.values.len()
         bank.depth = c.layers
         let carry = bind(.LoopValue, x.shape(), x.dtype())
-        let result = block(c, mut bank, 0, carry, allowed, pos)
+        let result = block(c, mut bank, 0, carry, allowed, pos, segments)
         let output = bind(.LoopValue, x.shape(), x.dtype())
         forward = .Some(LayerForward { depth: c.layers, start, initial: x, carry, result, output })
         x = output
         bank.depth = 0
     } else {
-        for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos) }
+        for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos, segments) }
     }
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])

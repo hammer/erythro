@@ -11,6 +11,10 @@ pub struct Variants {
     embed_gated_norm: bool = false
     sublayer_gated_norm: bool = false
     final_gated_norm: bool = false
+    sconv_kernel: u64 = 4
+    sconv_k: bool = false
+    sconv_attn: bool = false
+    sconv_mlp: bool = false
 }
 
 priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants) -> Tensor needs { Trace } {

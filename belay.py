@@ -72,6 +72,9 @@ def configure_variants(model, options):
         embed_gated_norm=options.embed_gated_norm,
         sublayer_gated_norm=options.sublayer_gated_norm,
         final_gated_norm=options.final_gated_norm,
+        sconv=bool(options.sconv_sites),
+        sconv_sites=tuple(options.sconv_sites) or model.sconv_sites,
+        sconv_kernel=options.sconv_kernel or model.sconv_kernel,
     )
 
 
@@ -82,6 +85,10 @@ def variant_fields(model):
         for key, default in VANILLA_VARIANTS.items()
         if getattr(model, key) != default
     }
+    if model.sconv:
+        variants["sconv_kernel"] = model.sconv_kernel
+        for site in model.sconv_sites:
+            variants[f"sconv_{site}"] = True
     return {"variants": variants} if variants else {}
 
 
@@ -109,6 +116,12 @@ def named(model, scan_layers):
             if norm is not None:
                 result[f"{path}.{site}.w_down.weight"] = norm.w_down[i].swapaxes(-1, -2)
                 result[f"{path}.{site}.w_up.weight"] = norm.w_up[i].swapaxes(-1, -2)
+        if layers.attn.sconv_k is not None:
+            result[f"{path}.self_attn.sconv_k.weight"] = layers.attn.sconv_k.weight[i]
+        for site in ("sconv_attn", "sconv_mlp"):
+            conv = getattr(layers, site)
+            if conv is not None:
+                result[f"{path}.{site}.weight"] = conv.weight[i]
         if layers.attn.attn_gate is not None:
             result[f"{path}.self_attn.attn_gate.weight"] = layers.attn.attn_gate[
                 i
@@ -832,6 +845,14 @@ def parse_args(argv=None):
         default=8192,
         help="columns per tile for the linked loss only",
     )
+    parser.add_argument(
+        "--sconv-sites", choices=("k", "attn", "mlp"), nargs="+", default=[]
+    )
+    parser.add_argument(
+        "--sconv-kernel",
+        type=int,
+        help="causal taps per site, including the current token",
+    )
     parser.add_argument("--attn-xsa", action="store_true")
     parser.add_argument("--attn-output-gate", action="store_true")
     parser.add_argument(
@@ -873,6 +894,10 @@ def parse_args(argv=None):
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args(argv)
+    if options.sconv_kernel is not None and (
+        options.sconv_kernel < 1 or not options.sconv_sites
+    ):
+        parser.error("--sconv-kernel needs a positive tap count and --sconv-sites")
     if (options.save or options.resume or options.profile) and (
         options.edit or options.compile_only
     ):
