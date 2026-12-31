@@ -1,23 +1,28 @@
 # Check the routed expert block
 
-The [expert-parallel block](experts.py) runs with just the [core CPU setup](VALIDATION.md#install-the-jax-cpu-environment). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](rill/model/expert_update.blood) inside the same executable.
+The [expert-parallel block](experts.py) runs with just the [core CPU setup](VALIDATION.md#install-the-jax-cpu-environment). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](../../rill/model/expert_update.blood) inside the same executable.
 
-Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](MOE.md) trains a separate single-device model.
+Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](../../MOE.md) trains a separate single-device model.
 
 ## Run without Marin or Grug
 
+Run these commands from the Erythro repository root.
+
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python -m unittest test_router test_expert_parallel
-.venv/bin/python check_experts.py --implementation pooled
-.venv/bin/python check_experts.py --implementation pooled --activation relu2
+PYTHONPATH=integrations/levanter .venv/bin/python -m unittest test_router test_expert_parallel
+.venv/bin/python integrations/levanter/check_experts.py --implementation pooled
+.venv/bin/python integrations/levanter/check_experts.py --implementation pooled --activation relu2
 ```
 
 [The two-device test](test_expert_parallel.py) uses a small FP64 NumPy model, central differences for every input, router and expert matrix entry, and the first AdamW update. It covers a balanced batch and a skewed batch with losses at both transport stages. [The larger checks](check_experts.py) select four of 128 experts and eight of 384. They use width 64, hidden width 32 and 96 tokens per device. The FP32 reference gathers the selected expert weights locally. The distributed implementation keeps the weights sharded. Look for `all_to_all` in the emitted program summary and compare the balanced and overloaded drop counts. Logical CPUs test collective semantics. Use physical devices to measure network performance.
 
 The Python API defaults to `implementation="pooled"`. The comparison scripts retain their existing Marin defaults, so specify the implementation explicitly.
 
-```python
+For an interactive Python session or a script outside the integration directory, put the driver modules on `PYTHONPATH`. This example uses the logical CPUs configured above.
+
+```sh
+PYTHONPATH=integrations/levanter .venv/bin/python - <<'PY'
 from experts import routed_mlp
 from host import Runtime, load_module
 
@@ -27,6 +32,7 @@ spec = routed_mlp(
     capacity_factor=1.0, optimizer=dict(clip=0, warmup=0, min_ratio=1),
 )
 step = load_module(spec, runtime, strict=True)
+PY
 ```
 
 See [the test](test_expert_parallel.py) for the initial feeds. Carry forward the returned FP32 weights, moments, step counter and bias. Without an optimizer the block returns gradients and pending bias. The BF16 latent mode adds two shared experts and currently supports just the forward and gradient computation. The BF16 transport sums route derivatives in FP32. A [regression check](test_expert_parallel.py) uses derivatives of 1280, 1.25, −1280 and 1.25. Summing those contributions in BF16 lost half of the correct input gradient of 2.5 on CPU.
@@ -52,14 +58,14 @@ Follow the [Belay installation](BELAY.md#install) for the pinned Grug checkout. 
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python check_experts.py --implementation pooled --compute bf16
-.venv/bin/python check_experts.py --implementation pooled --compute bf16 --activation relu2
-.venv/bin/python check_expert_steps.py --implementation pooled
-.venv/bin/python check_latent.py --implementation pooled --track moe
-.venv/bin/python check_latent.py --implementation pooled --track s7
-.venv/bin/python check_router.py
-.venv/bin/python check_experts.py --compute bf16 --compare-rounding
-.venv/bin/python check_experts.py --implementation ragged_all_to_all --lower-only
+.venv/bin/python integrations/levanter/check_experts.py --implementation pooled --compute bf16
+.venv/bin/python integrations/levanter/check_experts.py --implementation pooled --compute bf16 --activation relu2
+.venv/bin/python integrations/levanter/check_expert_steps.py --implementation pooled
+.venv/bin/python integrations/levanter/check_latent.py --implementation pooled --track moe
+.venv/bin/python integrations/levanter/check_latent.py --implementation pooled --track s7
+.venv/bin/python integrations/levanter/check_router.py
+.venv/bin/python integrations/levanter/check_experts.py --compute bf16 --compare-rounding
+.venv/bin/python integrations/levanter/check_experts.py --implementation ragged_all_to_all --lower-only
 unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
 ```
 
@@ -68,9 +74,9 @@ Logical CPU devices exercise the fixed pooled transport. On CPU, XLA can lower t
 ```sh
 export RAGGED_DOT_IMPL=xla
 export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_experimental_ragged_all_to_all_use_device_kernel=false --xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel=true"
-.venv/bin/python check_experts.py --implementation ragged_all_to_all
-.venv/bin/python check_experts.py --implementation ragged_all_to_all --activation relu2 --compute bf16 --compare-rounding
-.venv/bin/python check_expert_steps.py --implementation ragged_all_to_all
+.venv/bin/python integrations/levanter/check_experts.py --implementation ragged_all_to_all
+.venv/bin/python integrations/levanter/check_experts.py --implementation ragged_all_to_all --activation relu2 --compute bf16 --compare-rounding
+.venv/bin/python integrations/levanter/check_expert_steps.py --implementation ragged_all_to_all
 ```
 
 ## Check the d512 latent and shared experts
@@ -78,13 +84,13 @@ export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_experimental_ragged_all_to_all_use_de
 Use the Belay environment above with two, four or eight devices. The [comparison](check_latent.py) defaults to 96 synthetic tokens per device, strict BF16 rounding and the full d512 weight shapes. Add `--tiny` to use model width 64. CPU uses fixed pooled transport for both shapes. On GPU, use the flags above. The basic track uses fixed pooled transport and S7 defaults to ragged transport.
 
 ```sh
-.venv/bin/python check_latent.py --track moe
-.venv/bin/python check_latent.py --track s7
+.venv/bin/python integrations/levanter/check_latent.py --track moe
+.venv/bin/python integrations/levanter/check_latent.py --track s7
 ```
 
 Both tracks route at width 512, normalize a 256-wide latent before dispatch, then expand the weighted expert output and add two shared experts. [Basic MoE](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L49) selects four of 128 experts. It inherits [width 256](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L239-L271) and uses SwiGLU. [S7](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_s7.py#L128-L145) selects eight of 384 and uses squared ReLU at width 384 in both paths.
 
-[Blood](rill/model/latent.blood) implements the projection, normalization, shared experts and their derivatives around the linked expert bank. The check covers Grug's `moe_and_shared_fused` sublayer, from its input to the sum before short convolution. It checks dispatch and counts exactly, then reports relative L2 and maximum absolute error for each numerical result with a 0.1% relative L2 guard. It excludes attention, optimizer updates and training throughput.
+[Blood](../../rill/model/latent.blood) implements the projection, normalization, shared experts and their derivatives around the linked expert bank. The check covers Grug's `moe_and_shared_fused` sublayer, from its input to the sum before short convolution. It checks dispatch and counts exactly, then reports relative L2 and maximum absolute error for each numerical result with a 0.1% relative L2 guard. It excludes attention, optimizer updates and training throughput.
 
 ## Follow a change in load across four updates
 

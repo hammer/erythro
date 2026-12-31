@@ -1,13 +1,9 @@
-This Blood workspace has four packages. See [the workspace manifest](workspace.blood).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+Start from [the native workflow](VALIDATION.md). The [Blood workspace](workspace.blood) has four packages. `core/` owns tensor operations, transformations and PJRT. `rill/model/` owns the decoder and optimizer. `rill/` runs experiments. The root package supplies the Erythro CLI. See [the source map](rill/README.md#follow-an-update).
 
-Put compiler regressions in Blood `*_tests.blood` files when the failure can be observed at validation, tracing, differentiation, or lowering. Prefer seeded Blood tests for shape families. Keep independent numerical references and runtime integration tests at the boundary they exercise. See [validation](VALIDATION.md#where-to-test-a-change).
+Run `blood guide`, `blood guide std` or `blood guide list` for language and library help. Inspect a definition with `blood show Tensor.along`. The optional `python tools/query.py --symbol Tensor.along --callers 3` gives a compact signature and callers.
 
-For a signature and its first few callers, use `python query.py --symbol Tensor.along --callers 3`. Read the definition with `blood show Tensor.along`.
-Use `python verify.py --through graph` to check, test, rebuild and inspect a graph. Add `--config` with the JSON you intend to train. Raw graph queries and standalone runs need a current `blood build --release`.
-Run `python verify.py` for CPU numerics and a short training run. Replay a failing generated case with `python test_properties.py --seed SEED --cases 1`. See [VALIDATION.md](VALIDATION.md) for paired runs and [AGENTBENCH.md](AGENTBENCH.md) for agent comparisons.
+Run `blood check` and `blood test` after edits. Both sync disk changes. Add compiler regressions to Blood `*_tests.blood` and prefer seeded tests for shape families. Keep independent numerical checks at the boundary they exercise. See [where to test a change](VALIDATION.md#where-to-test-a-change).
 
-For Python-free CPU trials, follow [PJRT.md](PJRT.md) and run `./erythro native-check .pjrt` before `./erythro native .pjrt`. For the optional JAX-free Python sweep, pass `--pjrt-plugin` to `verify.py`. See [MOE.md](MOE.md) for decoder recipes and [EXPERTS.md](EXPERTS.md) for the separate distributed block.
+Rebuild with `blood build --release` and `blood build rill.main --release -o rill/run`. Run `./rill/run plan rill/examples/moe.json` offline or `./check_native.sh .pjrt` for the full [CPU workflow](PJRT.md). Keep the native build and training path independent of Python, JAX, Grug and Levanter.
 
-For Rill training workflows, start with the [source map](rill/README.md#follow-an-update). `core/` owns tensors, transformations and PJRT. `rill/model/` owns the decoder and optimizer. The root package supplies the Erythro CLI and `rill/` orchestrates experiments. Run `blood build rill.main --release -o rill/run` after edits.
+For [optional reference checks](integrations/levanter/README.md), run Python drivers from the workspace root with the `integrations/levanter/` path prefix. See [validation](integrations/levanter/VALIDATION.md) and [agent comparisons](integrations/levanter/AGENTBENCH.md). Run `python -m unittest discover -s integrations/levanter` with the documented JAX CPU environment. The independent graph tool tests live under `tools/`.

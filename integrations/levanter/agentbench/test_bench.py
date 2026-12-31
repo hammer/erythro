@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from agentbench import bench
+from . import bench
 
 
 class AgentBenchTests(unittest.TestCase):
@@ -23,6 +23,15 @@ class AgentBenchTests(unittest.TestCase):
         np.testing.assert_allclose(
             dy, -(dot * cot + t * x) / norm + 2 * y * dot * t / norm**2, atol=1e-8
         )
+
+    def test_modified_blood_host_invalidates_workspace(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "candidate"
+            bench.prepare(folder, "blood", "blend")
+            host = folder / "integrations/levanter/host.py"
+            host.write_text(host.read_text() + "\n# modified\n")
+            with self.assertRaisesRegex(ValueError, "verification harness"):
+                bench.workspace(folder)
 
     def test_correct_forward_wrong_gradient_then_repair(self):
         with tempfile.TemporaryDirectory() as root:

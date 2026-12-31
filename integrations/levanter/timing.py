@@ -91,7 +91,9 @@ def benchmark(order: str) -> None:
 
     a, b = run("blood"), run("jax")
     for name, x, y in zip(outputs, a, b, strict=True):
-        np.testing.assert_allclose(x, y, atol=1e-5, rtol=1e-5, err_msg=name, equal_nan=False)
+        np.testing.assert_allclose(
+            x, y, atol=1e-5, rtol=1e-5, err_msg=name, equal_nan=False
+        )
     samples = {"blood": [], "jax": []}
     for i in range(111):
         for name in ("blood", "jax") if i % 2 == 0 else ("jax", "blood"):
@@ -106,7 +108,9 @@ def benchmark(order: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--order", choices=["blood,jax", "jax,blood"], default="blood,jax")
+    parser.add_argument(
+        "--order", choices=["blood,jax", "jax,blood"], default="blood,jax"
+    )
     args = parser.parse_args()
     with jax.set_mesh(cpu_mesh()), jax.default_matmul_precision("highest"):
         benchmark(args.order)

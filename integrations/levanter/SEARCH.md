@@ -1,22 +1,22 @@
 # Compare architecture decisions
 
-A useful speedup gets the same promising candidates to the next stage sooner. [Issue #9](https://github.com/hammer/erythro/issues/9) tracks end-to-end trials. [Belay setup](BELAY.md#install) pins the reference code and dependencies. Run `blood build --release` again after editing Blood.
+A useful speedup gets the same promising candidates to the next stage sooner. [Issue #9](https://github.com/hammer/erythro/issues/9) tracks end-to-end trials. [Belay setup](BELAY.md#install) pins the reference code and dependencies. Run the commands in Bash from the Erythro repository root. Run `blood build --release` again after editing Blood.
 
 ## Check the harness
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
 for engine in jax erythro; do
-    .venv/bin/python architecture.py --engine "$engine" --overlap --validation-batches 4 \
+    .venv/bin/python integrations/levanter/architecture.py --engine "$engine" --overlap --validation-batches 4 \
         --candidate base= --candidate 'deeper=--layers 3 --rope half --kv-heads 1 --attn-output-gate' \
         -- --tiny --batch 16 --steps 4 --warmup 1 --compute fp32 --scan-layers \
         --link-loss --link-attention --link-embedding >"tiny-$engine.log"
 done
-.venv/bin/python rankings.py tiny-{jax,erythro}.log
+.venv/bin/python integrations/levanter/rankings.py tiny-{jax,erythro}.log
 unset JAX_PLATFORMS JAX_NUM_CPU_DEVICES
 ```
 
-Each invocation runs **one** trainer. Each candidate starts from its own Grug initialization with a common seed. The same batches train every candidate in order. Erythro converts the final weights back to Grug. Both use the same Grug scorer without the training z-loss. The tiny example uses synthetic tokens to check the mechanics. Run `.venv/bin/python check_search.py` in the eight-device CPU environment to compare a reused executable against a fresh one with the same new initialization and three validation batches.
+Each invocation runs **one** trainer. Each candidate starts from its own Grug initialization with a common seed. The same batches train every candidate in order. Erythro converts the final weights back to Grug. Both use the same Grug scorer without the training z-loss. The tiny example uses synthetic tokens to check the mechanics. Run `.venv/bin/python integrations/levanter/check_search.py` in the eight-device CPU environment to compare a reused executable against a fresh one with the same new initialization and three validation batches.
 
 ## Try six edits on a public code sample
 
@@ -26,7 +26,7 @@ Use [one idle GPU host](BELAY.md#set-up-one-h100-host) with the same checkout on
 set -e
 run_search() {
     local engine=$1 seed=$2 trial=$3
-    .venv/bin/python architecture.py --engine "$engine" --levanter "$BELAY/lib/levanter" \
+    .venv/bin/python integrations/levanter/architecture.py --engine "$engine" --levanter "$BELAY/lib/levanter" \
         --overlap --validation-batches 8 --candidate base= --candidate 'deep=--layers 8' \
         --candidate 'half=--rope half' --candidate 'narrow=--hidden 1024' \
         --candidate 'kv1=--kv-heads 1' --candidate 'gate=--attn-output-gate' \
@@ -39,7 +39,7 @@ for seed in 17 31; do
     run_search jax "$seed" 1
     run_search jax "$seed" 2
     run_search erythro "$seed" 2
-    .venv/bin/python rankings.py "$seed"-{jax,erythro}-{1,2}.log
+    .venv/bin/python integrations/levanter/rankings.py "$seed"-{jax,erythro}-{1,2}.log
 done
 ```
 
@@ -55,11 +55,13 @@ Add `--extra-init-seed 17 --extra-init-seed 37 --extra-init-seed 59 --extra-init
 
 To isolate order, add `--shuffle-batches 11 --shuffle-batches 37` before `--`. The runner crosses the original order and two permutations with **every** initialization. Each trial resets weights and optimizer state. It reuses the same compiled programs, training batches and held-out examples. The shuffle changes whole optimizer batches, preserving packing, masks, microbatches and within-batch order. Each log records the exact permutations. The runner rejects duplicate permutations.
 
-Run `.venv/bin/python rankings.py --by-initialization jax.log erythro.log`. The top-level comparison uses each candidate’s mean loss. The per-initialization comparisons average over batch orders. When shuffling, `by_order` reports the mean over initializations and each individual trial within that order. Keep the original and shuffled orders in one invocation so the comparison can verify the same trial design for every candidate. The first trial pays for compilation. The later times describe additional initializations of an unchanged architecture. Use separate processes to estimate variation at a fixed seed.
+Run `.venv/bin/python integrations/levanter/rankings.py --by-initialization jax.log erythro.log`. The top-level comparison uses each candidate’s mean loss. The per-initialization comparisons average over batch orders. When shuffling, `by_order` reports the mean over initializations and each individual trial within that order. Keep the original and shuffled orders in one invocation so the comparison can verify the same trial design for every candidate. The first trial pays for compilation. The later times describe additional initializations of an unchanged architecture. Use separate processes to estimate variation at a fixed seed.
 
 ## Hand a trained state back to Grug
 
 Use [AdamSegment](segment.py) when an experiment needs to resume a dense AdamW run in the pinned Grug trainer. Create it with the matching compiled Blood executable, Belay options and native state. Give it a nonempty list of resident Grug batches. It returns a new Grug state with the same tree and shardings, plus the last loss, learning rate and gradient norm. Treat incoming buffers as donated. Keep the recipe, optimizer and mesh fixed across the switch. This path assumes the pinned AdamW counter layout and static query scaling.
+
+To import the adapter in your own script, add the integration directory to the Belay environment for that process. Start a Python session with `PYTHONPATH="$PWD/integrations/levanter:$PYTHONPATH" .venv/bin/python`. The snippet assumes you have already prepared the executable, options, state and batches.
 
 ```python
 from segment import AdamSegment
@@ -71,7 +73,7 @@ state, metrics = advance(state, batches)
 [The runnable example](check_segment.py) compares eight native updates against three Grug updates, three Erythro updates and two more Grug updates. It checks parameters, both moments, schedule state and counters before and after resuming. It exercises both unrolled and scanned FP32 decoders.
 
 ```sh
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_segment.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python integrations/levanter/check_segment.py
 ```
 
 Resuming preserves the trajectory that Erythro actually followed. To measure whether Grug would have chosen the same design, train a separate Grug control from the original initialization.

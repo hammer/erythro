@@ -39,7 +39,7 @@ class QueryTests(unittest.TestCase):
         process = subprocess.run(
             [
                 sys.executable,
-                "query.py",
+                "tools/query.py",
                 "--config",
                 '{"model":{"variants":{"layr_scale":true}}}',
             ],

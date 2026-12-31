@@ -11,7 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from experiments.grug.moe_hero_ep.grugmuon_hero import _zeropower_via_newtonschulz_local
-from experiments.post_training.mochi_levanter.objective import PolicyConfig, policy_loss_sum
+from experiments.post_training.mochi_levanter.objective import (
+    PolicyConfig,
+    policy_loss_sum,
+)
 from levanter.grug.attention import AttentionMask, reference_attention
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from levanter.grug.sharding import compact_grug_mesh
@@ -38,7 +41,9 @@ class Errors:
 
     def add(self, name: str, got: Array, ref: Array) -> None:
         if got.shape != ref.shape or got.dtype != ref.dtype:
-            raise TypeError(f"{name}: {got.shape}/{got.dtype} vs {ref.shape}/{ref.dtype}")
+            raise TypeError(
+                f"{name}: {got.shape}/{got.dtype} vs {ref.shape}/{ref.dtype}"
+            )
         x, y = (np.asarray(t, dtype=np.float64) for t in (got, ref))
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise ArithmeticError(f"nonfinite {name}")
@@ -66,7 +71,9 @@ class Errors:
         record["mean_abs"] = record.pop("total_abs") / self.elements
         print(json.dumps({"test": name, **record}), flush=True)
         if not diagnostic and self.outside:
-            raise AssertionError(f"{name}: {self.outside} outside tolerance, worst {self.worst}")
+            raise AssertionError(
+                f"{name}: {self.outside} outside tolerance, worst {self.worst}"
+            )
 
 
 def embedding() -> None:
@@ -83,18 +90,26 @@ def embedding() -> None:
         tie_word_embeddings=True,
     ).build(key=jax.random.PRNGKey(145), sharding=layout)
     tokens = (np.arange(64, dtype=np.int32) % 11).reshape(4, 16)
-    cot = np.random.default_rng(146).standard_normal((4, 16, 32), dtype=np.float32).astype(jnp.bfloat16)
+    cot = (
+        np.random.default_rng(146)
+        .standard_normal((4, 16, 32), dtype=np.float32)
+        .astype(jnp.bfloat16)
+    )
 
     def native(table, ids, incoming):
         def lookup(master):
-            m = eqx.tree_at(lambda m: m.token_embeddings, model, master.astype(jnp.bfloat16))
+            m = eqx.tree_at(
+                lambda m: m.token_embeddings, model, master.astype(jnp.bfloat16)
+            )
             return m.embed_tokens(ids, sharding=layout)
 
         y, pullback = jax.vjp(lookup, table)
         return {"output": y, "grad": pullback(incoming)[0]}
 
     ref = jax.jit(native, compiler_options=STRICT)(model.token_embeddings, tokens, cot)
-    got = jit("embedding", strict=True)({"table": model.token_embeddings, "tokens": tokens, "cot": cot})
+    got = jit("embedding", strict=True)(
+        {"table": model.token_embeddings, "tokens": tokens, "cot": cot}
+    )
     errors = Errors()
     errors.compare("embedding", got, ref)
     errors.report("embedding-bf16")
@@ -103,7 +118,10 @@ def embedding() -> None:
 def attention() -> None:
     shape = (2, 64, 4, 8)
     keys = jax.random.split(jax.random.key(3), 3)
-    arrays = [jax.random.normal(key, shape if i == 0 else (2, 64, 2, 8)) for i, key in enumerate(keys)]
+    arrays = [
+        jax.random.normal(key, shape if i == 0 else (2, 64, 2, 8))
+        for i, key in enumerate(keys)
+    ]
     segments = (jnp.arange(64)[None, :] >= jnp.array([[40], [24]])).astype(jnp.int32)
     mask = AttentionMask.causal(sliding_window=20).with_segment_ids(segments)
     cot = jax.random.normal(jax.random.key(9), shape)
@@ -193,7 +211,11 @@ def snowball() -> None:
                         ddown=dm.expert_mlp.w_down,
                     ),
                 )
-            for metric, err in (("output", outputs), ("routes", routes), ("gradients", grads)):
+            for metric, err in (
+                ("output", outputs),
+                ("routes", routes),
+                ("gradients", grads),
+            ):
                 err.report(f"snowball/{case}/{metric}")
 
 
@@ -214,7 +236,9 @@ def policy() -> None:
     rng = np.random.default_rng(74)
     errors = Errors()
     for i in range(128):
-        current, old, behavior, advantage = rng.standard_normal((4, 2, 8), dtype=np.float32)
+        current, old, behavior, advantage = rng.standard_normal(
+            (4, 2, 8), dtype=np.float32
+        )
         old[0] = -2
         current[0, :6] = [-1, -3, -2, -2, -1, -3]
         behavior[0] = -3
@@ -227,7 +251,15 @@ def policy() -> None:
         for data in (current, old, behavior, advantage):
             data[mask == 0] = np.nan
         loss, g = oracle(current, old, behavior, advantage, mask)
-        got = fn(dict(current=current, old=old, behavior=behavior, advantage=advantage, mask=mask))
+        got = fn(
+            dict(
+                current=current,
+                old=old,
+                behavior=behavior,
+                advantage=advantage,
+                mask=mask,
+            )
+        )
         errors.compare(str(i), got, dict(loss=loss, grad=g))
     errors.report("policy")
 
@@ -278,7 +310,9 @@ def margin() -> None:
 
 def cpu_mesh():
     return jax.sharding.Mesh(
-        np.asarray(jax.devices("cpu")[:1]), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)
+        np.asarray(jax.devices("cpu")[:1]),
+        ("data",),
+        axis_types=(jax.sharding.AxisType.Explicit,),
     )
 
 

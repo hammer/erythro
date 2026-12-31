@@ -1,12 +1,12 @@
 # Check a dense Belay candidate
 
-Use the [pinned Belay environment](BELAY.md#install). Each command starts Grug and Erythro from independent copies of the same weights and optimizer state. Start by changing one setting on the same stream. Add combinations after checking each edit.
+Run these commands from the Erythro repository root in the [pinned Belay environment](BELAY.md#install). Each command starts Grug and Erythro from independent copies of the same weights and optimizer state. Start by changing one setting on the same stream. Add combinations after checking each edit.
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 --scan-layers
-.venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 --scan-layers --attn-xsa
-.venv/bin/python check_variants.py
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 --scan-layers
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 --scan-layers --attn-xsa
+.venv/bin/python integrations/levanter/check_variants.py
 ```
 
 The defaults retain the vanilla model with global attention in every layer. Each architecture change builds a new graph and requires a new checkpoint.
@@ -27,9 +27,9 @@ The defaults retain the vanilla model with global attention in every layer. Each
 ### Mix local and global layers
 
 ```sh
-.venv/bin/python check_windows.py
-.venv/bin/python check_attention.py --length 31 --sliding-window 3
-.venv/bin/python belay.py --tiny --batch 16 --compute fp32 --steps 3 --warmup 1 --fresh \
+.venv/bin/python integrations/levanter/check_windows.py
+.venv/bin/python integrations/levanter/check_attention.py --length 31 --sliding-window 3
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --compute fp32 --steps 3 --warmup 1 --fresh \
   --sliding-window 2 --global-every 3 --local-kv-heads 1 --rope local-half --reference-window-bounds
 ```
 
@@ -41,13 +41,13 @@ For matched reference runs, explicitly pass `--reference-window-bounds`. This [p
 
 ### Test Inkling relative positions
 
-Run `JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_inkling.py` in the pinned environment. [The standalone projection](rill/model/inkling.blood) constructs position bands for a 384-token example with 128-token blocks and extent 128. The [comparison](check_inkling.py) checks the band pullback and a grouped-query attention pass on both contiguous and packed documents in FP32 and BF16. The reference attention computation expands the band into a quadratic bias. Integration with the full decoder and linked FA4 remains open.
+Run `JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python integrations/levanter/check_inkling.py` in the pinned environment. [The standalone projection](../../rill/model/inkling.blood) constructs position bands for a 384-token example with 128-token blocks and extent 128. The [comparison](check_inkling.py) checks the band pullback and a grouped-query attention pass on both contiguous and packed documents in FP32 and BF16. The reference attention computation expands the band into a quadratic bias. Integration with the full decoder and linked FA4 remains open.
 
 ### Reproduce an MLA precision discrepancy
 
 ```sh
-.venv/bin/python check_variants.py --stress-mla --strict
-.venv/bin/python check_variants.py --stress-mla
+.venv/bin/python integrations/levanter/check_variants.py --stress-mla --strict
+.venv/bin/python integrations/levanter/check_variants.py --stress-mla
 ```
 
 The second command exposes a known failure on eight logical CPU devices with seed 17. Combining query-normalized MLA with XSA and perturbed convolution taps gave 2.84% relative gradient error on one input norm, above the 2.5% screen. The same batch with excess precision disabled on both compilers gave 0.68% worst error. FP32 passed both. This isolates sensitivity to compilation settings. It leaves the exact source of the drift open. The normal training driver uses the compiler defaults.
@@ -56,11 +56,11 @@ The second command exposes a known failure on eight logical CPU devices with see
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python check_hyperball.py
-JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_hyperball.py
-.venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 \
+.venv/bin/python integrations/levanter/check_hyperball.py
+JAX_NUM_CPU_DEVICES=1 .venv/bin/python integrations/levanter/check_hyperball.py
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute fp32 \
   --optimizer muonh --scan-layers --replay
-.venv/bin/python belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute bf16 \
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --steps 10 --warmup 1 --fresh --compute bf16 \
   --optimizer muonh --muonh-schedule cosine --muonh-decay-power 2 \
   --attn-xsa --attn-output-gate --sconv-sites k attn --sublayer-gated-norm --link-attention --replay
 ```

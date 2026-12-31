@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from artifact import emit
+from artifact import ROOT, emit
 from direct import Executable
 from standalone import batch, examples, initial_state, parameters, programs
 
@@ -150,7 +150,7 @@ if __name__ == "__main__":
     base = dict(compute="fp32", donate=True, audit=True, optimizer=dict(clip=0, b1=0))
     routes = dict(moe_experts=4, moe_top_k=2, moe_shared_hidden=8)
     moe = dict(model=dict(hidden=8, variants=routes))
-    mesh = Path(__file__).parent / "rill/examples/mesh.json"
+    mesh = ROOT / "rill/examples/mesh.json"
     recipes = {
         "dense": base,
         "mesh": json.loads(mesh.read_text())["training"],

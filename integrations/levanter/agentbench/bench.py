@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+ROOT = HERE.parents[2]
+INTEGRATION = HERE.parent.relative_to(ROOT)
 SHAPE = (2, 3, 8)
 CASE_COUNT = 25
 TASKS = {
@@ -109,7 +110,7 @@ def fixture(path, task, seed, count):
 def harness_hash(folder, edit):
     """Detect accidental edits to the compiler, runner or verification script."""
     digest = hashlib.sha256()
-    for path in sorted([*folder.glob("*.py"), *folder.rglob("*.blood")]):
+    for path in sorted([*folder.rglob("*.py"), *folder.rglob("*.blood")]):
         if path != folder / edit:
             digest.update(path.relative_to(folder).as_posix().encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
@@ -126,8 +127,10 @@ def prepare(folder, engine, task):
             for path in (ROOT / package).glob("*.blood"):
                 if path != ROOT / "main.blood":
                     shutil.copyfile(path, folder / path.relative_to(ROOT))
-        for name in ["host.py", "artifact.py", "AGENTS.md"]:
-            shutil.copyfile(ROOT / name, folder / name)
+        (folder / INTEGRATION).mkdir(parents=True)
+        for name in ("host.py", "artifact.py"):
+            shutil.copyfile(ROOT / INTEGRATION / name, folder / INTEGRATION / name)
+        shutil.copyfile(ROOT / "AGENTS.md", folder / "AGENTS.md")
         shutil.copyfile(HERE / "blood.in", folder / "main.blood")
         edit = "edit.blood"
         (folder / edit).write_text(BLOOD)

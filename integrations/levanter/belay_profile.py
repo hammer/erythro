@@ -76,7 +76,11 @@ def describe(root: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="directory given to belay.py --profile")
+    parser.add_argument(
+        "root",
+        type=Path,
+        help="directory given to integrations/levanter/belay.py --profile",
+    )
     root = parser.parse_args().root
     for backend in ("jax", "erythro"):
         describe(root / backend)

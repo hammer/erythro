@@ -125,7 +125,7 @@ def check_cases(seed, cases, plugin=None):
             observed.update(reached)
         except Exception as error:
             error.add_note(
-                f"Replay with python test_properties.py --seed {i} --cases 1"
+                f"Replay with python integrations/levanter/test_properties.py --seed {i} --cases 1"
                 + (f" --pjrt-plugin {plugin}" if plugin else "")
             )
             raise

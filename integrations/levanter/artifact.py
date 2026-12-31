@@ -8,7 +8,8 @@ from typing import Protocol
 import ml_dtypes
 import numpy as np
 
-BINARY = Path(__file__).resolve().with_name("erythro")
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = ROOT / "erythro"
 DTYPES = {
     "i1": np.bool_,
     "i32": np.int32,

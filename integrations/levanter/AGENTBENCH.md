@@ -6,34 +6,34 @@ Use the [CPU setup](VALIDATION.md#install-the-jax-cpu-environment). The benchmar
 
 ## Run one pair
 
-Choose a task and a positive scoring seed before starting. Keep the model, budget and tool access fixed across both runs. Start a new conversation for each arm. Here is the first arm, from the Erythro checkout.
+Choose a task and a positive scoring seed before starting. Keep the model, budget and tool access fixed across both runs. Start a new conversation for each arm. Run the preparation, scoring and reporting commands from the Erythro repository root.
 
 ```sh
 source .venv/bin/activate
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1
 work=$(mktemp -d)
-python agentbench/bench.py prepare blood "$work/blood" --task softmix
+python integrations/levanter/agentbench/bench.py prepare blood "$work/blood" --task softmix
 ```
 
-The timer starts when preparation completes. Ask the agent to read `TASK.md`, change only the function body in `edit.blood` and run `python smoke.py` in that directory. The same public example is available to both agents. Once the agent finishes, run the first check yourself, then prepare the second arm.
+The timer starts when preparation completes. Ask the agent to read `TASK.md`, change only the function body in `edit.blood` and run `python smoke.py` inside the prepared `$work/blood` directory. The harness copies the Blood workspace and the two Python modules it needs into this directory, preserving the `integrations/levanter/` layout. The same public example is available to both agents. Once the agent finishes, run the first check yourself, then prepare the second arm.
 
 ```sh
-python agentbench/bench.py check "$work/blood" --seed 41
-python agentbench/bench.py prepare jax "$work/jax" --task softmix
+python integrations/levanter/agentbench/bench.py check "$work/blood" --seed 41
+python integrations/levanter/agentbench/bench.py prepare jax "$work/jax" --task softmix
 ```
 
-Give the second agent the same instruction with `edit.py`. Check it and compare both submissions.
+Give the second agent the same instruction with `edit.py` inside `$work/jax`. Check it and compare both submissions.
 
 ```sh
-python agentbench/bench.py check "$work/jax" --seed 41
-python agentbench/bench.py report "$work/blood" "$work/jax"
+python integrations/levanter/agentbench/bench.py check "$work/jax" --seed 41
+python integrations/levanter/agentbench/bench.py report "$work/blood" "$work/jax"
 ```
 
 A pass requires a successful exit and a fresh completion record for all 25 cases. Check even an unfinished stub or missing edit file when a budget expires. The checker exits nonzero on failure and records each attempt in `checks.jsonl`. On Linux it terminates the verification process group, including child compilers, after 120 seconds by default. Adjust this with `--timeout`. If the protocol permits repairs, keep the same workspace and seed until the first success. The agent can learn from any failures you disclose. Report first-attempt success separately. A fresh measurement needs a new directory.
 
 ## What the result measures
 
-The tasks `blend`, `center`, `residual`, `rms`, `softmix`, `rotary`, `attention` and `causal` cover small channel and sequence operations. Every task uses tensors of shape `[2, 3, 8]`. The checker evaluates 25 examples including zeros and equal inputs. A separate float64 NumPy implementation supplies the values. Central differences of the output dotted with a random cotangent supply both gradients. The difference step is 1e-6. The absolute and relative tolerances are 2e-5. Run `python -m unittest agentbench.test_bench` to exercise the checker, including a correct forward pass with a detached gradient.
+The tasks `blend`, `center`, `residual`, `rms`, `softmix`, `rotary`, `attention` and `causal` cover small channel and sequence operations. Every task uses tensors of shape `[2, 3, 8]`. The checker evaluates 25 examples including zeros and equal inputs. A separate float64 NumPy implementation supplies the values. Central differences of the output dotted with a random cotangent supply both gradients. The difference step is 1e-6. The absolute and relative tolerances are 2e-5. Run `python -m unittest discover -s integrations/levanter -p test_bench.py` to exercise the checker, including a correct forward pass with a detached gradient.
 
 - `verification` sums seconds inside the scoring calls, including example generation, subprocess startup, builds and execution. Blood runs its package checks and release build. JAX traces and compiles the function. Both use the local CPU. Record whether the agent already warmed the build cache.
 - `elapsed` sums wall seconds from preparation through the final check in each directory. It includes time spent waiting for agents, manual handoffs, retries and public tests. Run arms sequentially and automate handoffs for timing claims.

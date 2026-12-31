@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 CALLS = (
     "Error_Destroy",
     "Error_Message",
@@ -354,7 +354,7 @@ def main():
     if args.check:
         if not output.exists() or output.read_text() != contents:
             parser.error(
-                f"regenerate {output.name} with python generate_pjrt.py {header}"
+                f"regenerate {output.name} with python tools/generate_pjrt.py {header}"
             )
     else:
         output.write_text(contents)

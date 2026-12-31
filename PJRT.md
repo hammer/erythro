@@ -31,7 +31,7 @@ The first JSON argument is a [Training](rill/model/training.blood) recipe. Inspe
 
 - The example consumes 3,072 training bytes and 128 validation bytes. Each row masks its final target. The runner rejects short files and exact row overlap across splits. Check for near-duplicates and shifted copies separately. The example tests execution on a small sample.
 - Without files the runner counts up modulo the vocabulary, reserving distinct starting tokens for validation. It prepares all requested batches in host memory. Use small trials.
-- [Blood initialization](rill/model/native_inputs.blood) derives a SplitMix64 stream from the seed and each parameter name. Scanned and unrolled layers start with the same values. The Python standalone runner uses a different generator. Use [the parity check](check_native.py) to reproduce the Blood stream in Python.
+- [Blood initialization](rill/model/native_inputs.blood) derives a SplitMix64 stream from the seed and each parameter name. Scanned and unrolled layers start with the same values.
 - Compare `initial_loss` and `loss` on the same validation rows. `last_train_loss` includes the training z-loss. With `audit` enabled, `expert_counts` reports final validation assignments by layer, including routing of masked positions. This recipe should assign 256 slots per layer.
 - `trace_compile_ns` covers both graph traces and PJRT compilations once per invocation. Per-seed `updates_ns` includes input transfers, synchronous updates, state replacement and the last training loss read. It excludes initialization and held-out scoring. Time the whole process separately for iteration cost.
 
@@ -51,11 +51,11 @@ Executables contain native code. Use a trusted per-host directory owned by you w
 
 ## Call the plugin directly
 
-The [generator](generate_pjrt.py) uses Clang and the verified C header to measure C layouts and generate [Blood declarations](core/pjrt_bindings.blood). Only maintainers updating the bindings need Python, the C++ compiler and the header. To check for drift, run
+The [generator](tools/generate_pjrt.py) uses Clang and the verified C header to measure C layouts and generate [Blood declarations](core/pjrt_bindings.blood). Only maintainers updating the bindings need Python, the C++ compiler and the header. To check for drift, run
 
 ```sh
 ./pjrt_artifacts.sh --header .pjrt
-python generate_pjrt.py --check .pjrt/pjrt_c_api.h
+python tools/generate_pjrt.py --check .pjrt/pjrt_c_api.h
 ./erythro pjrt-probe .pjrt/pjrt_cpu.so
 ./erythro pjrt-derivative .pjrt/pjrt_cpu.so
 ```
@@ -86,51 +86,6 @@ Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that de
 
 For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](rill/model/native_trial.blood) handles this for a [data-parallel recipe](rill/examples/mesh.json).
 
-## Cross-check through jaxlib
-
-[The comparison](check_native.py) independently reproduces Blood's random streams and runs the same Blood graphs through the jaxlib host. With the [core environment](VALIDATION.md#install-the-jax-cpu-environment) active, run
-
-```sh
-JAX_PLATFORMS=cpu python check_native.py --pjrt-dir .pjrt
-```
-
-It compares three losses and exact expert counts across dense, donated MoE, scanned and microbatched MoE, BF16 and local-byte trials. Both hosts use Blood's graph, so keep independent mathematical tests for the model itself.
-
-## Optional Python host without JAX
-
-For numerical comparisons, [direct.py](direct.py) starts one [Blood process](arrays.blood) per trusted graph and streams contiguous NumPy arrays through its pipes. Results return to host memory after every call. For timing or device-resident training, use Rill. Install Python 3.12 and uv to run the comparison.
-
-```sh
-uv venv --python 3.12 .venv-pjrt
-uv pip install --python .venv-pjrt/bin/python -r pjrt-requirements.txt
-source .venv-pjrt/bin/activate
-blood check && blood build --release
-./build_native.sh .pjrt
-plugin=$PWD/.pjrt/pjrt_cpu.so
-python check_direct.py --pjrt-plugin "$plugin"
-```
-
-Use `with Executable(spec, plugin) as program:` to close the worker when the comparison ends.
-
-[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It also runs an eight-partition MoE, checks a split recurrence and its derivatives, and tests types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every training and scoring output against single-device jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment).
-
-```sh
-JAX_PLATFORMS=cpu .venv/bin/python check_direct.py --pjrt-plugin "$plugin" --compare-jax
-```
-
-### Compare a dense model and an MoE from Python
-
-Both recipes spend 24 hidden channels per token in their feed-forward branches. In the sparse model, two selected experts each contribute eight channels and a shared branch adds eight more. Routing adds compute and the total parameter counts differ. The small byte sample exercises training and reproducible evaluation. Use a larger, separately curated validation set before ranking models.
-
-```sh
-dense='{"compute":"fp32","donate":true,"audit":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":24}}'
-moe='{"compute":"fp32","donate":true,"audit":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
-python verify.py --pjrt-plugin "$plugin" --through sweep \
-  --control "$dense" --config "$moe" --steps 24 --files rill/model/llama.blood core/trace.blood
-```
-
-The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on the chosen runtime and compares three paired seeds. Both runtimes use the same tests. To time jaxlib separately, repeat with `.venv/bin/python` and omit `--pjrt-plugin "$plugin"`. Alternate execution order, compare input hashes and report both cold-start and steady-state costs. The last JSON line gives candidate loss minus control loss. For a single model with no preceding checks, pass `--pjrt-plugin "$plugin"` directly to [standalone.py](standalone.py).
-
 ## Submit an update and wait later
 
 `p.execute(program, feed)?` combines `p.submit(program, feed)?` and `p.finish(move pending)?`. To overlap transfers, save the linear launch returned by `submit`, upload the following batch on the same client and finish the launch once, including on a transfer error. The runtime retains a completion event for each partition. Wait before reading results or releasing buffers. Donated inputs are consumed at submission. See [Rill’s update loop](rill/engine.blood) for the complete lifetime and [GPU measurements](rill/README.md#measure-gpu-performance) for the transfer options.
@@ -138,6 +93,5 @@ The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on th
 ## Runtime boundaries
 
 - The Erythro native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. Training replicates the state. We validated data parallelism on logical CPU devices and up to eight H100s on a single host.
-- Python checks return host arrays. They include interprocess transfers and full result materialization.
-- The direct runner uses built-in Blood kernels. The optional [reference kernels](reference_kernels.py), [distributed expert block](EXPERTS.md) and existing [fused Belay comparison](BELAY.md) still use JAX. Only the last of these requires Grug.
-- A different plugin can mean a different XLA build. Timing this path measures the installed runtimes end to end. It cannot isolate the cost of Python dispatch or predict the runtime of a production GPU job.
+- The [optional reference suite](integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
+- Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

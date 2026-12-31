@@ -1,0 +1,13 @@
+name: Install Blood
+description: Verify and unpack the pinned Linux toolchain and its standard library
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        mkdir "$RUNNER_TEMP/blood"
+        curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+        echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tgz" | sha256sum --check -
+        tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+        echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"

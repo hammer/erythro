@@ -11,7 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-ROOT = Path(__file__).resolve().parent
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parents[1]
+EDIT_STEP = SCRIPTS.relative_to(ROOT) / "edit_step.py"
 
 
 def change(path, old, new):
@@ -33,7 +35,7 @@ def trial(root, edit, iteration, engine, depth, rebuild):
     start = perf_counter()
     build_time = build(root) if rebuild else 0
     result = subprocess.run(
-        [sys.executable, "edit_step.py", engine, str(depth)],
+        [sys.executable, EDIT_STEP, engine, str(depth)],
         env=dict(
             os.environ,
             JAX_PLATFORMS="cpu",
@@ -65,12 +67,13 @@ def trial(root, edit, iteration, engine, depth, rebuild):
 
 
 def benchmark(root, repeats):
-    for path in [*ROOT.glob("*.blood"), *ROOT.glob("*.py")]:
-        shutil.copyfile(path, root / path.name)
-    for package in ["core", "rill", "rill/model"]:
-        (root / package).mkdir()
+    for package in [".", "core", "rill", "rill/model"]:
+        (root / package).mkdir(exist_ok=True)
         for source in (ROOT / package).glob("*.blood"):
             shutil.copyfile(source, root / package / source.name)
+    (root / EDIT_STEP.parent).mkdir(parents=True)
+    for path in SCRIPTS.glob("*.py"):
+        shutil.copyfile(path, root / path.relative_to(ROOT))
     build(root)
     beta = "0.9"
     for i in range(repeats):
@@ -82,7 +85,7 @@ def benchmark(root, repeats):
                     f"b1: f64 = {beta}",
                     f"b1: f64 = {new}",
                 )
-                change(root / "edit_step.py", f"beta1={beta})", f"beta1={new})")
+                change(root / EDIT_STEP, f"beta1={beta})", f"beta1={new})")
                 beta = new
             engines = ["jax", "erythro"] if i % 2 == 0 else ["erythro", "jax"]
             losses = [

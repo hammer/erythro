@@ -18,7 +18,9 @@ def batch(seed: int) -> dict[str, np.ndarray]:
     tokens = rng.integers(0, 32, (2, 8), dtype=np.int32)
     tokens[0] = [10, 11, 12, 20, 21, 0, 0, 0]
     tokens[1, 0] = tokens[1, 1]
-    segments = np.array([[0, 0, 0, 1, 1, -1, -1, -1], [0, 0, 0, 0, 1, 1, 1, 1]], np.int32)
+    segments = np.array(
+        [[0, 0, 0, 1, 1, -1, -1, -1], [0, 0, 0, 0, 1, 1, 1, 1]], np.int32
+    )
     weights = rng.choice([0.25, 0.5, 1.0], (2, 8)).astype(np.float32)
     return dict(tokens=tokens, segments=segments, weights=weights)
 
@@ -39,9 +41,9 @@ def build(seed: int, kv: int, *, upcast_attn: bool = False):
 
 
 def pack(tokens, weights, segments):
-    return jax.vmap(lambda t, w, s: GrugLmExample.causal(t, loss_weight=w, segment_ids=s))(
-        tokens, weights, segments
-    )
+    return jax.vmap(
+        lambda t, w, s: GrugLmExample.causal(t, loss_weight=w, segment_ids=s)
+    )(tokens, weights, segments)
 
 
 def objective(m, inputs):
@@ -79,7 +81,11 @@ def compare_initial(name: str, kv: int) -> None:
         for label, metric in [("loss", loss), ("logits", logits), ("mask", mask)]:
             metric.add(str(seed), got[label], expected[label])
         expected_g = {k: v for k, v in expected.items() if k.startswith("grad/")}
-        grads.compare(str(seed), {k: v for k, v in got.items() if k.startswith("grad/")}, expected_g)
+        grads.compare(
+            str(seed),
+            {k: v for k, v in got.items() if k.startswith("grad/")},
+            expected_g,
+        )
         changed = {k: v.copy() for k, v in b.items()}
         changed["tokens"][0, :3] = [8, 2, 3]
         after = np.asarray(fn(params | changed)["logits"])
@@ -87,7 +93,12 @@ def compare_initial(name: str, kv: int) -> None:
         np.testing.assert_array_equal(before[0, 3:5], after[0, 3:5])
         if np.array_equal(before[0, :3], after[0, :3]):
             raise AssertionError("perturbation had no effect")
-    for label, metric in [("loss", loss), ("logits", logits), ("mask", mask), ("grad", grads)]:
+    for label, metric in [
+        ("loss", loss),
+        ("logits", logits),
+        ("mask", mask),
+        ("grad", grads),
+    ]:
         metric.report(f"{name}/{label}")
 
 
@@ -165,7 +176,10 @@ def rollout() -> None:
                     )
                     for k in params
                 )
-                print(json.dumps(dict(test="first-update", max_update_rel_l2=update_rel)), flush=True)
+                print(
+                    json.dumps(dict(test="first-update", max_update_rel_l2=update_rel)),
+                    flush=True,
+                )
     print(
         json.dumps(
             dict(

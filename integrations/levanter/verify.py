@@ -8,7 +8,9 @@ import subprocess
 import sys
 from time import perf_counter
 
-ROOT = Path(__file__).resolve().parent
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parents[1]
+QUERY = ROOT / "tools/query.py"
 PYTHON = sys.executable
 STAGES = ("check", "properties", "graph", "cpu", "gpu", "sweep", "belay")
 
@@ -52,7 +54,7 @@ def release_command(data):
     """Run the existing pinned vanilla-d512 comparison on prebuilt caches."""
     command = [
         PYTHON,
-        "belay.py",
+        SCRIPTS / "belay.py",
         "--steps",
         "720",
         "--batch",
@@ -144,13 +146,13 @@ def main():
     if through == "properties":
         return
     stage("build", ["blood", "build", "--release"])
-    candidate = stage("graph", [PYTHON, "query.py", "--config", spec], show=True)
+    candidate = stage("graph", [PYTHON, QUERY, "--config", spec], show=True)
     if through == "graph":
         return
     if through == "sweep":
         control_spec = json.dumps(args.control)
         control = stage(
-            "control_graph", [PYTHON, "query.py", "--config", control_spec], show=True
+            "control_graph", [PYTHON, QUERY, "--config", control_spec], show=True
         )
         for key in ("batch", "length", "vocab"):
             if candidate["model"][key] != control["model"][key]:
@@ -163,17 +165,24 @@ def main():
     flags = (
         ["--pjrt-plugin", str(args.pjrt_plugin.resolve())] if args.pjrt_plugin else []
     )
-    stage("numerics", [PYTHON, "check_numerics.py", *flags])
+    stage("numerics", [PYTHON, SCRIPTS / "check_numerics.py", *flags])
     if args.steps is not None:
         flags.extend(["--steps", str(args.steps)])
     if args.files:
         flags.extend(["--files", *(str(p.resolve()) for p in args.files)])
-    trial = [PYTHON, "standalone.py", "--config", spec, *flags]
+    trial = [PYTHON, SCRIPTS / "standalone.py", "--config", spec, *flags]
     if through == "sweep":
         seeds = ["--seed", "31", "--seed", "17", "--seed", "37"]
         baseline = stage(
             "control",
-            [PYTHON, "standalone.py", "--config", control_spec, *flags, *seeds],
+            [
+                PYTHON,
+                SCRIPTS / "standalone.py",
+                "--config",
+                control_spec,
+                *flags,
+                *seeds,
+            ],
             show=True,
         )
         edited = stage("candidate", [*trial, *seeds], show=True)

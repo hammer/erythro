@@ -1,4 +1,4 @@
-"""Standalone numerical tests. Run with python -m unittest test_core."""
+"""Standalone numerical tests. Run with python -m unittest discover -s integrations/levanter -p test_core.py."""
 
 import unittest
 

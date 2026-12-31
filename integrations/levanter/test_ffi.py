@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from artifact import ROOT
 from host import Runtime, jit, register_ffi_target
 
 
@@ -64,7 +65,7 @@ class ForeignCallTests(unittest.TestCase):
                     "-fPIC",
                     "-isystem",
                     jax.ffi.include_dir(),
-                    str(Path(__file__).with_name("ffi_gate.cc")),
+                    str(ROOT / "examples/ffi/ffi_gate.cc"),
                     "-o",
                     str(library),
                 ],

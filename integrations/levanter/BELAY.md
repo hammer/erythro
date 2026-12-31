@@ -6,7 +6,7 @@ For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link
 
 ## Install
 
-Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run from the Erythro repository. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
+Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run these commands in Bash from the Erythro repository root. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
 
 ```sh
 git init -q ../marin-belay
@@ -17,16 +17,17 @@ export PYTHONPATH="$BELAY:$(printf '%s:' "$BELAY"/lib/*/src)"
 blood check && blood lint && blood test && blood test --engine native
 blood build --release
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -r belay-requirements.txt
+uv pip install --python .venv/bin/python -r integrations/levanter/belay-requirements.txt
 ```
 
 ### Check the harness on CPU
 
 ```sh
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python -m unittest test_core test_runtime
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python belay.py \
+PYTHONPATH="$PWD/integrations/levanter:$PYTHONPATH" JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 \
+  .venv/bin/python -m unittest test_core test_runtime
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python integrations/levanter/belay.py \
   --tiny --compute fp32 --batch 16 --microbatches 2 --steps 8 --first jax --edit 1.125
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python integrations/levanter/check_belay.py
 ```
 
 The [integration check](check_belay.py) builds a temporary tokenizer, training cache and two validation splits. It compares every checkpoint array after an uninterrupted run and a restart, then checks the two implementations’ macro loss and bits per byte. The local loader needs working process communication. Logical devices only test the partitioning and arithmetic.
@@ -37,22 +38,22 @@ Use the CPU setup above. The test commands use independent FP32 and BF16 compari
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python check_edits.py
-.venv/bin/python check_edits.py --compute fp32 --seed 73
-.venv/bin/python frontends.py
-.venv/bin/python frontends.py --layers 6 --compile --repeats 4
-.venv/bin/python check_attention.py --length 31
-.venv/bin/python belay.py --tiny --batch 16 --microbatches 2 --compute fp32 \
+.venv/bin/python integrations/levanter/check_edits.py
+.venv/bin/python integrations/levanter/check_edits.py --compute fp32 --seed 73
+.venv/bin/python integrations/levanter/frontends.py
+.venv/bin/python integrations/levanter/frontends.py --layers 6 --compile --repeats 4
+.venv/bin/python integrations/levanter/check_attention.py --length 31
+.venv/bin/python integrations/levanter/belay.py --tiny --batch 16 --microbatches 2 --compute fp32 \
   --scan-layers --runtime-scale --edit 1.17 --steps 3 --warmup 1 --fresh --replay
-JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py --scan-layers
-OPENBLAS_NUM_THREADS=1 .venv/bin/python edit_workflow.py
+JAX_NUM_CPU_DEVICES=1 .venv/bin/python integrations/levanter/check_belay.py --scan-layers
+OPENBLAS_NUM_THREADS=1 .venv/bin/python integrations/levanter/edit_workflow.py
 unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
 ```
 
 - **Scalar tuning.** `--runtime-scale` passes the same replicated FP32 query multiplier to both executables. `--edit` restarts from the same seed with a different multiplier. The initializer and the two compiled steps are reused. A `reused` record has zero compile time. The benchmark still initializes fresh state, prepares each batch and synchronizes. Checkpoint metadata includes the scalar. [The check](check_edits.py) compares each implementation with its static version on two successive updates.
 - **Changing depth.** `--scan-layers` stacks parameters, stores layer inputs and recomputes each layer in reverse. It changes the Erythro state layout. Start a new checkpoint when toggling it. The [gradient test](test_runtime.py) compares one and three layers to unrolling. The loop can run inside gradient accumulation.
 - **Frontend and compiler.** [The probe](frontends.py) alternates order and varies the static scale at each depth. `ready_ms` ends at an in-memory module. Erythro’s measurement includes JSON decoding and an independent MLIR parse. Grug’s includes tracing and lowering. `--compile` measures direct text and MLIR bytecode through uncached XLA loads. Each total charges only the work on that path. Bytecode pays for conversion because Blood emits text. The Grug comparison uses CPU reference attention.
-- **Source changes.** [The workflow test](edit_workflow.py) copies the package to a temporary Git repository, builds a baseline and alternates two and three layers. It also edits Adam’s first decay coefficient in both sources. Each engine gets a fresh Python process with the persistent compilation cache disabled. `elapsed` includes any Blood rebuild, Python startup, imports, Grug initialization, two training steps, conversion to Grug for scoring, evaluation on a third synthetic batch and process exit. Copying the files, the initial release build and writing the edit are outside the timer. The test uses a single CPU and checks agreement on the held-out loss. Its results say little about actual language modeling quality.
+- **Source changes.** [The workflow test](edit_workflow.py) copies the Blood workspace and Python drivers into a temporary Git repository, builds a baseline and alternates two and three layers. It edits Adam’s first decay coefficient in the copies of [the Blood optimizer](../../rill/model/optimizer.blood) and [the reference step](edit_step.py). Each engine gets a fresh Python process with the persistent compilation cache disabled. `elapsed` includes any Blood rebuild, Python startup, imports, Grug initialization, two training steps, conversion to Grug for scoring, evaluation on a third synthetic batch and process exit. Copying the files, the initial release build and writing the edit are outside the timer. The test uses a single CPU and checks agreement on the held-out loss. Its results say little about actual language modeling quality.
 - **Linked attention.** `--link-attention` uses the selected Grug backend for both implementations. Blood emits two typed function calls. [The linker](packed.py) lowers Grug’s packed attention and vector–Jacobian product with JAX and merges them into the training module before XLA compilation. It uses local MLIR bytecode because the module is already in memory. The standard Erythro path still takes direct text. Each linked compile reports `emit` and `link` separately, both included in `lower`. The backward function can recompute forward work. [The kernel probe](check_attention.py) checks nonuniform segments, repeated vectors, causal masking and all three gradients against independent NumPy equations. Only use contiguous packed documents with distinct segment IDs within each row for FA4.
 
 ## Set up one H100 host
@@ -60,7 +61,7 @@ unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
 The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11.1 CUDA 13 wheels and the pinned Marin Python source. This differs from Marin’s cluster image and custom PJRT build. Pin FA4 and CUTLASS for kernel initialization. The first benchmarks used [`apache-tvm-ffi` 0.1.14](https://pypi.org/project/apache-tvm-ffi/0.1.14/), which its maintainers withdrew. The linked attention runs and the installation below use 0.1.16. Check FA4 initialization again if changing versions.
 
 ```sh
-uv pip install --python .venv/bin/python -r belay-requirements.txt \
+uv pip install --python .venv/bin/python -r integrations/levanter/belay-requirements.txt \
   'jax[cuda13]==0.11.1' 'flash-attn-4[cu13]==4.0.0b28' \
   'nvidia-cutlass-dsl[cu13]==4.6.2' 'quack-kernels==0.6.4' 'apache-tvm-ffi==0.1.16'
 export JAX_PLATFORMS=cuda,cpu
@@ -76,8 +77,8 @@ Use a dedicated machine. The driver uses every visible local GPU in a single pro
 Use the pinned environment above, with `JAX_PLATFORMS=cuda,cpu` and all eight GPUs visible. Run the isolated check before the paired run. The probe prints relative L2, mean and maximum absolute errors against a separate FP32 reference. It also scans optimized HLO for tensors with two explicit sequence dimensions. A missing shape rules out that representation only. It cannot exclude flattened buffers or workspace inside a custom call.
 
 ```sh
-OPENBLAS_NUM_THREADS=1 .venv/bin/python check_attention.py --backend gpu_fa4_cute --length 256
-.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 \
+OPENBLAS_NUM_THREADS=1 .venv/bin/python integrations/levanter/check_attention.py --backend gpu_fa4_cute --length 256
+.venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 37 \
   --attention gpu_fa4_cute --link-attention --scan-layers --first jax --replay
 ```
 
@@ -95,9 +96,9 @@ Allow extra time for the loop with materialized attention.
 Use these two runs for the unrolled linked path. Keep the 720-step timing separate from replay. The second run measures a repeated Grug step and both Erythro attention implementations on the same incoming state.
 
 ```sh
-.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 720 \
+.venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 720 \
   --attention gpu_fa4_cute --link-attention --first jax
-.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 \
+.venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 37 \
   --attention gpu_fa4_cute --link-attention --first jax --replay attention
 ```
 
@@ -107,7 +108,7 @@ For a trial that genuinely needs a new executable, start with the layer loop and
 
 ```sh
 time_edits() {
-    .venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 8 \
+    .venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 8 \
       --attention gpu_fa4_cute --link-attention "$@"
 }
 time_edits --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
@@ -142,16 +143,16 @@ Run one command at a time. The first pair below tests four distinct edits per pr
 
 ```sh
 run_belay() {
-    .venv/bin/python belay.py --batch 128 --length 4096 --attention gpu_fa4_cute "$@"
+    .venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --attention gpu_fa4_cute "$@"
 }
 run_belay --fresh --steps 8 --first jax \
   --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
 run_belay --fresh --steps 8 --first erythro \
   --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
 run_belay --fresh --first jax --steps 720 --save paired.npz
-.venv/bin/python belay.py --batch 128 --length 4096 --attention reference \
+.venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --attention reference \
   --fresh --first jax --steps 720 --save control.npz
-.venv/bin/python compare_belay.py paired.npz control.npz
+.venv/bin/python integrations/levanter/compare_belay.py paired.npz control.npz
 ```
 
 Synthetic inputs have a repeated ID at the start of each row and an EOS boundary in the middle. `--fresh` samples new token IDs for each step. Omitting both `--fresh` and `--train-cache` cycles four batches and can lead to memorization. Neither stream measures language modeling quality.
@@ -170,9 +171,9 @@ To inspect the memory effect of gradient accumulation without running updates, u
 The [loss linker](packed.py) imports Grug’s fused output projection, cross-entropy and gradients. It divides the weighted sum by the total score weight with a safe denominator for a fully masked batch. `--link-embedding` uses Grug’s scatter derivative with local rounding before the collective. Check the derivatives independently before running a model.
 
 ```sh
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_loss.py
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_embedding.py
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py --linked --paloma-fixture
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python integrations/levanter/check_loss.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python integrations/levanter/check_embedding.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python integrations/levanter/check_belay.py --linked --paloma-fixture
 ```
 
 The third command checks a three-layer decoder, restarts after four updates and scores all 16 labels on synthetic caches. Use `--require-paloma` for coverage on a real run. The guard checks the pinned tag set, distinct root strings and finite macro scores. It cannot verify data provenance.
@@ -180,7 +181,7 @@ The third command checks a three-layer decoder, restarts after four updates and 
 For a full-shape systems run on eight H100s, use the GPU environment above.
 
 ```sh
-.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 --warmup 5 \
+.venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 37 --warmup 5 \
     --attention gpu_fa4_cute --link-attention --link-loss --link-embedding
 ```
 
@@ -193,9 +194,9 @@ Use `--audit --replay both --trigger 0.5` to measure both incoming states and in
 ```sh
 XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async run_belay --fresh --first jax --replay heads
 run_belay --fresh --first jax --replay --profile trace-fp32
-.venv/bin/python belay_profile.py trace-fp32
+.venv/bin/python integrations/levanter/belay_profile.py trace-fp32
 run_belay --fresh --first jax --replay --head-backward compute --profile trace-bf16
-.venv/bin/python belay_profile.py trace-bf16
+.venv/bin/python integrations/levanter/belay_profile.py trace-bf16
 ```
 
 `--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
@@ -209,7 +210,7 @@ run_belay --fresh --first jax --replay --head-backward compute --profile trace-b
 Build a local random fixture with its own toy tokenizer to exercise the 16,384-entry vocabulary and full length. The generated data is intended for short runs only. Each validation root contains a `validation` subdirectory. A checkpoint stores both states in one new NPZ file. Resume requires the same recipe, seed and cache paths. `--steps` counts additional updates up to 720 total. Keep checkpoints and traces private. Paths can identify local datasets.
 
 ```sh
-JAX_PLATFORMS=cpu .venv/bin/python check_belay.py --write-d512-fixture toy-cache
+JAX_PLATFORMS=cpu .venv/bin/python integrations/levanter/check_belay.py --write-d512-fixture toy-cache
 export XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async
 run_fixture() {
     run_belay --tokenizer "$PWD/toy-cache/tokenizer" --train-cache "$PWD/toy-cache/train" \

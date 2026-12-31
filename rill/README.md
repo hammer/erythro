@@ -4,7 +4,7 @@ Rill is a Blood training library for small dense and mixture-of-experts language
 
 ## First run
 
-From the workspace root on Linux x86-64, install [Blood 0.0.28 and the PJRT build tools](../PJRT.md). The first two commands also work without a PJRT installation.
+On Linux x86-64, follow the [Blood 0.0.28 setup](../PJRT.md) and run these commands from the workspace root. You can build Rill, resolve recipes and plan experiments before installing a plugin. Training loads PJRT directly from Blood and runs without Python or JAX.
 
 ```sh
 blood check && blood test
@@ -25,7 +25,7 @@ blood build rill.main --release -o rill/run
 
 For a host with an NVIDIA driver and no CUDA toolkit, follow [the plugin guide](../PLUGINS.md#nvidia) to install the runtime locally with `./install_cuda.sh --with-runtime .pjrt` and launch via `./pjrt.sh`.
 
-The system CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check also needs `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
+The system CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check uses Git, Blood and `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
 
 ```sh
 ./install_cuda.sh .pjrt
@@ -61,7 +61,7 @@ We checked the same MoE workload on one, two and eight H100s. The [results](http
 
 Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head width divisible by 8 and at most 128, and at most one data axis. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
 
-The following checks require a dedicated host. The Python drivers select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
+The following checks require a dedicated host. The optional Python drivers use the standard library, select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
 
 ```sh
 blood build --release

@@ -1,18 +1,14 @@
 # Erythro and Rill
 
-**Erythro** is an experimental machine learning compiler. **[Rill](rill/README.md)** is a training library built on top of it. Both are written in [Blood](https://blood-lang.org/) to help researchers and coding agents test language model ideas on a small budget.
+**Test a language model idea on a small budget.** [Erythro](core/) turns tensor operations written in [Blood](https://blood-lang.org/) into a differentiable program. [Rill](rill/README.md) trains it, compares two designs on the same examples and lets you inspect what changed.
 
-## Why build them?
-
-Which model designs deserve a long training run? One way to find out is to try many ideas on tiny models first. When training takes only seconds, building the computation graph and checking that an edit did what you intended can take most of the time.
-
-**Erythro aims to make each new training graph cheap to build.** It takes over work that [JAX](https://github.com/jax-ml/jax) usually does in Marin’s training stack. It traces the [model](rill/model/llama.blood) and [optimizer](rill/model/optimizer.blood), computes derivatives, and emits [StableHLO](https://openxla.org/stablehlo/spec) for XLA to compile. You can check the Blood code and inspect the graph on CPU, then reuse the compiled training step across batches and seeds.
-
-**Rill makes it easier to tell whether the change helped.** Say you change how a mixture-of-experts (MoE) model assigns tokens to experts. Did the work spread out more evenly? Did predictions improve? Rill trains both versions on the same examples and seeds so you can answer those questions separately. You can also [trace each token’s route](rill/README.md#observe-expert-routing) and [resume a run](rill/README.md#a-reproducible-edit).
+Both run directly through the [OpenXLA PJRT API](PJRT.md) on CPU and NVIDIA GPUs. **No Python, JAX or separate C++ adapter is required to train.** You can also inspect a model before installing a device plugin.
 
 ## Try it on CPU
 
-The [example](benchmarks/balance/code.json) trains a small MoE model on source code from this repository, once with a penalty for uneven expert use and once without it. You can run it on Linux x86-64 with [Blood 0.0.28 and the build tools](PJRT.md#build-and-run-on-linux-x86-64). You won’t need Python, JAX, a GPU, or a separate dataset.
+Does a penalty for uneven expert use help a mixture-of-experts model predict the next token? Try it on two source files from this repository. The experiment trains with and without the penalty for four paired seeds.
+
+On Linux x86-64, install [Blood 0.0.28 and the build tools](PJRT.md#build-and-run-on-linux-x86-64). The installer below downloads and verifies a CPU plugin containing XLA.
 
 ```sh
 git clone https://github.com/hammer/erythro.git
@@ -22,28 +18,33 @@ blood build rill.main --release -o rill/run
 ./rill/run compare .pjrt benchmarks/balance/code.json
 ```
 
-The command prints a JSON report. For each seed, check two fields.
+Read two fields in each pair of the JSON report.
 
-- In `expert_counts`, compare the busiest expert’s count with the average in its layer. A ratio near 1 means the experts shared the work evenly.
-- A negative `loss_delta` means the model with the penalty predicted the held-out text better.
+- **Did work spread out?** In `expert_counts`, divide the busiest expert’s count by the average count in that layer. A ratio near 1 means the experts shared the work evenly.
+- **Did predictions improve?** A negative `loss_delta` means the model with the penalty predicted the held-out text better.
 
-In [our experiment](https://github.com/hammer/erythro/issues/11#issuecomment-8242630809), the ratio fell from **1.61 to 1.41** on average across layers and seeds. Predictions improved for **two of four seeds**. With only 252 scored tokens per seed, we’d want more evidence before choosing a penalty for a large run.
+In the [original experiment](https://github.com/hammer/erythro/issues/11#issuecomment-8242630809), the average ratio fell from **1.61 to 1.41**. Predictions improved on **two of four seeds**. With only 252 scored tokens per seed, that leaves the effect on prediction uncertain. Try changing `candidate.balance` in [the recipe](benchmarks/balance/code.json) from `0.01` to `0.02` and repeat the comparison.
 
-Try changing `candidate.balance` in `benchmarks/balance/code.json` from `0.01` to `0.02` and rerun the last command. Does the extra penalty help on both measures?
+## Why two libraries?
 
-## Where the work stands
+When a trial lasts seconds, building the graph and checking an edit can take much of the research budget. Erythro lets you trace a new graph, compute its derivatives and inspect the resulting [StableHLO](https://openxla.org/stablehlo/spec) before committing GPU time. You can use [just the compiler and runtime](VALIDATION.md#use-erythro-without-the-decoder) for your own tensor program.
 
-The project grew out of [Marin’s experiments with Levanter](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired Erythro, which was written from scratch. [PithTrain](https://arxiv.org/abs/2605.31463) inspired Rill’s focus on measuring the effort a coding agent spends understanding and changing a trainer.
+Rill handles the experimental controls. It initializes parameters, shares examples between candidates, alternates run order and reports a result for each seed. You can [trace a token’s route](rill/README.md#observe-expert-routing), check a gradient, or [resume from the same optimizer state](rill/README.md#a-reproducible-edit).
 
-Rill runs on CPU and [NVIDIA GPUs](rill/README.md#one-nvidia-gpu). We’ve checked [data-parallel MoE training](rill/README.md#local-data-parallelism) on one, two and eight H100s. For longer sequences, try [cuDNN FlashAttention](rill/README.md#measure-gpu-performance). For repeated trials, [reuse compiled programs](PJRT.md#reuse-compiled-programs). Erythro’s separate [multi-GPU experiments](BELAY.md) use JAX and kernels from Grug, Marin’s reference trainer. For Marin research, use small runs to narrow the choices and confirm promising designs in Grug. [The two trainers sometimes rank the same designs differently](SEARCH.md#how-stable-are-the-rankings).
+## Pick a starting point
 
-## Explore the project
-
-| I want to… | Start here |
+| Goal | Guide |
 | --- | --- |
-| Train on my own data | [Rill guide](rill/README.md) · [MoE recipes](MOE.md) |
-| Change a model or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit with JAX](VALIDATION.md) · [Architecture variants](VARIANTS.md) |
-| Use Erythro without the decoder | [Standalone core](VALIDATION.md#use-erythro-without-the-decoder) · [Small example](check_core.sh) |
-| Understand the compiler | [Arrays and gradients](ARRAYS.md) · [How a step reaches XLA](VALIDATION.md#how-a-training-step-reaches-xla) · [Native runtime](PJRT.md) |
-| Compare research workflows | [Architecture search](SEARCH.md) · [Agent benchmarks](benchmarks/ate/README.md) · [Edit tasks](AGENTBENCH.md) · [Results and limitations](https://github.com/hammer/erythro/issues/11) |
-| Study GPU performance | [Belay timings and memory](BELAY.md#where-does-erythro-save-time-or-memory) · [Custom kernels](FFI.md) · [Expert parallelism](EXPERTS.md) |
+| Train on local data | [Rill](rill/README.md) · [Dense versus sparse](MOE.md) |
+| Change a layer or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit](VALIDATION.md) |
+| Write a tensor program | [Arrays and gradients](ARRAYS.md) · [Run a graph](PJRT.md#use-pjrt-in-a-blood-workload) · [Custom kernels](FFI.md) |
+| Run on GPUs | [Install a plugin](PLUGINS.md) · [Local data parallelism](rill/README.md#local-data-parallelism) · [cuDNN attention](rill/README.md#measure-gpu-performance) |
+| Measure iteration cost | [Reuse compiled programs](PJRT.md#reuse-compiled-programs) · [Agent benchmarks](benchmarks/ate/README.md) |
+
+The project is experimental. [One-, two- and eight-H100 tests](https://github.com/hammer/erythro/issues/15#issuecomment-8244574473) cover small data-parallel jobs on one host. Each device holds all model and optimizer state. These measurements do not predict large-model scaling.
+
+## Origins and independent comparisons
+
+[blax](https://github.com/esshka/blax) inspired Erythro’s from-scratch implementation. [PithTrain](https://arxiv.org/abs/2605.31463) inspired Rill’s focus on the effort an agent spends understanding and changing a trainer. The project grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230).
+
+[Optional Levanter and Belay research](integrations/levanter/README.md) includes the Python reference hosts, JAX checks, Grug comparisons, historical results and reproduction instructions. Start there to investigate whether a result transfers to Marin’s trainer. [Architecture rankings can differ](integrations/levanter/SEARCH.md#how-stable-are-the-rankings).
