@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[2]
-RILL = ROOT / "rill" / "run"
+HEMAX = ROOT / "hemax"
 
 
 def write_wordlevel_tokenizer(path: Path):
@@ -80,7 +80,7 @@ def verify_case(work: Path, name: str, tok_path: Path, vocab, **pq_kwargs):
 
     out_dir = work / f"out_{name}"
     res = json.loads(subprocess.check_output([
-        str(RILL), "prepare",
+        str(HEMAX), "prepare",
         "--tokenizer", str(tok_path),
         "--data", str(pq_path),
         "--out", str(out_dir),
@@ -136,7 +136,7 @@ def main():
             w.write_table(make_table(rg_en))
         eq_out = work / "out_eq"
         eq_res = json.loads(subprocess.check_output([
-            str(RILL), "prepare",
+            str(HEMAX), "prepare",
             "--tokenizer", str(tok_path), "--data", str(eq_pq), "--out", str(eq_out),
             "--steps", "1", "--batch", "1", "--length", "6",
             "--filter-field", "lang", "--filter-eq", "en",

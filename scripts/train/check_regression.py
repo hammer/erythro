@@ -1,4 +1,4 @@
-"""Compare two Rill CPU builds on tiny DeepSeek and verify exact candidate restarts."""
+"""Compare two Hemax CPU builds on tiny DeepSeek and verify exact candidate restarts."""
 
 import argparse
 import hashlib
@@ -92,7 +92,7 @@ def state_difference(rows, baseline, atol=0.0, rtol=0.0):
 
 
 def compare(args, work, precision, length, mode):
-    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     cfg = recipe["training"]
     cfg["compute"] = precision
     cfg["model"]["length"] = length

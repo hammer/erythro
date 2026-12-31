@@ -1,4 +1,4 @@
-"""Exercise pipeline boundaries against an unpartitioned Rill update on CPU.
+"""Exercise pipeline boundaries against an unpartitioned Hemax update on CPU.
 
 Only the test harness transfers activations and cotangents through NumPy.
 All model computation and differentiation run inside Blood-generated graphs.
@@ -35,7 +35,7 @@ def fixture(ports, model):
 
 
 def check(plugin, compute, expert_parallel, shard_head=False):
-    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     cfg = recipe["training"] | {"compute": compute, "audit": True, "trace_routes": True}
     cfg["optimizer"]["clip"] = 0.0
     cfg["model"]["layers"] = 4

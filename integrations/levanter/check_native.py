@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from artifact import emit
+from artifact import emit, probe
 from standalone import (
     BATCH,
     batch,
@@ -116,7 +116,7 @@ def reference(spec, trial):
 
 def check(directory, recipe, trial):
     spec = json.dumps(recipe)
-    native = json.loads(emit("native", str(directory), spec, json.dumps(trial)))
+    native = json.loads(probe("native", str(directory), spec, json.dumps(trial)))
     maximum = 0
     for row, (seed, expected, counts) in zip(
         native["trials"], reference(spec, trial), strict=True

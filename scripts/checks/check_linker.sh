@@ -25,7 +25,7 @@ extern "C" XLA_FFI_Error* dispatch(XLA_FFI_CallFrame* frame) {
 }
 CPP
 
-runner=$root/rill/run
+runner=$root/hemax
 trial='{"steps":6,"seeds":[31],"data_seed":7}'
 builtin='{"compute":"fp32","donate":true}'
 ffi='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./wrapper.so","handler":"dispatch","dependencies":["./libtable.so"]}}]}'

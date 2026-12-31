@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 priv fn sample_state() -> (Vec<hemax.Port>, Vec<u8>) fails { StorageError } {
     let ports: Vec<hemax.Port> = [

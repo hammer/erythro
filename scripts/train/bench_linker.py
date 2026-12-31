@@ -16,13 +16,13 @@ import time
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-RUN = ROOT / "rill/run"
+RUN = ROOT / "hemax"
 
 
 def slots(path):
-    """Read RILLCP01 data without confusing different graph identities with state changes."""
+    """Read HEMAXCP1 data without confusing different graph identities with state changes."""
     data = path.read_bytes()
-    if data[:8] != b"RILLCP01" or binascii.crc32(data[:-4]) != int.from_bytes(
+    if data[:8] != b"HEMAXCP1" or binascii.crc32(data[:-4]) != int.from_bytes(
         data[-4:], "little"
     ):
         raise ValueError("bad checkpoint")
@@ -68,7 +68,12 @@ def binding(cfg, arm, work, args):
     fmt = "bf16" if bf else "f32"
     check = json.loads(
         subprocess.check_output(
-            [ROOT / "hemax", "kernels", json.dumps(cfg | dict(linked_embedding=True))]
+            [
+                ROOT / "hemax",
+                "emit",
+                "kernels",
+                json.dumps(cfg | dict(linked_embedding=True)),
+            ]
         )
     )
     spec = dict(symbol="embedding_vjp")
@@ -130,11 +135,11 @@ def invoke(args, work, n, recipe, cache, arm, dump=None):
 
 
 def check(args, work, n):
-    recipe = json.loads((ROOT / "rill/examples/mesh.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/mesh.json").read_text())
     if n == 1:
         cmd = "compare-cuda" if args.cuda else "compare"
         paired = subprocess.check_output(
-            [RUN, cmd, args.pjrt_dir, "rill/examples/kernels.json"],
+            [RUN, cmd, args.pjrt_dir, "examples/recipes/kernels.json"],
             cwd=ROOT,
             env=dict(os.environ, CUDA_VISIBLE_DEVICES="0"),
         )

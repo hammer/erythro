@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 priv fn next_flag_value(args: [str], idx: u64, flag: str) -> str needs { std.sys.Stdio } fails { hemax.PjrtError } {
     if idx + 1u64 >= args.len() {
@@ -26,7 +26,7 @@ priv fn parse_f64_flag(val: str, flag: str) -> f64 needs { std.sys.Stdio } fails
     }
 }
 
-/// Parse `./rill/run prepare CONFIG_JSON` or `./rill/run prepare --tokenizer ... --data ... --out ...`.
+/// Parse `./hemax prepare CONFIG_JSON` or `./hemax prepare --tokenizer ... --data ... --out ...`.
 priv fn parse_prepare_args(args: [str]) -> corpus.PrepareConfig needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemax.PjrtError } {
     if args.len() == 2u64 && !args[1u64].starts_with("--") {
         let text = read_input(args[1u64])?
@@ -120,7 +120,7 @@ priv fn parse_prepare_args(args: [str]) -> corpus.PrepareConfig needs { std.sys.
         }
     }
     if cfg.tokenizer.is_empty() || cfg.data.is_empty() || cfg.out.is_empty() {
-        std.sys.Stdio.eprintln("usage: run prepare CONFIG_JSON | run prepare --tokenizer PATH --data PATH --out DIR [--steps N] [--batch N] [--length N] [--val-tokens N] [--shard-tokens N] [--text-field text] [--min-chars N] [--max-chars N] [--filter-field F] [--min-score S] [--filter-eq V] [--eos-token TOK] [--bos-token TOK] [--allow-special] [--apply-post-processor] [--no-dedup]")
+        std.sys.Stdio.eprintln("usage: hemax prepare CONFIG_JSON | hemax prepare --tokenizer PATH --data PATH --out DIR [--steps N] [--batch N] [--length N] [--val-tokens N] [--shard-tokens N] [--text-field text] [--min-chars N] [--max-chars N] [--filter-field F] [--min-score S] [--filter-eq V] [--eos-token TOK] [--bos-token TOK] [--allow-special] [--apply-post-processor] [--no-dedup]")
         fail hemax.PjrtError.InvalidTrial
     }
     cfg

@@ -1,4 +1,4 @@
-"""Compile four faulty Rill builds in a private tree and grade CPU diagnostics."""
+"""Compile four faulty Hemax builds in a private tree and grade CPU diagnostics."""
 
 import argparse
 from dataclasses import dataclass
@@ -44,7 +44,7 @@ MUTATIONS = {
         "labels",
     ),
     "restore": Mutation(
-        "rill/checkpoint.blood",
+        "train/checkpoint.blood",
         "state.insert(port.name.clone(), p.stage_f32(train, port, values)?)",
         'if port.name.starts_with("mu/") { values = Vec.filled(n, 0.0) }\n'
         "        state.insert(port.name.clone(), p.stage_f32(train, port, values)?)",
@@ -63,7 +63,7 @@ def build(work, mutation):
     start = monotonic()
     try:
         subprocess.run(
-            ["blood", "build", "rill.main", "--release", "-o", "rill/run"],
+            ["blood", "build", "hemax.main", "--release", "-o", "hemax"],
             cwd=work,
             stdout=sys.stderr,
             check=True,
@@ -84,7 +84,7 @@ def diagnose(plugin, work, seed, case, timing):
         "--recipe",
         recipe,
         "--candidate",
-        work / "rill/run",
+        work / "hemax",
         "--record" if case == "record" else "--reference",
         record,
     ]
@@ -116,11 +116,11 @@ def diagnose(plugin, work, seed, case, timing):
 def benchmark(plugin, work, seeds):
     subprocess.run(["git", "init", "-q", work], check=True)
     shutil.copy(ROOT / "workspace.blood", work / "workspace.blood")
-    for folder in ["core", "pjrt", "model", "tokenizer", "corpus", "cli", "rill"]:
+    for folder in ["core", "pjrt", "model", "tokenizer", "corpus", "train", "cli"]:
         (work / folder).mkdir(parents=True, exist_ok=True)
         for path in (ROOT / folder).glob("*.blood"):
             shutil.copy(path, work / folder)
-    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     for seed in seeds:
         recipe["trial"]["seeds"] = [seed]
         (work / f"{seed}.json").write_text(json.dumps(recipe))

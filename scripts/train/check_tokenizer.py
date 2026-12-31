@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 
 ROOT = Path(__file__).resolve().parents[2]
-RILL = ROOT / "rill" / "run"
+HEMAX = ROOT / "hemax"
 
 CORPUS = [
     "The quick brown fox jumps over the lazy dog. I'm don't they've WE'LL it's!",
@@ -29,7 +29,7 @@ SAMPLES = [
 
 
 def run_blood(tok_path: Path, text: str, hf_default: bool = False, skip_special: bool = False):
-    cmd = [str(RILL), "tokenize", str(tok_path), text]
+    cmd = [str(HEMAX), "tokenize", str(tok_path), text]
     if hf_default:
         cmd.append("--hf-default")
     if skip_special:

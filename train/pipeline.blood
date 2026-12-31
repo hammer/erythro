@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 /// One local PJRT client, with consecutive device ordinals per independent stage.
 @derive(std.Json)

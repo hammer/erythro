@@ -26,7 +26,7 @@ class Executable:
     """Compile once, then stream C-order NumPy arrays in artifact port order.
 
     This is a numerical validation path. Each call returns the full results to
-    the host. Run the Rill trainer for device-resident optimizer state.
+    the host. Run the Hemax trainer for device-resident optimizer state.
     """
 
     def __init__(self, spec, plugin, *, backend="cpu", partitions=None):
@@ -55,7 +55,7 @@ class Executable:
             self._errors = resources.enter_context(tempfile.TemporaryFile())
             self._process = resources.enter_context(
                 subprocess.Popen(
-                    [BINARY, "arrays", directory],
+                    [BINARY, "probe", "arrays", directory],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=self._errors,

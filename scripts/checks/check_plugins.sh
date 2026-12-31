@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline integration with the real CPU plugin and Rill executable.
+# Offline integration with the real CPU plugin and Hemax executable.
 set -euo pipefail
 if [[ $# != 1 ]]; then
     echo "usage: $0 DIR (from ./scripts/pjrt/build_native.sh)" >&2
@@ -48,7 +48,7 @@ grep -q '"step":1' "$work/trial"
 for backend in cuda rocm tpu; do
     if [[ $backend != cuda ]]; then ln -s pjrt_cpu.so "$work/pjrt_$backend.so"; fi
     expect_failure "expected $backend PJRT, got cpu" "$root/scripts/pjrt/pjrt.sh" run "$work" "$backend" train "$recipe"
-    expect_failure "expected $backend PJRT, got cpu" "$root/scripts/pjrt/pjrt.sh" run "$work" "$backend" compare "$root/rill/examples/compare.json"
+    expect_failure "expected $backend PJRT, got cpu" "$root/scripts/pjrt/pjrt.sh" run "$work" "$backend" compare "$root/examples/recipes/compare.json"
 done
 
 # Refuse unrepresentable paths before staging several gigabytes.

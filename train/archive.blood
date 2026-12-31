@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 // Stored ZIP32 members give numpy.load two ordinary .npy v1 arrays.
 // No host-specific struct packing or compression library is needed.

@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 test "dry run counts the training graph and excludes the dense prefix from traces" {
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"layers":3,"variants":{"moe_experts":4,"moe_top_k":2,"moe_dense_layers":1}},"trace_routes":true},"routes":"trace"}"#)?

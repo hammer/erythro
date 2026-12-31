@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 /// A compiled update and held-out scorer for one exclusive PJRT session.
 pub struct Engine {

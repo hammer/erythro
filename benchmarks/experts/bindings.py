@@ -1,4 +1,4 @@
-"""Create a Rill training recipe with the four grouped projection bindings."""
+"""Create a Hemax training recipe with the four grouped projection bindings."""
 
 import argparse
 import json

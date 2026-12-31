@@ -20,7 +20,7 @@ def request(method, params, number=None):
 def locations(symbols, positions):
     # Opening a workspace file initializes the project index on Blood 0.0.28.
     entries = dict.fromkeys(path for path, _, _ in positions) or [
-        ROOT / "rill/main.blood"
+        ROOT / "cli/main.blood"
     ]
     batch = [
         request(

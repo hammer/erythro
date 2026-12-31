@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 /// One stream and one set of seeds for both training programs.
 @derive(std.Json)

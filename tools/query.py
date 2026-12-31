@@ -64,11 +64,11 @@ def changes(recipe, defaults, path=""):
 
 def graph(recipe):
     """Summarize the traced graph without dumping its StableHLO or allocating arrays."""
-    defaults = read(BINARY, "config")
+    defaults = read(BINARY, "emit", "config")
     edits = dict(changes(recipe, defaults))
     spec = json.dumps(recipe, allow_nan=False)
-    config = read(BINARY, "config", spec)
-    program = read(BINARY, "train", spec)
+    config = read(BINARY, "emit", "config", spec)
+    program = read(BINARY, "emit", "train", spec)
     model = config["model"].copy()
     variants = model.pop("variants")
     weights = [
@@ -106,7 +106,7 @@ def graph(recipe):
 
 def explain(recipe, port):
     """Locate selected branches and optionally filter actual graph ports by name."""
-    report = read(ROOT / "rill/run", "plan", Path(recipe).resolve(), "--explain")
+    report = read(BINARY, "plan", Path(recipe).resolve(), "--explain")
     selected = report["branches"]
     found = sources(list(dict.fromkeys(selected.values())))
     report["branches"] = {
@@ -125,7 +125,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--symbol")
-    choice.add_argument("--recipe", help="Rill recipe to trace with --explain")
+    choice.add_argument("--recipe", help="Hemax recipe to trace with --explain")
     parser.add_argument("--port", help="filter --recipe ports by name substring")
     choice.add_argument("--config", type=json.loads, default={})
     parser.add_argument("--callers", type=int, default=0, metavar="LIMIT")

@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 @derive(Copy, Show)
 pub enum StorageError { Corrupt, Incompatible, InvalidState, InvalidRoutes }
@@ -48,7 +48,7 @@ priv fn read_checkpoint(path: str, expected: u64) -> Vec<u8> needs { std.sys.Fs 
 priv fn state_header(identity: str, step: u64, ports: Vec<hemax.Port>) -> Vec<u8> fails { StorageError } {
     if identity.len == 0 || step > 16777216 { fail StorageError.InvalidState }
     let out = Vec.with_capacity<u8>(checkpoint_size(identity, ports))
-    out.push_str("RILLCP01")
+    out.push_str("HEMAXCP1")
     out.push_u64_le(identity.len)
     out.push_str(identity)
     out.push_u64_le(step)
@@ -100,7 +100,7 @@ priv fn read_count(mut r: std.bytes.Reader) -> u64 fails { StorageError } {
 
 priv fn magic_check(mut r: std.bytes.Reader) fails { StorageError } {
     let .Some(magic) = r.take(8) else { fail StorageError.Corrupt }
-    if !std.bytes.eq(magic, "RILLCP01") { fail StorageError.Incompatible }
+    if !std.bytes.eq(magic, "HEMAXCP1") { fail StorageError.Incompatible }
 }
 
 priv fn expect_name(mut r: std.bytes.Reader, expected: str) fails { StorageError } {
@@ -169,7 +169,7 @@ pub fn load_state(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProg
     (step, move state)
 }
 
-/// Load only model weights from a verified Rill checkpoint into `prog` (unstacking scanned layers if needed).
+/// Load only model weights from a verified Hemax checkpoint into `prog` (unstacking scanned layers if needed).
 pub fn load_checkpoint_weights(path: str, p: hemax.Pjrt, prog: hemax.PjrtProgram, layers: u64) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
     let data = std.sys.Fs.read(path)?
     if data.len() < 28 { fail StorageError.Corrupt }

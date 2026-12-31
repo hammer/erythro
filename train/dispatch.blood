@@ -1,10 +1,10 @@
-namespace rill
+namespace hemax_train
 
 priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if path.starts_with("{") { path.clone() } else { std.sys.Fs.read_text(path)? }
 }
 
-priv enum Job { Train(Recipe), Compare(Comparison), Probe(str), Sample(Recipe), Pipeline(Pipeline), Generate(GenerateRequest) }
+priv enum Job { Train(Recipe), Compare(Comparison), Sample(Recipe), Pipeline(Pipeline) }
 
 priv fn Job.partitions(job: Job, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { hemax.PjrtError } {
     match job {
@@ -25,20 +25,29 @@ priv fn Job.partitions(job: Job, allow_ffi: bool) -> u64 needs { std.sys.Stdio }
             1
         }
         .Pipeline(plan) => pipeline_partitions(plan, allow_ffi)?
-        .Generate(_) => 1
-        .Probe(_) => 1
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
-    let command = std.sys.Env.arg(0) ?? ""
+pub fn run_balance_probe(dir: str, path: str, gpu: bool) needs { std.Unsafe, hemax.PjrtLib, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError } {
+    provide { std.mem.Arena } {
+        let p = if gpu {
+            hemax.open_cuda_mesh(dir, 1)?
+        } else {
+            hemax.open_cpu_mesh(dir, 1)?
+        }
+        defer hemax.close_pjrt(move p)
+        std.sys.Stdio.write_out(balance_probe(p, path)?)?
+    }
+}
+
+pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
     if command == "tokenize" {
         let output = run_tokenize(std.os.args())?
         std.sys.Stdio.write_out(output)?
         return
     }
     if command == "prepare" {
-        let output = provide { std.tasks.PoolTasks } { run_prepare(std.os.args())? }
+        let output = run_prepare(std.os.args())?
         std.sys.Stdio.write_out(output)?
         return
     }
@@ -60,12 +69,12 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     let dir = std.sys.Env.arg(1) ?? ""
     if command is "generate" | "generate-cuda" {
         if dir.is_empty() {
-            std.sys.Stdio.eprintln("usage: run generate|generate-cuda PJRT_DIR (--weights HF_DIR | --recipe RECIPE --checkpoint CKPT) [--tokenizer PATH] --prompt TEXT [--max-tokens N] [--length N] [--temperature F] [--top-k N] [--seed N]")
+            std.sys.Stdio.eprintln("usage: hemax generate|generate-cuda PJRT_DIR (--weights HF_DIR | --recipe RECIPE --checkpoint CKPT) [--tokenizer PATH] --prompt TEXT [--max-tokens N] [--length N] [--temperature F] [--top-k N] [--seed N]")
             fail hemax.PjrtError.InvalidTrial
         }
         let req = parse_generate_args(std.os.args())?
         let use_gpu = command == "generate-cuda"
-        provide { std.mem.Arena, std.Unsafe, hemax.PjrtLib, std.sys.Clock.Live } {
+        provide { std.mem.Arena } {
             let p = if use_gpu {
                 hemax.open_cuda_mesh(dir, 1)?
             } else {
@@ -77,18 +86,15 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         }
         return
     }
-    let probe = command is "balance-probe" | "balance-probe-cuda"
     let paired = command is "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu"
-    let gpu = command is "pipeline-cuda" | "train-cuda" | "balance-probe-cuda" | "compare-cuda"
-    let allow_ffi = !probe && command != "sample" && std.sys.Env.arg(3) is .Some("--allow-ffi")
-    if (!probe && !paired && !(command is "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (!allow_ffi && std.sys.Env.arg(3) is .Some(_)) {
-        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE [--explain]] or run sample PJRT_DIR RECIPE or run train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or run compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
+    let gpu = command is "pipeline-cuda" | "train-cuda" | "compare-cuda"
+    let allow_ffi = command != "sample" && std.sys.Env.arg(3) is .Some("--allow-ffi")
+    if (!paired && !(command is "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (!allow_ffi && std.sys.Env.arg(3) is .Some(_)) {
+        std.sys.Stdio.eprintln("usage: hemax resolve|plan [RECIPE [--explain]] or hemax sample PJRT_DIR RECIPE or hemax train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or hemax compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
         fail hemax.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"
-    let job: Job = if probe {
-        .Probe(path.clone())
-    } else if command is "pipeline" | "pipeline-cuda" {
+    let job: Job = if command is "pipeline" | "pipeline-cuda" {
         .Pipeline(std.json.decode<Pipeline>(read_input(path)?)?)
     } else if command == "sample" {
         .Sample(std.json.decode<Recipe>(read_input(path)?)?)
@@ -98,7 +104,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         .Train(std.json.decode<Recipe>(read_input(path)?)?)
     }
     let partitions = job.partitions(allow_ffi)?
-    provide { std.mem.Arena, std.Unsafe, hemax.PjrtLib, std.sys.Clock.Live } {
+    provide { std.mem.Arena } {
         let opened_at = std.sys.Clock.now()
         let p = if gpu {
             hemax.open_cuda_mesh(dir, partitions)?
@@ -113,10 +119,8 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         let output = match job {
             .Train(recipe) => std.json.encode(train(p, recipe, opened_at)?)
             .Compare(c) => std.json.encode(compare(p, c)?)
-            .Probe(request) => balance_probe(p, request)?
             .Sample(recipe) => sample(p, recipe)?
-            .Pipeline(plan) => provide { std.tasks.PoolTasks } { std.json.encode(pipeline(p, plan)?) }
-            .Generate(req) => std.json.encode(generate(p, req)?)
+            .Pipeline(plan) => std.json.encode(pipeline(p, plan)?)
         }
         std.sys.Stdio.write_out(output)?
     }

@@ -180,7 +180,7 @@ def check_projections(binary):
         )
         result = json.loads(
             subprocess.check_output(
-                [binary, "nvfp4-reference"], input=json.dumps(request), text=True
+                [binary, "probe", "nvfp4-reference"], input=json.dumps(request), text=True
             )
         )
         actual = replay_projection(request, result)
@@ -223,7 +223,7 @@ def compare_repeats(binary):
         request[key + "_draw"] = rng.integers(65536, size=array.size).tolist()
     packets = json.loads(
         subprocess.check_output(
-            [binary, "nvfp4-reference"], input=json.dumps(request).encode()
+            [binary, "probe", "nvfp4-reference"], input=json.dumps(request).encode()
         )
     )
     runs = [replay_projection(request, packets) for _ in range(3)]
@@ -308,7 +308,7 @@ def check_capture(binary, path):
         label = (item["length"], item["update"], item["expert"])
         packets = json.loads(
             subprocess.check_output(
-                [binary, "nvfp4-reference"],
+                [binary, "probe", "nvfp4-reference"],
                 input=json.dumps(req, allow_nan=False).encode(),
             )
         )

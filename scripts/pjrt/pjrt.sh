@@ -141,11 +141,11 @@ if [[ ! -f "$directory/pjrt_$backend.so" ]]; then
     exit 1
 fi
 if [[ $backend == cuda ]]; then activate_cuda_runtime "$directory"; fi
-if [[ ! -x "$root/rill/run" ]]; then
-    echo "Build the trainer with blood build rill.main --release -o rill/run" >&2
+if [[ ! -x "$root/hemax" ]]; then
+    echo "Build Hemax with blood build hemax.main --release -o hemax" >&2
     exit 1
 fi
 command=$4
 if [[ $backend != cpu ]]; then command="$4-$backend"; fi
 echo "Using $backend PJRT from $directory" >&2
-exec "$root/rill/run" "$command" "$directory" "$5"
+exec "$root/hemax" "$command" "$directory" "$5"

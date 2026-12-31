@@ -1,6 +1,6 @@
-"""Independent eager CPU oracle for Rill's native DeepSeek-V2-Lite update.
+"""Independent eager CPU oracle for Hemax's native DeepSeek-V2-Lite update.
 
-Build both Blood executables, then run this file with --pjrt-dir .pjrt.
+Build the Blood executable, then run this file with --pjrt-dir .pjrt.
 Requires PyTorch, NumPy and ml_dtypes. No downloaded weights or data.
 The model equations follow mlc-ai/pith-train 23db182, including YaRN,
 the unrenormalized softmax gate and the sequence-level auxiliary gradient.
@@ -20,8 +20,8 @@ from torch.nn import functional as F
 from artifact import ROOT, emit
 from direct import Executable
 
-TINY = ROOT / "rill/examples/deepseek-tiny.json"
-RILL = ROOT / "rill/run"
+TINY = ROOT / "examples/recipes/deepseek-tiny.json"
+HEMAX = ROOT / "hemax"
 
 
 def rotate(x):
@@ -188,7 +188,7 @@ def verify_resume(recipe, plugin):
             spec = dict(training=training, trial=data, checkpoint=name, **kwargs)
             return json.loads(
                 subprocess.check_output(
-                    [RILL, "train", plugin, json.dumps(spec)], cwd=root
+                    [HEMAX, "train", plugin, json.dumps(spec)], cwd=root
                 )
             )["runs"][0]
 

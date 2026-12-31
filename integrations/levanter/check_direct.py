@@ -154,7 +154,7 @@ if __name__ == "__main__":
     base = dict(compute="fp32", donate=True, audit=True, optimizer=dict(clip=0, b1=0))
     routes = dict(moe_experts=4, moe_top_k=2, moe_shared_hidden=8)
     moe = dict(model=dict(hidden=8, variants=routes))
-    mesh = ROOT / "rill/examples/mesh.json"
+    mesh = ROOT / "examples/recipes/mesh.json"
     recipes = {
         "dense": base,
         "mesh": json.loads(mesh.read_text())["training"],

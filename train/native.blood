@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 pub fn add_training_batch(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let axis = if c.axes.is_empty() { -1i64 } else if c.microbatches > 1 { 1i64 } else { 0i64 }
@@ -190,7 +190,7 @@ priv fn write_parameters(path: str, p: hemax.Pjrt, inputs: Vec<hemax.Port>, stat
 }
 
 /// Write a fresh HF model directory. The final file appears only after all
-/// parameter data have reached disk. Keep optimizer state in a Rill checkpoint.
+/// parameter data have reached disk. Keep optimizer state in a Hemax checkpoint.
 pub fn export_weights(dir: str, p: hemax.Pjrt, inputs: Vec<hemax.Port>, c: hemax.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, hemax.PjrtLib } fails { std.sys.IoError, hemax.PjrtError, hemax.DataError, std.json.Bad, tokenizer.LoadError } {
     export_weights_with_tokenizer(dir, "", p, inputs, c, state)?
 }

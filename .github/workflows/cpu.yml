@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   native:
-    name: Hemax and Rill · Blood only
+    name: Hemax · Blood only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -27,8 +27,8 @@ jobs:
           git init -q
           ./scripts/checks/check_native.sh "$RUNNER_TEMP/pjrt"
 
-  rill:
-    name: Rill · NumPy only
+  train:
+    name: Training · NumPy only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -43,25 +43,24 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: integrations/levanter/pjrt-requirements.txt
-      - name: Build Rill and install CPU PJRT
+      - name: Build Hemax and install CPU PJRT
         run: |
           ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt" &
           pjrt_pid=$!
           python -m pip install -r integrations/levanter/pjrt-requirements.txt &
           pip_pid=$!
           blood build hemax.main --release -o hemax
-          blood build rill.main --release -o rill/run
           wait "$pjrt_pid"
           wait "$pip_pid"
           mkdir -m 700 "$RUNNER_TEMP/pjrt-cache"
           echo "HEMAX_PJRT_CACHE_DIR=$RUNNER_TEMP/pjrt-cache" >> "$GITHUB_ENV"
-      - name: Exercise Rill without JAX
+      - name: Exercise Hemax training without JAX
         run: |
-          python scripts/rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch --steps 6 --warmup 2
-          python scripts/rill/check_observations.py "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_pipeline.py "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch --steps 6 --warmup 2
+          python scripts/train/check_observations.py "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_pipeline.py "$RUNNER_TEMP/pjrt"
 
   tools:
     name: Tools and diagnostics · NumPy only
@@ -95,7 +94,7 @@ jobs:
       - name: Verify graph diagnostics, bindings and Python PJRT worker
         run: |
           python -m unittest discover -s tools
-          python -m unittest discover -s scripts/rill
+          python -m unittest discover -s scripts/train
           ./scripts/pjrt/pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
           python tools/generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
           python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN" --recipes dense moe
@@ -132,7 +131,6 @@ jobs:
           python -m pip install -r "$REF/requirements.txt" &
           pip_pid=$!
           blood build hemax.main --release -o hemax
-          blood build rill.main --release -o rill/run
           wait "$pjrt_pid"
           wait "$pip_pid"
           mkdir -m 700 "$RUNNER_TEMP/pjrt-cache"
@@ -151,7 +149,7 @@ jobs:
           p_kernels=$!
           ./scripts/checks/check_linker.sh "$RUNNER_TEMP/pjrt" "$include" >"$RUNNER_TEMP/linker.log" 2>&1 &
           p_linker=$!
-          env -i PATH=/nonexistent ./hemax native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
+          env -i PATH=/nonexistent ./hemax probe native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
           failed=0
           for pair in "$p_direct:direct" "$p_native:native" "$p_kernels:kernels" "$p_linker:linker"; do
             pid=${pair%%:*}

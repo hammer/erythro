@@ -1,7 +1,6 @@
 Package {
-    name: "rill"
+    name: "hemax_train"
     version: "0.1.0"
-    entry: "rill.main"
     deps: [
         Dep { name: "hemax_core" },
         Dep { name: "hemax_pjrt", allow_ffi: true },

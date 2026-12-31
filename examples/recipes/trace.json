@@ -10,6 +10,6 @@
     }
   },
   "trial": {"steps": 4, "seeds": [17]},
-  "routes": "rill/out/routing-traces",
-  "checkpoint": "rill/out/state.bin"
+  "routes": "out/routing-traces",
+  "checkpoint": "out/state.bin"
 }

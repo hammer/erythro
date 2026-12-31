@@ -112,7 +112,7 @@ def check_restart(args, stages, recipe, path, *, binary=RUN, shard_head=False):
 
 
 def check(args, root):
-    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     cfg = recipe["training"]
     cfg["model"].update(batch=4, layers=4)
     cfg.update(microbatches=4)

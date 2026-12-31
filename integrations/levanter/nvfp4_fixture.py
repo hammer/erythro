@@ -41,7 +41,7 @@ def reference(req):
     """Run the standalone scalar Blood implementation."""
     return json.loads(
         subprocess.check_output(
-            [BINARY, "nvfp4-reference"],
+            [BINARY, "probe", "nvfp4-reference"],
             input=json.dumps(req, allow_nan=False).encode(),
             stderr=subprocess.PIPE,
         )

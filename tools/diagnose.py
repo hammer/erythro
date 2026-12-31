@@ -1,4 +1,4 @@
-"""Compare one instrumented Rill CPU update with a known-good binary or recording."""
+"""Compare one instrumented Hemax CPU update with a known-good binary or recording."""
 
 import argparse
 from array import array
@@ -174,9 +174,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin", type=Path, help="CPU PJRT directory")
     parser.add_argument(
-        "--recipe", type=Path, default=ROOT / "rill/examples/deepseek-tiny.json"
+        "--recipe", type=Path, default=ROOT / "examples/recipes/deepseek-tiny.json"
     )
-    parser.add_argument("--candidate", type=Path, default=ROOT / "rill/run")
+    parser.add_argument("--candidate", type=Path, default=ROOT / "hemax")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--record",
@@ -187,7 +187,7 @@ if __name__ == "__main__":
         "--reference", type=Path, help="compare to a previously recorded file"
     )
     mode.add_argument(
-        "--baseline", type=Path, help="compare to a trusted Rill executable"
+        "--baseline", type=Path, help="compare to a trusted Hemax executable"
     )
     parser.add_argument("--atol", type=float, default=0.0)
     parser.add_argument("--rtol", type=float, default=0.0)

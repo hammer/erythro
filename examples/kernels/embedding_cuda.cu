@@ -31,7 +31,7 @@ static ffi::Error embedding(cudaStream_t stream, Tokens ids,
       dw->dimensions()[1] != shape[2] || dw->element_count() == 0) {
     return ffi::Error::InvalidArgument("incompatible embedding gradient shapes");
   }
-  // Rill validates every token on the host before submitting the batch.
+  // Hemax validates every token on the host before submitting the batch.
   const int64_t blocks = (dw->element_count() + 255) / 256;
   if (blocks > INT32_MAX) return ffi::Error::InvalidArgument("embedding table too large");
   sum_rows<T><<<blocks, 256, 0, stream>>>(

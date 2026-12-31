@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 @derive(std.Json)
 priv struct TokenizeOutput {
@@ -9,7 +9,7 @@ priv struct TokenizeOutput {
     decoded: str
 }
 
-/// CLI entrypoint for `./rill/run tokenize TOKENIZER_PATH TEXT [--hf-default] [--skip-special]`.
+/// CLI entrypoint for `./hemax tokenize TOKENIZER_PATH TEXT [--hf-default] [--skip-special]`.
 priv fn run_tokenize(args: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, tokenizer.LoadError, hemax.PjrtError } {
     if args.len() < 3u64 {
         fail hemax.PjrtError.InvalidTrial

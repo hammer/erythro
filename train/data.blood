@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 pub struct SyntheticSource {
     model: hemax.Llama
@@ -13,7 +13,7 @@ pub struct BytesSource {
     steps: u64
 }
 
-/// Streaming data source for Rill training, evaluation, comparison, and pipelining.
+/// Streaming data source for Hemax training, evaluation, comparison, and pipelining.
 pub enum BatchSource {
     Synthetic(SyntheticSource)
     Bytes(BytesSource)

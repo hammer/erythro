@@ -15,7 +15,7 @@ from bench_linker import ROOT, RUN, slots
 
 
 def run(args, root, parts, count, capture):
-    cfg = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    cfg = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     c = cfg["training"]
     cfg["trial"]["files"] = [str(root / "train.npy"), str(root / "held.npy")]
     c.update(microbatches=count, trace_routes=capture, donate=True)

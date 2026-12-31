@@ -68,6 +68,8 @@ class QueryTests(unittest.TestCase):
     def test_documented_functions_report_all_repeated_call_sites(self):
         result = symbol("train_seed", 10)
         calls = next(
-            entry for entry in result["callers"] if entry["name"] == "rill.compare"
+            entry
+            for entry in result["callers"]
+            if entry["name"] == "hemax_train.compare"
         )
         self.assertEqual(len(set(calls["sites"])), 4)

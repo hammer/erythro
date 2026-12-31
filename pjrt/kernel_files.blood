@@ -5,7 +5,7 @@ pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { s
     if allowed { return }
     for b in bindings {
         if b.ffi is .Some(f) {
-            std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use Rill or hemax native with --allow-ffi")
+            std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use hemax with --allow-ffi")
             fail PjrtError.InvalidTrial
         }
     }

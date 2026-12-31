@@ -6,6 +6,9 @@ Package {
         Dep { name: "hemax_core" },
         Dep { name: "hemax_pjrt", allow_ffi: true },
         Dep { name: "hemax_model" },
+        Dep { name: "hemax_tokenizer" },
+        Dep { name: "hemax_corpus" },
+        Dep { name: "hemax_train", allow_ffi: true },
     ]
     ffi: Ffi { symbols: ["@indirect"] }
 }

@@ -17,7 +17,7 @@ def invoke(program, feed):
 
 
 def check(plugin, owners, clip, shard_head=False):
-    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/deepseek-tiny.json").read_text())
     cfg = recipe["training"] | {"microbatches": 2}
     cfg["optimizer"].update(clip=clip, warmup=2, steps=8, min_ratio=0.1, decay=0.03)
     param = json.dumps(cfg)

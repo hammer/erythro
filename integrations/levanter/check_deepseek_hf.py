@@ -17,13 +17,13 @@ from torch.nn import functional as F
 from transformers import DeepseekV2ForCausalLM
 
 from artifact import emit
-from check_deepseek import RILL, TINY
+from check_deepseek import HEMAX, TINY
 from direct import Executable
 
 
 def train(root, plugin, recipe, *, reject=None):
     out = subprocess.run(
-        [RILL, "train", plugin, json.dumps(recipe)],
+        [HEMAX, "train", plugin, json.dumps(recipe)],
         cwd=root,
         capture_output=True,
         text=True,

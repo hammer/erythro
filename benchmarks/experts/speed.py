@@ -46,7 +46,7 @@ def main():
         flags.append("--allow-ffi")
     cmd = "expert-bench-cuda" if args.cuda else "expert-bench"
     data = subprocess.check_output(
-        [BINARY, cmd, args.pjrt_dir, json.dumps(request), *flags]
+        [BINARY, "probe", cmd, args.pjrt_dir, json.dumps(request), *flags]
     )
     stats = json.loads(data)
     t = args.tokens // p if args.tokens % p == 0 else args.tokens

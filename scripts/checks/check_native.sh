@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise both native entry points without a Python environment or a JAX host.
+# Exercise the native entry point without a Python environment or a JAX host.
 set -euo pipefail
 
 if [[ $# != 1 || -z $1 ]]; then
@@ -21,8 +21,7 @@ blood lint
 blood test
 blood test --engine native
 blood build hemax.main --release -o hemax
-blood build rill.main --release -o rill/run
-./rill/run plan rill/examples/trace.json
+./hemax plan examples/recipes/trace.json
 if ! wait "$pjrt_pid"; then
     cat "$work/pjrt.log" >&2
     exit 1
@@ -60,15 +59,15 @@ launch training bash -euo pipefail -c '
     plugin=$2
     cache=$3
     native() { env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$cache" "$@"; }
-    native ./hemax pjrt-probe "$plugin/pjrt_cpu.so"
-    native ./hemax pjrt-derivative "$plugin/pjrt_cpu.so"
-    native ./hemax native-check "$plugin"
-    native ./hemax native "$plugin" \
+    native ./hemax probe pjrt-probe "$plugin/pjrt_cpu.so"
+    native ./hemax probe pjrt-derivative "$plugin/pjrt_cpu.so"
+    native ./hemax probe native-check "$plugin"
+    native ./hemax probe native "$plugin" \
         '\''{"compute":"fp32","donate":true,"audit":true,"model":{"variants":{"moe_experts":4,"moe_top_k":2}}}'\'' \
         '\''{"steps":4,"seeds":[31,17]}'\''
-    native ./rill/run train "$plugin" rill/examples/moe.json
-    native ./rill/run train "$plugin" rill/examples/mesh.json
-    native ./rill/run compare "$plugin" benchmarks/balance/code.json
+    native ./hemax train "$plugin" examples/recipes/moe.json
+    native ./hemax train "$plugin" examples/recipes/mesh.json
+    native ./hemax compare "$plugin" benchmarks/balance/code.json
 ' _ "$root" "$plugin" "$shared_cache"
 
 # Repeat an interrupted training trajectory with a fresh cold and warm cache.
@@ -77,7 +76,7 @@ launch restart bash -euo pipefail -c '
     mkdir -p "$dir"
     cd "$dir"
     train() {
-        env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$dir/cache" "$root/rill/run" train "$plugin" \
+        env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$dir/cache" "$root/hemax" train "$plugin" \
             '\''{"training":{"compute":"fp32"},"trial":{"steps":5,"seeds":[17]},'\''"$1"'\''}'\''
     }
     train '\''"checkpoint":"full"'\'' 2>cold.log || { cat cold.log >&2; exit 1; }

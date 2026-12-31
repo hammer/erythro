@@ -109,8 +109,9 @@ def benchmark(args, tmp):
             mode,
             "scatter" if args.scatter else "bincount",
         ],
-        "rill": [
-            args.rill,
+        "hemax": [
+            args.hemax,
+            "probe",
             "balance-probe-cuda" if args.cuda else "balance-probe",
             args.pjrt_dir,
             path,
@@ -165,7 +166,7 @@ if __name__ == "__main__":
         help="PithTrain Git checkout or a copy of pinned load_balance.py",
     )
     parser.add_argument("--pjrt-dir", required=True, type=Path)
-    parser.add_argument("--rill", type=Path, default=HERE.parents[1] / "rill" / "run")
+    parser.add_argument("--hemax", type=Path, default=HERE.parents[1] / "hemax")
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument(
         "--scatter",

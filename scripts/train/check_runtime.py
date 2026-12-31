@@ -1,4 +1,4 @@
-"""Exercise cross-process executable reuse and Rill's one-batch lookahead."""
+"""Exercise cross-process executable reuse and Hemax's one-batch lookahead."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
-HERE = ROOT / "rill"
+HEMAX = ROOT / "hemax"
 
 
 def cache_keys(result, action):
@@ -21,7 +21,7 @@ def cache_keys(result, action):
 
 
 def check(plugin):
-    settings = json.loads((HERE / "examples/mesh.json").read_text())
+    settings = json.loads((ROOT / "examples/recipes/mesh.json").read_text())
     settings["training"]["axes"][0]["size"] = 2
     settings["trial"]["steps"] = 6
     settings["validate_every"] = 3
@@ -33,7 +33,7 @@ def check(plugin):
 
         def trial(**options):
             return subprocess.run(
-                [HERE / "run", "train", plugin, json.dumps(settings | options)],
+                [HEMAX, "train", plugin, json.dumps(settings | options)],
                 env=env,
                 cwd=work,
                 capture_output=True,
@@ -62,7 +62,7 @@ def check(plugin):
         settings["training"]["axes"] = []
         single = trial()
         single.check_returncode()
-        # Rill prepares the update first. Only its device group changes.
+        # Hemax prepares the update first. Only its device group changes.
         # The unsharded scorer still executes on device zero.
         update = cache_keys(single, "stored")
         if (
@@ -80,7 +80,7 @@ def check(plugin):
             raise AssertionError(
                 f"expected rejection of truncated executable: {broken.stderr}"
             )
-        print("Rill cache, topology, prefetch and corruption checks passed")
+        print("Hemax cache, topology, prefetch and corruption checks passed")
 
 
 if __name__ == "__main__":

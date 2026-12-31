@@ -1,4 +1,4 @@
-# Sourced by the installer and Rill launcher. The runtime is optional and local
+# Sourced by the installer and Hemax launcher. The runtime is optional and local
 # to the PJRT installation. Its libraries never enter the system loader cache.
 check_cuda_path() {
     if [[ $1 =~ [[:space:]:] ]]; then

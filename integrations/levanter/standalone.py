@@ -125,7 +125,7 @@ def programs(config, spec, backend, plugin, *, workers=None):
     )
     bindings = config.get("kernels", [])
     if any(binding.get("ffi") for binding in bindings):
-        raise ValueError("use Rill with --allow-ffi for native handler libraries")
+        raise ValueError("use hemax with --allow-ffi for native handler libraries")
     if plugin:
         if linked and not bindings:
             raise ValueError(

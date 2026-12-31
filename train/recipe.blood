@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 /// Training controls the graph. Trial controls the data and initialization.
 /// An early stop keeps the full schedule and data stream for an exact restart.
@@ -107,5 +107,5 @@ pub fn inspect(t: hemax.Training, steps: u64, a: hemax.Artifact) -> Plan {
 // Output paths, save frequency and the early-stop boundary may change.
 priv fn identity(r: Recipe, graph: u64, data_fp: str, seed: u64) -> str {
     let config = std.json.encode(r.training)
-    "rill-v1/$config/$graph/$seed/${r.trial.data_seed}/${r.trial.steps}/$data_fp"
+    "hemax-v1/$config/$graph/$seed/${r.trial.data_seed}/${r.trial.steps}/$data_fp"
 }

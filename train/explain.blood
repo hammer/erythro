@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 @derive(std.Json)
 priv struct Resolution {
@@ -13,11 +13,11 @@ priv fn branches(r: Recipe) -> Map<str, str> {
         let .Some(symbol) = selected.lookup(name) else { assert false }
         active.insert(name.clone(), "hemax.$symbol")
     }
-    if !r.checkpoint.is_empty() { active.insert("save", "rill.save_state") }
-    if !r.resume.is_empty() { active.insert("restore", "rill.load_state") }
-    if !r.routes.is_empty() { active.insert("routes", "rill.dump_routes") }
+    if !r.checkpoint.is_empty() { active.insert("save", "hemax_train.save_state") }
+    if !r.resume.is_empty() { active.insert("restore", "hemax_train.load_state") }
+    if !r.routes.is_empty() { active.insert("routes", "hemax_train.dump_routes") }
     if r.check_finite { active.insert("numerics", "hemax.checked_program") }
-    if r.prefetch { active.insert("prefetch", "rill.prefetch_native_batch") }
+    if r.prefetch { active.insert("prefetch", "hemax_train.prefetch_native_batch") }
     let data_branch = if !r.trial.manifest.is_empty() || !r.trial.token_files.is_empty() || (!r.trial.files.is_empty() && r.training.model.deepseek is .Some(_)) {
         "corpus.TokenStream"
     } else if r.trial.files.is_empty() {

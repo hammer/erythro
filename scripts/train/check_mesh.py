@@ -14,7 +14,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-HERE = ROOT / "rill"
+HEMAX = ROOT / "hemax"
 
 
 def run(recipe, directory, plugin, count, cuda, mode):
@@ -23,7 +23,7 @@ def run(recipe, directory, plugin, count, cuda, mode):
     if cuda:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(count)))
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    args = [HERE / "run", "train-cuda" if cuda else "train", plugin, json.dumps(recipe)]
+    args = [HEMAX, "train-cuda" if cuda else "train", plugin, json.dumps(recipe)]
     with tempfile.TemporaryFile() as stdout:
         start = time.perf_counter()
         subprocess.run(
@@ -62,7 +62,7 @@ def sample_devices(directory, cuda):
 
 
 def measure(args, count, directory):
-    recipe = json.loads((HERE / "examples/mesh.json").read_text())
+    recipe = json.loads((ROOT / "examples/recipes/mesh.json").read_text())
     recipe["profile_memory"] = args.cuda
     training = recipe["training"]
     training["axes"] = [dict(name="data", size=count)] if count > 1 else []

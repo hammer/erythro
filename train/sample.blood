@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 // This diagnostic reads every observed array on a single CPU. Reject recipes
 // that require a different device, graph transformation or training policy.

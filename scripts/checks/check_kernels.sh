@@ -5,7 +5,7 @@ plugin=$(realpath -- "${1:?usage: check_kernels.sh PJRT_DIR [HANDLER_LIBRARY]}")
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-runner=$root/rill/run
+runner=$root/hemax
 if [[ $# == 2 ]]; then cp -- "$2" "$work/embedding.so"; fi
 
 native() {
@@ -59,7 +59,7 @@ bf16_pid=$!
 native "$runner" compare "$plugin" "$(pair "{$axes}" "$helper")" > "$work/helper" 2>"$work/helper.err" &
 helper_pid=$!
 
-native "$runner" compare "$plugin" rill/examples/kernels.json > "$work/pair"
+native "$runner" compare "$plugin" examples/recipes/kernels.json > "$work/pair"
 grep -q '"ties":2' "$work/pair"
 
 # Keep the path and JSON constant while changing just the implementation.

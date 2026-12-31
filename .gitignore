@@ -16,5 +16,4 @@ __pycache__/
 /wandb/
 /.venv-pjrt/
 /.pjrt/
-/rill/run
-/rill/out/
+/out/

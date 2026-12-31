@@ -85,7 +85,9 @@ def reference(x, ids, scales, gate, up, down, cot):
 
 
 def blood(args, q, feed):
-    graph = json.loads(subprocess.check_output([BINARY, "expert-bank", json.dumps(q)]))
+    graph = json.loads(
+        subprocess.check_output([BINARY, "emit", "expert-bank", json.dumps(q)])
+    )
     request = dict(probe=q, samples=args.samples, warmup=args.warmup)
     command = "expert-bench-cuda" if args.cuda else "expert-bench"
     options = []
@@ -93,7 +95,7 @@ def blood(args, q, feed):
         request["kernels"] = bindings(args.library)
         options.append("--allow-ffi")
     blob = subprocess.check_output(
-        [BINARY, command, args.pjrt_dir, json.dumps(request), *options],
+        [BINARY, "probe", command, args.pjrt_dir, json.dumps(request), *options],
         input=b"".join(feed[p["name"]].tobytes() for p in graph["inputs"]),
     )
     stats, data = blob.split(b"\n", 1)

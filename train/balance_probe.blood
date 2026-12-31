@@ -1,4 +1,4 @@
-namespace rill
+namespace hemax_train
 
 // Only the benchmark driver writes this request. Input and result files use
 // little-endian 32-bit words, in contiguous row-major order.

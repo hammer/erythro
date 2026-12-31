@@ -46,4 +46,9 @@ class Port:
 
 def emit(name: str, *args: str) -> bytes:
     """Trace a Blood program in a fresh process."""
-    return subprocess.check_output([BINARY, name, *args])
+    return subprocess.check_output([BINARY, "emit", name, *args])
+
+
+def probe(name: str, *args: str) -> bytes:
+    """Run a low-level Blood runtime or kernel probe in a fresh process."""
+    return subprocess.check_output([BINARY, "probe", name, *args])

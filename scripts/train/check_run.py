@@ -1,4 +1,4 @@
-"""Exercise Rill's executable, checkpoint contract and NumPy interoperability."""
+"""Exercise Hemax's executable, checkpoint contract and NumPy interoperability."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +14,7 @@ import zlib
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-HERE = ROOT / "rill"
-RILL = HERE / "run"
+RECIPES = ROOT / "examples/recipes"
 HEMAX = ROOT / "hemax"
 
 
@@ -68,9 +67,9 @@ def check_resume(work, train):
     recipe = dict(
         training=traced, trial=trial, validate_every=2, routes="full", checkpoint="end"
     )
-    resolved = invoke(work, RILL, "resolve", json.dumps(recipe))
-    plan = invoke(work, RILL, "plan", json.dumps(recipe))
-    np.testing.assert_equal(invoke(work, RILL, "plan", json.dumps(resolved)), plan)
+    resolved = invoke(work, HEMAX, "resolve", json.dumps(recipe))
+    plan = invoke(work, HEMAX, "plan", json.dumps(recipe))
+    np.testing.assert_equal(invoke(work, HEMAX, "plan", json.dumps(resolved)), plan)
     np.testing.assert_equal(plan["route_bytes_per_update"], 2 * 2 * 8 * 2 * 8)
     np.testing.assert_equal(plan["train_tokens"], 80)
     np.testing.assert_equal(plan["scored_targets_per_batch"], 14)
@@ -160,7 +159,13 @@ def check_scan(work, train, directory, cuda):
     compare = not cuda and HEMAX.is_file()
     if compare:
         native = invoke(
-            work, HEMAX, "native", directory, json.dumps(cfg), json.dumps(trial)
+            work,
+            HEMAX,
+            "probe",
+            "native",
+            directory,
+            json.dumps(cfg),
+            json.dumps(trial),
         )
         for run, ref in zip(runs, native["trials"], strict=True):
             np.testing.assert_equal(run["expert_counts"], ref["expert_counts"])
@@ -177,11 +182,11 @@ def check_scan(work, train, directory, cuda):
 
 
 def check_pairs(work, train, directory, cuda):
-    experiment = json.loads((HERE / "examples" / "compare.json").read_text())
+    experiment = json.loads((RECIPES / "compare.json").read_text())
     experiment["trial"].update(steps=5, seeds=[31, 17])
     experiment["candidate"]["optimizer"] = {"clip": 0.0}
     command = "compare-cuda" if cuda else "compare"
-    report = invoke(work, RILL, command, directory, json.dumps(experiment))
+    report = invoke(work, HEMAX, command, directory, json.dumps(experiment))
     pairs = report["pairs"]
     np.testing.assert_equal([row["candidate_first"] for row in pairs], [False, True])
     for name in ("baseline", "candidate"):
@@ -260,7 +265,7 @@ def check_finite(work, directory):
     recipe = dict(
         training=dict(compute="fp32", donate=True, model=moe), trial=dict(steps=2)
     )
-    args = [RILL, "train", directory]
+    args = [HEMAX, "train", directory]
     overflow_cases = [
         (dict(qk_mult=3.4e38), "nonfinite validation: forward"),
         (
@@ -326,7 +331,7 @@ if __name__ == "__main__":
         def make_train(subdir):
             def train(recipe, reject=False):
                 return invoke(
-                    subdir, RILL, command, directory, json.dumps(recipe), reject=reject
+                    subdir, HEMAX, command, directory, json.dumps(recipe), reject=reject
                 )
 
             return train
