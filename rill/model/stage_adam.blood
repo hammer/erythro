@@ -1,0 +1,76 @@
+namespace erythro
+
+/// Extract the master parameters from any of a stage's callable signatures.
+pub fn stage_weights(inputs: Vec<Port>) -> Vec<Port> {
+    let weights: Vec<Port> = []
+    for port in inputs {
+        if !is_parameter(port.name) { continue }
+        assert port.dtype == "f32"
+        weights.push(port.clone())
+    }
+    weights
+}
+
+priv fn stage_outputs(out: Vec<Output>, owners: u64, donate: bool) -> Artifact needs { Trace } {
+    assert owners is 1 | 2
+    let p = freeze(out)
+    p.donate = donate
+    if owners == 1 { return p.lower() }
+    p.partition(expert_mesh(p, owners))
+}
+
+/// Initialize device-resident FP32 gradient accumulators without host transfers.
+pub fn stage_zero(weights: Vec<Port>, owners: u64) -> Artifact needs { Trace } {
+    let out: Vec<Output> = []
+    let zero = scalar(0.0)
+    for port in weights { out.push(zero.expand(port.shape, []).named("sum/${port.name}")) }
+    stage_outputs(out, owners, false)
+}
+
+/// Donate the running sum. The microbatch gradient is read once.
+pub fn stage_add(weights: Vec<Port>, owners: u64) -> Artifact needs { Trace } {
+    let out: Vec<Output> = []
+    for port in weights {
+        let g = input("grad/${port.name}", port.shape, .F32)
+        let key = "sum/${port.name}"
+        let acc = input(key, port.shape, .F32)
+        out.push(acc.add(g).named(key))
+    }
+    stage_outputs(out, owners, true)
+}
+
+priv fn stage_mean(port: Port, count: u64) -> Tensor needs { Trace } {
+    assert count > 0
+    let sum = input("sum/${port.name}", port.shape, .F32)
+    if count == 1 { return sum }
+    sum.div(sum.fill(count.to_f32()))
+}
+
+/// One replicated scalar per stage. Sharded expert rows contribute once,
+/// and replicated parameters also contribute once. Sum stages before sqrt.
+pub fn stage_squared(weights: Vec<Port>, owners: u64, count: u64) -> Artifact needs { Trace } {
+    let total = scalar(0.0)
+    for port in weights {
+        let g = stage_mean(port, count)
+        total = total.add(g.mul(g).total())
+    }
+    stage_outputs([total.named("squared")], owners, false)
+}
+
+/// Update the stage with the global norm and zero-based completed step count.
+/// The caller advances that shared counter once after all stages finish.
+pub fn stage_adam(weights: Vec<Port>, owners: u64, count: u64, a: Adam) -> Artifact needs { Trace } {
+    assert a.hyperball is .None
+    let index = input("step", [], .F32)
+    let norm = input("grad_norm", [], .F32)
+    let f = adam_factors(a, index, index.shift(1.0))
+    let keep = norm.lt(scalar(a.clip))
+    let out: Vec<Output> = []
+    for port in weights {
+        let g = stage_mean(port, count)
+        let param = input(port.name, port.shape, .F32)
+        let decay = !port.name.ends_with("norm.weight")
+        update_adam(mut out, a, f, param, port.name, g, norm, keep, decay)
+    }
+    stage_outputs(out, owners, true)
+}

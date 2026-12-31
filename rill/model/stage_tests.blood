@@ -41,3 +41,27 @@ test "terminal score and route-only forward avoid vocabulary-size diagnostics" {
     assert outputs.lookup("model.layers.1.mlp.gates") == .Some([2, 4, 6])
     assert outputs.lookup("model.layers.1.mlp.routes") == .Some([2, 4, 6])
 }
+
+test "stage accumulation donates only the sums and Adam donates only model and moment buffers" {
+    let c = tiny_deepseek()
+    let stage = Stage { first: 1, last: 2, mode: "backward", expert_parallel: 2 }
+    let backward = provide { Trace.Local } { stage.compile(c) }
+    let weights = stage_weights(backward.inputs)
+    let zero = provide { Trace.Local } { stage_zero(weights, 2) }
+    assert zero.inputs.is_empty()
+    assert zero.outputs.len() == weights.len()
+    let add = provide { Trace.Local } { stage_add(weights, 2) }
+    assert add.inputs.len() == 2 * weights.len()
+    assert add.outputs.len() == weights.len()
+    assert add.mlir.contains("tf.aliasing_output")
+    let adam = provide { Trace.Local } { stage_adam(weights, 2, 3, c.optimizer) }
+    assert adam.outputs.len() == 3 * weights.len()
+    assert adam.inputs.len() == 2 + 4 * weights.len()
+    let state = port_shapes(adam.outputs)
+    assert state.lookup("step") is .None
+    assert state.lookup("grad_norm") is .None
+    for port in adam.outputs {
+        if port.name.contains(".mlp.experts.") { assert port.axes == ["expert", "", ""] }
+        assert !port.name.starts_with("sum/")
+    }
+}

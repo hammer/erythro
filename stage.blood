@@ -8,5 +8,22 @@ priv fn stage_main() needs { Trace, std.sys.Env, std.sys.Stdio } fails { Usage, 
         std.sys.Stdio.eprintln(reason)
         fail Usage.InvalidTraining
     }
-    std.sys.Stdio.write_out(std.json.encode(stage.compile(config)))?
+    let command = std.sys.Env.arg(3) ?? "model"
+    if command == "model" {
+        std.sys.Stdio.write_out(std.json.encode(stage.compile(config)))?
+        return
+    }
+    let weights = provide { Trace.Local } { stage_weights(stage.program(config).ports().0) }
+    let owners = stage.expert_parallel
+    let graph = match command {
+        "zero" => stage_zero(weights, owners)
+        "add" => stage_add(weights, owners)
+        "squared" => stage_squared(weights, owners, config.microbatches)
+        "adam" => {
+            if config.optimizer.hyperball is .Some(_) { fail Usage.InvalidTraining }
+            stage_adam(weights, owners, config.microbatches, config.optimizer)
+        }
+        _ => fail Usage.UnknownProgram
+    }
+    std.sys.Stdio.write_out(std.json.encode(graph))?
 }

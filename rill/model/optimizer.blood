@@ -51,6 +51,31 @@ priv fn global_gradient_norm(grads: Vec<Tensor>) -> Tensor needs { Trace } {
     total.sqrt()
 }
 
+@derive(Copy)
+priv struct AdamFactors { rate: Tensor, bc1: Tensor, bc2: Tensor }
+
+priv fn adam_factors(a: Adam, index: Tensor, step: Tensor) -> AdamFactors needs { Trace } {
+    let rate = a.rate(index)
+    let bc1 = scalar(1.0).sub(scalar(a.b1.to_f32()).pow(step))
+    let bc2 = scalar(1.0).sub(scalar(a.b2.to_f32()).pow(step))
+    AdamFactors { rate, bc1, bc2 }
+}
+
+priv fn update_adam(mut out: Vec<Output>, a: Adam, f: AdamFactors, param: Tensor, name: str, gradient: Tensor, norm: Tensor, keep: Tensor, decay: bool) needs { Trace } {
+    let g = gradient
+    let shape = param.shape()
+    if a.clip > 0.0 {
+        let clipped = g.div(norm.expand(shape, [])).scale(a.clip)
+        g = keep.expand(shape, []).choose(g, clipped)
+    }
+    let d = adam_direction(a, name, g, f.bc1, f.bc2)
+    let update = d.update
+    if decay { update = update.add(param.scale(a.decay)) }
+    out.push(param.sub(update.mul(f.rate.expand(shape, []))).named(name))
+    out.push(d.first.named("mu/$name"))
+    out.push(d.second.named("nu/$name"))
+}
+
 priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     assert a.b1 >= 0.0 && a.b1 < 1.0 && a.b2 >= 0.0 && a.b2 < 1.0
     assert a.eps > 0.0 && a.decay >= 0.0 && a.clip >= 0.0
@@ -59,14 +84,12 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     }
     let index = input("step", [], .F32)
     let step = index.shift(1.0)
-    let rate = a.rate(index)
-    let bc1 = scalar(1.0).sub(scalar(a.b1.to_f32()).pow(step))
-    let bc2 = scalar(1.0).sub(scalar(a.b2.to_f32()).pow(step))
+    let factors = adam_factors(a, index, step)
     let out: Vec<Output> = [step.named("step")]
     let norm = if a.clip > 0.0 { global_gradient_norm(run.grads) } else { scalar(0.0) }
     let keep = norm.lt(scalar(a.clip))
     if run.model.bank.recipe is .Vanilla(_) {
-        out.push(rate.named("lr"))
+        out.push(factors.rate.named("lr"))
         if a.clip > 0.0 { out.push(norm.named("grad_norm")) }
     }
     for i in 0..run.grads.len() {
@@ -78,17 +101,8 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
             }
         }
         let param = run.model.bank.values[i]
-        let shape = param.shape()
-        if a.clip > 0.0 {
-            let clipped = g.div(norm.expand(shape, [])).scale(a.clip)
-            g = keep.expand(shape, []).choose(g, clipped)
-        }
-        let d = adam_direction(a, name, g, bc1, bc2)
-        let update = d.update
-        if !name.ends_with("norm.weight") || run.model.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
-        out.push(param.sub(update.mul(rate.expand(shape, []))).named(name))
-        out.push(d.first.named("mu/$name"))
-        out.push(d.second.named("nu/$name"))
+        let decay = !name.ends_with("norm.weight") || run.model.bank.recipe is .Llama
+        update_adam(mut out, a, factors, param, name, g, norm, keep, decay)
     }
     out
 }
