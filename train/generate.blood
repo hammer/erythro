@@ -14,6 +14,7 @@ priv struct GenerateRequest {
     seed: u64 = 0
     add_bos: bool = false
     hf_default: bool = false
+    kv_cache: bool = true
 }
 
 @derive(std.Json)
@@ -24,6 +25,7 @@ priv struct GenerateReport {
     prompt_ids: Vec<u32>
     generated_ids: Vec<u32>
     stopped_on_eos: bool
+    kv_cache: bool
     compile_ns: u64
     generate_ns: u64
 }
@@ -80,6 +82,10 @@ priv fn parse_generate_args(args: [str]) -> GenerateRequest needs { std.sys.Stdi
             }
             "--hf-default" => {
                 req.hf_default = true
+                i += 1u64
+            }
+            "--no-kv-cache" => {
+                req.kv_cache = false
                 i += 1u64
             }
             _ => {
@@ -248,7 +254,130 @@ priv fn generate(p: hemax.Pjrt, req: GenerateRequest) -> GenerateReport needs { 
         }
     }
 
+    let use_cache = req.kv_cache && training.supports_kv_cache()
     let compile_start = std.sys.Clock.now()
+    let context = prompt_ids.clone()
+    let generated_ids: Vec<u32> = []
+    let eos = tok.eos_id()
+    let stopped_on_eos = false
+    let rng = std.rand.seeded(req.seed)
+
+    if use_cache {
+        let start = if context.len() > ctx_len { context.len() - ctx_len } else { 0u64 }
+        let active = context.len() - start
+        let prefill_art = provide { hemax.Trace.Local } { training.inference_prefill(active) }
+        let prefill_prog = p.prepare(prefill_art)?
+        let decode_prog: Option<hemax.PjrtProgram> = if req.max_tokens > 1u64 && active < ctx_len {
+            let dec_art = provide { hemax.Trace.Local } { training.inference_decode_step() }
+            .Some(p.prepare(dec_art)?)
+        } else {
+            .None
+        }
+        let compile_ns = std.sys.Clock.now() - compile_start
+
+        let weights_state = if !req.weights.is_empty() {
+            let sw = hemax.open_weights(req.weights, prefill_prog.inputs)?
+            initialize_weights(sw, p, prefill_prog)?
+        } else {
+            load_checkpoint_weights(req.checkpoint, p, prefill_prog, training.model.layers)?
+        }
+
+        let gen_start = std.sys.Clock.now()
+        let overflow_prog: Option<hemax.PjrtProgram> = .None
+        let cache_state: Map<str, u64> = Map.new()
+        let cache_pos = active
+
+        if req.max_tokens > 0u64 {
+            let prefill_tokens = Vec.with_capacity<i32>(active)
+            for j in 0u64..active { prefill_tokens.push(context[start + j].to_i32()) }
+            let prefill_feed = weights_state.clone()
+            prefill_feed.insert("tokens", p.put_i32([1u64, active], prefill_tokens)?)
+            let prefill_out = p.execute(prefill_prog, prefill_feed)?
+            let first_logits = p.read_f32(hemax.get_buffer(prefill_out, "logits")?, [1u64, 1u64, vocab])?
+            for port in prefill_prog.outputs {
+                if port.name.starts_with("cache.") {
+                    cache_state.insert(port.name.clone(), hemax.get_buffer(prefill_out, port.name)?)
+                }
+            }
+            let live = weights_state.clone()
+            for key in cache_state.keys_view() { live.insert(key.clone(), hemax.get_buffer(cache_state, key)?) }
+            p.keep(live)?
+
+            let next_id = sample_next_token(first_logits, req.temperature, req.top_k, mut rng)?
+            generated_ids.push(next_id)
+            context.push(next_id)
+            if eos == .Some(next_id) {
+                stopped_on_eos = true
+            }
+
+            let step = 1u64
+            while step < req.max_tokens && !stopped_on_eos {
+                if cache_pos < ctx_len {
+                    let .Some(dec) = decode_prog else { fail hemax.PjrtError.InvalidTrial }
+                    let feed = weights_state.clone()
+                    for key in cache_state.keys_view() { feed.insert(key.clone(), hemax.get_buffer(cache_state, key)?) }
+                    feed.insert("tokens", p.put_i32([1u64, 1u64], [context[context.len() - 1u64].to_i32()])?)
+                    feed.insert("pos", p.put_i32([], [cache_pos.to_i32()])?)
+                    let result = p.execute(dec, feed)?
+                    let step_logits = p.read_f32(hemax.get_buffer(result, "logits")?, [1u64, 1u64, vocab])?
+                    let next_cache: Map<str, u64> = Map.new()
+                    for key in cache_state.keys_view() {
+                        next_cache.insert(key.clone(), hemax.get_buffer(result, key)?)
+                    }
+                    cache_state = move next_cache
+                    let keep_map = weights_state.clone()
+                    for key in cache_state.keys_view() { keep_map.insert(key.clone(), hemax.get_buffer(cache_state, key)?) }
+                    p.keep(keep_map)?
+                    cache_pos += 1u64
+
+                    let tok_id = sample_next_token(step_logits, req.temperature, req.top_k, mut rng)?
+                    generated_ids.push(tok_id)
+                    context.push(tok_id)
+                    if eos == .Some(tok_id) { stopped_on_eos = true }
+                } else {
+                    if overflow_prog is .None {
+                        p.keep(weights_state)?
+                        cache_state = Map.new()
+                        let art = provide { hemax.Trace.Local } { training.inference_logits() }
+                        overflow_prog = .Some(p.prepare(art)?)
+                    }
+                    let .Some(prog) = overflow_prog else { fail hemax.PjrtError.InvalidTrial }
+                    let win_start = context.len() - ctx_len
+                    let input_buf = Vec.with_capacity<i32>(ctx_len)
+                    for j in 0u64..ctx_len { input_buf.push(context[win_start + j].to_i32()) }
+                    let feed = weights_state.clone()
+                    feed.insert("tokens", p.put_i32([1u64, ctx_len], input_buf)?)
+                    let result = p.execute(prog, feed)?
+                    let all_logits = p.read_f32(hemax.get_buffer(result, "logits")?, [1u64, ctx_len, vocab])?
+                    p.keep(weights_state)?
+                    let pos_idx = ctx_len - 1u64
+                    let step_logits = all_logits[(pos_idx * vocab)..((pos_idx + 1u64) * vocab)]
+                    let tok_id = sample_next_token(step_logits, req.temperature, req.top_k, mut rng)?
+                    generated_ids.push(tok_id)
+                    context.push(tok_id)
+                    if eos == .Some(tok_id) { stopped_on_eos = true }
+                }
+                step += 1u64
+            }
+        }
+        p.keep(Map.new())?
+        let generate_ns = std.sys.Clock.now() - gen_start
+
+        let completion = tok.decode(generated_ids, true)
+        let text = tok.decode(context, true)
+        return GenerateReport {
+            prompt: req.prompt.clone(),
+            completion,
+            text,
+            prompt_ids,
+            generated_ids,
+            stopped_on_eos,
+            kv_cache: true,
+            compile_ns,
+            generate_ns,
+        }
+    }
+
     let artifact = provide { hemax.Trace.Local } { training.inference_logits() }
     let prog = p.prepare(artifact)?
     let compile_ns = std.sys.Clock.now() - compile_start
@@ -261,11 +390,6 @@ priv fn generate(p: hemax.Pjrt, req: GenerateRequest) -> GenerateReport needs { 
     }
 
     let gen_start = std.sys.Clock.now()
-    let context = prompt_ids.clone()
-    let generated_ids: Vec<u32> = []
-    let eos = tok.eos_id()
-    let stopped_on_eos = false
-    let rng = std.rand.seeded(req.seed)
     let input_buf = Vec.filled<i32>(ctx_len, 0i32)
 
     for _ in 0u64..req.max_tokens {
@@ -302,6 +426,7 @@ priv fn generate(p: hemax.Pjrt, req: GenerateRequest) -> GenerateReport needs { 
         prompt_ids,
         generated_ids,
         stopped_on_eos,
+        kv_cache: false,
         compile_ns,
         generate_ns,
     }

@@ -1,27 +1,44 @@
 namespace hemax
 
+priv const FFI_LEAK_ITERATIONS: u64 = 16
+
+priv fn check_flat_peak(p: Pjrt, platform: str, baseline: Option<u64>, step: u64) -> Option<u64> needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    if platform != "cuda" { return baseline }
+    let peak = p.peak_bytes(1)?[0]
+    if step == 2 { return .Some(peak) }
+    if baseline is .Some(limit) { assert peak <= limit }
+    baseline
+}
+
 // The gate uses a typed handler, aliased column-major inputs and a two-output
 // pullback. The all-ones fixture has exact binary fractions on CPU and CUDA.
+// Repeat executions to assert zero leaked PJRT buffer handles and flat GPU peak memory.
 priv fn native_ffi(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for name in ["hemax_gate", "hemax_gate_vjp", "hemax_norm2", "hemax_norm2_vjp"] {
         p.register_ffi(library, name, name)?
     }
     for remat in [false, true] {
         let program = provide { Trace.Local } { p.prepare(ffi_probe(remat).lower())? }
-        let feed: Map<str, u64> = Map.new()
-        feed.insert("x", p.put_f32([7, 5], Vec.filled<f32>(35, 1.0))?)
-        feed.insert("weight", p.put_f32([5], Vec.filled<f32>(5, 1.0))?)
-        feed.insert("mask", p.put_i32([7], Vec.filled<i32>(7, 2))?)
-        feed.insert("cot", p.put_f32([], [1.0])?)
-        let result = p.execute(program, feed)?
-        assert p.read_f32(get_buffer(result, "loss")?, [])? == [57.4560546875]
-        assert p.read_f32(get_buffer(result, "output")?, [7, 5])? == Vec.filled<f32>(35, 1.28125)
-        assert p.read_f32(get_buffer(result, "dx")?, [7, 5])? == Vec.filled<f32>(35, 5.4453125)
-        assert p.read_f32(get_buffer(result, "dweight")?, [5])? == Vec.filled<f32>(5, 10.08984375)
-        p.keep(Map.new())?
+        let peak_limit: Option<u64> = .None
+        for step in 0..FFI_LEAK_ITERATIONS {
+            let feed: Map<str, u64> = Map.new()
+            feed.insert("x", p.put_f32([7, 5], Vec.filled<f32>(35, 1.0))?)
+            feed.insert("weight", p.put_f32([5], Vec.filled<f32>(5, 1.0))?)
+            feed.insert("mask", p.put_i32([7], Vec.filled<i32>(7, 2))?)
+            feed.insert("cot", p.put_f32([], [1.0])?)
+            let result = p.execute(program, feed)?
+            assert p.read_f32(get_buffer(result, "loss")?, [])? == [57.4560546875]
+            assert p.read_f32(get_buffer(result, "output")?, [7, 5])? == Vec.filled<f32>(35, 1.28125)
+            assert p.read_f32(get_buffer(result, "dx")?, [7, 5])? == Vec.filled<f32>(35, 5.4453125)
+            assert p.read_f32(get_buffer(result, "dweight")?, [5])? == Vec.filled<f32>(5, 10.08984375)
+            p.keep(Map.new())?
+            assert p.live_buffers() == 0
+            peak_limit = check_flat_peak(p, platform, peak_limit, step)?
+        }
     }
     linked_gate(p, library, platform)?
-    std.sys.Stdio.write_out(r#"{"ffi":true,"remat":true,"linked_gate":true}"#)?
+    assert p.live_buffers() == 0
+    std.sys.Stdio.write_out(r#"{"ffi":true,"remat":true,"linked_gate":true,"iterations":16,"live_buffers":0}"#)?
 }
 
 // Nonuniform columns and mixed masks detect accidental row-major execution.
@@ -53,13 +70,18 @@ priv fn linked_gate(p: Pjrt, library: str, platform: str) needs { std.Unsafe, st
         KernelBinding { symbol: "gate_vjp", ffi: .Some(pull) }
     ])?
     let program = p.prepare_linked(linked)?
-    let feed: Map<str, u64> = Map.new()
-    feed.insert("x", p.put_f32([3, 2], [1.0, 2.0, 3.0, 4.0, -2.0, 1.0])?)
-    feed.insert("weight", p.put_f32([2], [1.0, 0.5])?)
-    feed.insert("mask", p.put_i32([3], [2, 0, 2])?)
-    let out = p.execute(program, feed)?
-    assert p.read_f32(get_buffer(out, "output")?, [3, 2])? == [0.75, 1.5, 0.0, 0.0, 0.0, 0.375]
-    assert p.read_f32(get_buffer(out, "dx")?, [3, 2])? == [1.5, 1.5, 0.0, 0.0, 0.0, 0.75]
-    assert p.read_f32(get_buffer(out, "dweight")?, [2])? == [0.75, 3.75]
-    p.keep(Map.new())?
+    let peak_limit: Option<u64> = .None
+    for step in 0..FFI_LEAK_ITERATIONS {
+        let feed: Map<str, u64> = Map.new()
+        feed.insert("x", p.put_f32([3, 2], [1.0, 2.0, 3.0, 4.0, -2.0, 1.0])?)
+        feed.insert("weight", p.put_f32([2], [1.0, 0.5])?)
+        feed.insert("mask", p.put_i32([3], [2, 0, 2])?)
+        let out = p.execute(program, feed)?
+        assert p.read_f32(get_buffer(out, "output")?, [3, 2])? == [0.75, 1.5, 0.0, 0.0, 0.0, 0.375]
+        assert p.read_f32(get_buffer(out, "dx")?, [3, 2])? == [1.5, 1.5, 0.0, 0.0, 0.0, 0.75]
+        assert p.read_f32(get_buffer(out, "dweight")?, [2])? == [0.75, 3.75]
+        p.keep(Map.new())?
+        assert p.live_buffers() == 0
+        peak_limit = check_flat_peak(p, platform, peak_limit, step)?
+    }
 }

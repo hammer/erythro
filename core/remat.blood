@@ -86,6 +86,7 @@ priv fn rewire(op: Primitive, f: Tensor -> Tensor from { f }) -> Primitive {
         .Constraint(x, names) => .Constraint(f(x), names.clone())
         .Reverse(x, axis) => .Reverse(f(x), axis)
         .Slice(x, axis, a, b, c) => .Slice(f(x), axis, a, b, c)
+        .DynamicUpdateSlice(x, u, index, axis) => .DynamicUpdateSlice(f(x), f(u), f(index), axis)
         .Pad(x, axis, a, b, c) => .Pad(f(x), axis, a, b, c)
         .Concat(x, y, axis) => .Concat(f(x), f(y), axis)
         .Take(x, ids, axis) => .Take(f(x), f(ids), axis)

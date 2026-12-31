@@ -1,11 +1,136 @@
 namespace hemax
 
+priv fn argmax_f32(values: [f32]) -> i32 {
+    let best = 0u64
+    for i in 1..values.len() {
+        if values[i] > values[best] { best = i }
+    }
+    best.to_i32()
+}
+
+priv fn check_kv_cache_case(p: Pjrt, c: Training, prompt: [i32], decode_steps: u64) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    assert c.supports_kv_cache()
+    let max_len = c.model.length
+    let vocab = c.model.vocab
+    let layers = if c.model.deepseek is .Some(_) { c.model.layers } else { 0u64 }
+    let full_prog = provide { Trace.Local } { p.prepare(c.inference_logits())? }
+    let prefill_prog = provide { Trace.Local } { p.prepare(c.inference_prefill(prompt.len()))? }
+    let decode_prog = provide { Trace.Local } { p.prepare(c.inference_decode_step())? }
+
+    let weights: Map<str, u64> = Map.new()
+    for port in prefill_prog.inputs {
+        if port.name == "tokens" { continue }
+        weights.insert(port.name.clone(), p.put_f32(port.shape, native_parameter(port, 41, false, layers))?)
+    }
+
+    let history: Vec<i32> = [tok for tok in prompt]
+    let prefill_feed = weights.clone()
+    prefill_feed.insert("tokens", p.put_i32([1, prompt.len()], prompt)?)
+    let prefill_out = p.execute(prefill_prog, prefill_feed)?
+    let cache_logits = p.read_f32(get_buffer(prefill_out, "logits")?, [1, 1, vocab])?
+    let cache: Map<str, u64> = Map.new()
+    for port in prefill_prog.outputs {
+        if port.name.starts_with("cache.") {
+            cache.insert(port.name.clone(), get_buffer(prefill_out, port.name)?)
+        }
+    }
+    let live = weights.clone()
+    for key in cache.keys_view() { live.insert(key.clone(), get_buffer(cache, key)?) }
+    p.keep(live)?
+    let steady = p.live_buffers()
+    assert steady == weights.len() + 2 * c.model.layers
+
+    for step in 0..(decode_steps + 1) {
+        let padded = Vec.filled<i32>(max_len, 0)
+        for j in 0..history.len() { padded[j] = history[j] }
+        let full_feed = weights.clone()
+        full_feed.insert("tokens", p.put_i32([1, max_len], padded)?)
+        let full_out = p.execute(full_prog, full_feed)?
+        let all_logits = p.read_f32(get_buffer(full_out, "logits")?, [1, max_len, vocab])?
+        let keep_now = weights.clone()
+        for key in cache.keys_view() { keep_now.insert(key.clone(), get_buffer(cache, key)?) }
+        p.keep(keep_now)?
+        assert p.live_buffers() == steady
+
+        let pos = history.len() - 1
+        let expected = all_logits[(pos * vocab)..((pos + 1) * vocab)]
+        assert argmax_f32(cache_logits) == argmax_f32(expected)
+        for j in 0..vocab {
+            let diff = std.f32.abs(cache_logits[j] - expected[j])
+            assert diff <= 1.0e-4f32
+        }
+        let next_tok = argmax_f32(cache_logits)
+        history.push(next_tok)
+        if step == decode_steps { break }
+
+        let dec_feed = weights.clone()
+        for key in cache.keys_view() { dec_feed.insert(key.clone(), get_buffer(cache, key)?) }
+        dec_feed.insert("tokens", p.put_i32([1, 1], [next_tok])?)
+        dec_feed.insert("pos", p.put_i32([], [(history.len() - 1).to_i32()])?)
+        let dec_out = p.execute(decode_prog, dec_feed)?
+        cache_logits = p.read_f32(get_buffer(dec_out, "logits")?, [1, 1, vocab])?
+        let next_cache: Map<str, u64> = Map.new()
+        for key in cache.keys_view() {
+            next_cache.insert(key.clone(), get_buffer(dec_out, key)?)
+        }
+        cache = move next_cache
+        let keep_after = weights.clone()
+        for key in cache.keys_view() { keep_after.insert(key.clone(), get_buffer(cache, key)?) }
+        p.keep(keep_after)?
+        assert p.live_buffers() == steady
+    }
+    p.keep(Map.new())?
+    assert p.live_buffers() == 0
+}
+
+priv fn check_kv_cache(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let prompt: Vec<i32> = [3, 11, 7]
+    // Standard GQA Llama.
+    let gqa = Training { compute: "fp32", model: Llama { batch: 1, length: 8, vocab: 32, width: 16, hidden: 24, layers: 2, heads: 4, kv_heads: 2 } }
+    check_kv_cache_case(p, gqa, prompt, 4)?
+    // Sliding window, local/global alternation, local_kv_heads, half-RoPE, QK-norm, output gate, XSA, layer scale, AttnRes.
+    let hybrid = Training {
+        compute: "fp32",
+        model: Llama {
+            batch: 1, length: 8, vocab: 32, width: 16, hidden: 24, layers: 4, heads: 4, kv_heads: 2,
+            variants: Variants {
+                sliding_window: 3, global_every: 2, local_kv_heads: 1,
+                rope_global_layers: false, rope_full_head: false,
+                qk_norm: true, attn_output_gate: true, attn_xsa: true,
+                layer_scale: true, attn_res_blocks: 2,
+            },
+        },
+    }
+    check_kv_cache_case(p, hybrid, prompt, 4)?
+    // DeepSeek MLA + MoE.
+    let deepseek = Training {
+        compute: "fp32",
+        z_loss: 0.0,
+        model: Llama {
+            batch: 1, length: 8, vocab: 32, width: 16, hidden: 12, layers: 2, heads: 2, kv_heads: 2,
+            variants: Variants {
+                mla_latent: 8, qk_norm: false,
+                moe_experts: 4, moe_top_k: 2, moe_dense_layers: 1, moe_shared_hidden: 8,
+            },
+            deepseek: .Some(DeepSeek { dense_hidden: 16, qk_nope: 4, qk_rope: 4, value: 4 }),
+        },
+    }
+    check_kv_cache_case(p, deepseek, prompt, 4)?
+}
+
 priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     check_linked_product(p)?
+    assert p.live_buffers() == 0
     check_linked_training(p)?
+    assert p.live_buffers() == 0
     check_expert_tiles(p, false)?
+    assert p.live_buffers() == 0
     check_expert_tiles(p, true)?
-    // Reuse a single compiled graph, including after a rejected feed.
+    assert p.live_buffers() == 0
+    check_kv_cache(p)?
+    assert p.live_buffers() == 0
+    // Reuse a single compiled graph, including after a rejected feed, and verify
+    // zero leaked handles across repeated donated and non-donated executions.
     provide { Trace.Local } {
         let x = input("x", [3], .F32)
         let graph = freeze([x.mul(x).named("x")])
@@ -33,9 +158,23 @@ priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sy
         let ints = p.put_i32([2, 2], [-1, 0, 2, 3])?
         assert p.read_i32(ints, [2, 2])? == [-1, 0, 2, 3]
         p.keep(Map.new())?
+        assert p.live_buffers() == 0
         let replacement = p.put_i32([2, 2], [1, 0, -2, 3])?
         assert p.matches_buffer(replacement, "i32", [2, 2])
         assert !p.matches_buffer(ints, "i32", [2, 2])
+        // Repeated donated loop must maintain flat live buffer count.
+        let carry: Map<str, u64> = Map.new()
+        carry.insert("x", p.put_f32([3], [1.0, -1.0, 0.5])?)
+        p.keep(carry)?
+        assert p.live_buffers() == 1
+        for _ in 0..16 {
+            let out = p.execute(square, carry)?
+            carry = move out
+            p.keep(carry)?
+            assert p.live_buffers() == 1
+        }
+        p.keep(Map.new())?
+        assert p.live_buffers() == 0
     }
     // At x=0 the loss is 9 and the Hessian applied to ones is 2 * 3.
     provide { Trace.Local } {
@@ -76,6 +215,8 @@ priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sy
         assert p.read_i32(get_buffer(results, "counts")?, [4])? == [2, 2, 0, 0]
         assert p.read_f32(get_buffer(results, "scale")?, [2, 2])? == [0.5, 0.5, 0.5, 0.5]
         assert p.read_f32(get_buffer(results, "single")?, [2, 1])? == [0.5, 0.5]
+        p.keep(Map.new())?
+        assert p.live_buffers() == 0
     }
     // The small terms disappear if scatter-add accumulates in BF16.
     provide { Trace.Local } {
@@ -91,6 +232,8 @@ priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sy
         feed.insert("cot", p.put_f32([1, 4, 1], [1280.0, 1.25, -1280.0, 1.25])?)
         let results = p.execute(program, feed)?
         assert p.read_f32(get_buffer(results, "grad")?, [2, 1])? == [0.0, 2.5]
+        p.keep(Map.new())?
+        assert p.live_buffers() == 0
     }
 }
 

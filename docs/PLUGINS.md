@@ -9,12 +9,15 @@ On Linux x86-64, install the [native build prerequisites](PJRT.md#build-and-run-
 ```sh
 blood build hemax.main --release -o hemax
 ./scripts/pjrt/pjrt.sh install .pjrt cpu
+./hemax doctor .pjrt --json
 ./scripts/pjrt/pjrt.sh list .pjrt
 ./scripts/pjrt/pjrt.sh run .pjrt auto train examples/recipes/moe.json
 ./scripts/pjrt/pjrt.sh run .pjrt cpu compare examples/recipes/compare.json
 ```
 
 The CPU install runs `./scripts/pjrt/build_native.sh .pjrt`. It checks the CPU archive digest and publishes `pjrt_cpu.so`. Blood loads the plugin directly. You can install any backend in an empty directory, with no C++ compilation or header download. Only developers regenerating the bindings need `./scripts/pjrt/pjrt_artifacts.sh --header .pjrt`.
+
+`hemax doctor [PJRT_DIR] [--json]` runs natively in Blood with no Python dependency and without compiling or running any graph. It inspects `cpu`, `cuda`, `rocm` and `tpu` plugins in `PJRT_DIR` (default `.pjrt`), reports PJRT ABI major/minor versions, FFI and DMA support, platforms, visible device counts and device kinds, and validates `HEMAX_PJRT_CACHE_DIR` permissions/writability and `HEMAX_PJRT_TRANSFER` mode.
 
 `list` reports plugins, visibility hints and paths. It checks device files, visibility variables and, for NVIDIA, optionally `nvidia-smi`. It does not open a PJRT client. `auto` prefers one visible accelerator backend and otherwise chooses CPU. If multiple accelerator backends look available, choose one explicitly. For scheduled jobs, name the backend so missing devices fail the job. Once selected, a backend failure stops the trial.
 

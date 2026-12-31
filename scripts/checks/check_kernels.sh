@@ -1,8 +1,37 @@
 #!/usr/bin/env bash
-# Pass an optional prebuilt example library for the typed CPU handler check.
+# Pass an optional prebuilt example library for the typed CPU handler check, or
+# --check-spills XLA_INCLUDE_DIR [TARGET...] to compile CUDA kernels with ptxas spill checks.
 set -euo pipefail
-plugin=$(realpath -- "${1:?usage: check_kernels.sh PJRT_DIR [HANDLER_LIBRARY]}")
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
+
+if [[ ${1:-} == "--check-spills" ]]; then
+    shift
+    if [[ ${1:-} == "--parse-log" ]]; then
+        exec python3 "$root/scripts/checks/check_cuda_spills.py" --check-spills "$@"
+    fi
+    include=${1:?usage: check_kernels.sh --check-spills XLA_INCLUDE_DIR [experts|embedding|ffi-gate|all] [--arch sm_90]}
+    shift
+    args=(--check-spills --include "$include")
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --arch|--nvcc|--extra-flag|--output|--source)
+                args+=("$1" "${2:?missing value for $1}")
+                shift 2
+                ;;
+            --json)
+                args+=("$1")
+                shift
+                ;;
+            *)
+                args+=(--target "$1")
+                shift
+                ;;
+        esac
+    done
+    exec python3 "$root/scripts/checks/check_cuda_spills.py" "${args[@]}"
+fi
+
+plugin=$(realpath -- "${1:?usage: check_kernels.sh PJRT_DIR [HANDLER_LIBRARY] or check_kernels.sh --check-spills XLA_INCLUDE_DIR [TARGET...]}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 runner=$root/hemax

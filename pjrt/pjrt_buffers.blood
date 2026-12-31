@@ -90,6 +90,11 @@ pub fn Pjrt.matches_buffer(p: Pjrt, id: u64, dtype: str, shape: Vec<u64>) -> boo
     (try validate_pjrt(p.api, b.shards, shape, b.axis, dtype)) is .Ok(_)
 }
 
+/// Return the count of live device buffer handles tracked by this session.
+pub fn Pjrt.live_buffers(p: Pjrt) -> u64 {
+    p.pool.with { mut state => state.buffers.len() }
+}
+
 /// Check the entire new live set before releasing any previous buffers.
 pub fn Pjrt.keep(p: Pjrt, live: Map<str, u64>) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     p.keep_ids(live.values_view())?

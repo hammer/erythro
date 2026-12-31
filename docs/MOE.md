@@ -70,6 +70,7 @@ To include routing, attention, the loss and AdamW, time a full BF16 update in He
 After the [CUDA setup](TRAINING.md#measure-gpu-performance), set `include` to the [XLA header directory](FFI.md#register-a-kernel-through-pjrt). On H100 with CUDA 13, build the library, review it and authorize it explicitly.
 
 ```sh
+./scripts/checks/check_kernels.sh --check-spills "$include" experts
 nvcc -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 --shared -Xcompiler=-fPIC \
   -I"$include" examples/kernels/experts.cu -o .pjrt/experts.so
 CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py \

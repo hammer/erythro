@@ -1,0 +1,443 @@
+namespace hemax
+
+@derive(std.Json)
+pub struct DoctorPlugin {
+    backend: str
+    path: str
+    installed: bool
+    loadable: bool = false
+    usable: bool = false
+    abi_major: Option<i32> = .None
+    abi_minor: Option<i32> = .None
+    ffi_extension: bool = false
+    dma_mapping: bool = false
+    platform: str = ""
+    platform_version: str = ""
+    devices: u64 = 0
+    device_kinds: Vec<str> = []
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct DoctorCache {
+    configured: bool
+    path: str = ""
+    exists: bool = false
+    is_dir: bool = false
+    owner_ok: bool = false
+    private_ok: bool = false
+    writable: bool = false
+    mode_octal: str = ""
+    ok: bool = true
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct DoctorTransfer {
+    env_value: str
+    mode: str
+    ok: bool
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    ok: bool
+    pjrt_dir: str
+    pjrt_dir_exists: bool
+    pjrt_dir_is_dir: bool
+    plugins: Vec<DoctorPlugin>
+    cache: DoctorCache
+    transfer: DoctorTransfer
+    issues: Vec<str>
+}
+
+priv fn format_octal_mode(mode: u32) -> str {
+    let perm = mode & 0xfffu32
+    let d0 = (perm >> 9) & 7u32
+    let d1 = (perm >> 6) & 7u32
+    let d2 = (perm >> 3) & 7u32
+    let d3 = perm & 7u32
+    "$d0$d1$d2$d3"
+}
+
+priv fn take_api_error(api: RawApi, error: u64) -> str needs { PjrtLib, std.Unsafe } {
+    if error == 0 { return "" }
+    let d = RawErrorDestroy { error }
+    defer PjrtLib.api_error_destroy(api.api_error_destroy, mut d)
+    let msg = RawErrorMessage { error }
+    PjrtLib.api_error_message(api.api_error_message, mut msg)
+    match try pjrt_string(msg.message, msg.message_size) {
+        .Ok(text) => text
+        .Err(_) => "PJRT API call failed"
+    }
+}
+
+priv fn dl_error_text(fallback: str) -> str needs { PjrtLib, std.Unsafe } {
+    let .Some(reason) = PjrtLib.error() else { return fallback.clone() }
+    match try reason.to_str() {
+        .Ok(text) => text
+        .Err(_) => fallback.clone()
+    }
+}
+
+priv fn backend_matches_platform(backend: str, platform: str) -> bool {
+    platform == backend || (backend == "cuda" && platform == "gpu")
+}
+
+priv fn path_lstat(path: str) -> Option<(u32, u32)> needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    let cpath = std.ffi.CStr.from_str(path)?
+    let st = PjrtLib.allocate(1, STAT_ALLOCATION)
+    if st == 0 { return .None }
+    defer PjrtLib.free(st)
+    if PjrtLib.lstat(cpath, st) != 0 { return .None }
+    let mode = std.ffi.Ptr.from_raw<u32>(st + STAT_MODE).read()
+    let uid = std.ffi.Ptr.from_raw<u32>(st + STAT_UID).read()
+    .Some((mode, uid))
+}
+
+priv fn probe_dir_writable(dir: str) -> bool needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    for attempt in 0u64..8u64 {
+        let probe = "$dir/.hemax-doctor-probe-$attempt"
+        let cprobe = std.ffi.CStr.from_str(probe)?
+        let fd = PjrtLib.file_open(cprobe, CACHE_CLOEXEC | CACHE_NOFOLLOW | CACHE_CREATE | CACHE_EXCL | 1, 384)
+        if fd >= 0 {
+            let _ = PjrtLib.file_close(fd)
+            let _ = PjrtLib.unlink(cprobe)
+            return true
+        }
+        if cache_errno() != CACHE_EEXIST { return false }
+    }
+    false
+}
+
+priv fn parent_directory(path: str) -> str {
+    let dir = std.path.parent(path) catch { NotFound => "." }
+    if dir.is_empty() { "." } else { dir }
+}
+
+priv fn inspect_cache_env() -> DoctorCache needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    let raw = if PjrtLib.env(c"HEMAX_PJRT_CACHE_DIR") is .Some(v) { v.to_str()? } else { "" }
+    if raw.is_empty() {
+        return DoctorCache { configured: false, ok: true }
+    }
+    let result = DoctorCache { configured: true, path: raw.clone(), ok: false }
+    if path_lstat(raw)? is .Some((mode, uid)) {
+        result.exists = true
+        result.is_dir = (mode & 0xf000u32) == 0x4000u32
+        result.owner_ok = uid == PjrtLib.geteuid()
+        result.private_ok = (mode & 63u32) == 0u32
+        result.mode_octal = format_octal_mode(mode)
+        let owner_rwx = (mode & 0o300u32) == 0o300u32
+        if result.is_dir && owner_rwx {
+            result.writable = probe_dir_writable(raw)?
+        }
+        if !result.is_dir {
+            result.error = "must be a real directory (not a symlink or file)"
+        } else if !result.owner_ok {
+            result.error = "must be owned by the current user"
+        } else if !result.private_ok {
+            result.error = "permissions ${result.mode_octal} expose group/other access (require chmod 0700)"
+        } else if !result.writable {
+            result.error = "directory is not writable"
+        } else {
+            result.ok = true
+        }
+        return result
+    }
+    let parent = parent_directory(raw)
+    let resolved = if PjrtLib.realpath(std.ffi.CStr.from_str(parent)?, 0) is .Some(real) {
+        let addr = real.as_ptr()
+        let text = real.to_str()?
+        PjrtLib.free(addr)
+        text
+    } else {
+        parent.clone()
+    }
+    if path_lstat(resolved)? is .Some((pmode, _)) {
+        let parent_is_dir = (pmode & 0xf000u32) == 0x4000u32
+        let parent_writable = parent_is_dir && ((pmode & 0o300u32) == 0o300u32 || (pmode & 0o003u32) == 0o003u32) && probe_dir_writable(resolved)?
+        result.writable = parent_writable
+        if parent_writable {
+            result.ok = true
+        } else {
+            result.error = "directory does not exist and parent '$parent' is not writable"
+        }
+    } else {
+        result.error = "directory and parent '$parent' do not exist"
+    }
+    result
+}
+
+priv fn inspect_transfer_env() -> DoctorTransfer needs { PjrtLib, std.Unsafe } fails { std.Malformed } {
+    let raw = if PjrtLib.env(c"HEMAX_PJRT_TRANSFER") is .Some(v) { v.to_str()? } else { "" }
+    if raw.is_empty() || raw == "copy" {
+        return DoctorTransfer { env_value: raw, mode: "copy", ok: true }
+    }
+    if raw == "pinned" {
+        return DoctorTransfer { env_value: raw, mode: "pinned", ok: true }
+    }
+    DoctorTransfer {
+        env_value: raw,
+        mode: "",
+        ok: false,
+        error: "HEMAX_PJRT_TRANSFER must be pinned or copy",
+    }
+}
+
+priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    let path = "$dir/pjrt_$backend.so"
+    let entry = DoctorPlugin { backend: backend.clone(), path: path.clone(), installed: false }
+    if path_lstat(path)? is .None { return entry }
+    entry.installed = true
+
+    let cpath = std.ffi.CStr.from_str(path)?
+    // RTLD_NOLOAD | RTLD_NOW avoids re-initializing a DSO already loaded in this process.
+    let previous = PjrtLib.load(cpath, 6)
+    let lib = if previous == 0 { PjrtLib.load(cpath, 2) } else { previous }
+    if lib == 0 {
+        entry.error = dl_error_text("dlopen failed")
+        return entry
+    }
+    let sym = PjrtLib.symbol(lib, c"GetPjrtApi")
+    if sym == 0 {
+        entry.error = dl_error_text("missing GetPjrtApi symbol")
+        let _ = PjrtLib.unload(lib)
+        return entry
+    }
+    let ptr = PjrtLib.get_api(sym)
+    if ptr == 0 {
+        entry.error = "GetPjrtApi returned null"
+        let _ = PjrtLib.unload(lib)
+        return entry
+    }
+    let size = optional_slot(ptr, 0)
+    if size >= 40 {
+        entry.abi_major = .Some(std.ffi.Ptr.from_raw<i32>(ptr + 32).read())
+        entry.abi_minor = .Some(std.ffi.Ptr.from_raw<i32>(ptr + 36).read())
+        entry.ffi_extension = ffi_slot(ptr) != 0
+    }
+    let .Ok(api) = try api_table(ptr) else {
+        entry.error = "unsupported PJRT ABI version or incomplete API table"
+        let _ = PjrtLib.unload(lib)
+        return entry
+    }
+    if previous == 0 {
+        let init = RawPluginInitialize {}
+        let init_err = PjrtLib.api_plugin_initialize(api.api_plugin_initialize, mut init)
+        if init_err != 0 {
+            entry.error = take_api_error(api, init_err)
+            let _ = PjrtLib.unload(lib)
+            return entry
+        }
+    } else {
+        // Drop the extra reference acquired by RTLD_NOLOAD.
+        let _ = PjrtLib.unload(lib)
+    }
+
+    entry.loadable = true
+    entry.dma_mapping = api.api_client_dma_map != 0 && api.api_client_dma_unmap != 0
+
+    let create = RawClientCreate {}
+    let create_err = PjrtLib.api_client_create(api.api_client_create, mut create)
+    if create_err != 0 {
+        entry.error = take_api_error(api, create_err)
+        return entry
+    }
+    if create.client == 0 {
+        entry.error = "PJRT_Client_Create returned null client"
+        return entry
+    }
+    let client = create.client
+    defer {
+        let destroy = RawClientDestroy { client }
+        let derr = PjrtLib.api_client_destroy(api.api_client_destroy, mut destroy)
+        if derr != 0 { let _ = take_api_error(api, derr) }
+    }
+
+    let pname = RawClientPlatformName { client }
+    let perr = PjrtLib.api_client_platform_name(api.api_client_platform_name, mut pname)
+    if perr != 0 {
+        entry.error = take_api_error(api, perr)
+        return entry
+    }
+    if (try pjrt_string(pname.platform_name, pname.platform_name_size)) is .Ok(text) {
+        entry.platform = text
+    }
+
+    let pver = RawClientPlatformVersion { client }
+    let verr = PjrtLib.api_client_platform_version(api.api_client_platform_version, mut pver)
+    if verr == 0 {
+        if (try pjrt_string(pver.platform_version, pver.platform_version_size)) is .Ok(text) {
+            entry.platform_version = text
+        }
+    } else {
+        let _ = take_api_error(api, verr)
+    }
+
+    let devs = RawClientAddressableDevices { client }
+    let derr = PjrtLib.api_client_addressable_devices(api.api_client_addressable_devices, mut devs)
+    if derr != 0 {
+        entry.error = take_api_error(api, derr)
+        return entry
+    }
+    entry.devices = devs.num_addressable_devices
+    if devs.num_addressable_devices > 0 && devs.addressable_devices != 0 {
+        let addresses = std.ffi.Ptr.from_raw<u64>(devs.addressable_devices)
+        for i in 0..devs.num_addressable_devices {
+            let dev = addresses.read_at(i)
+            let desc = RawDeviceGetDescription { device: dev }
+            let desc_err = PjrtLib.api_device_get_description(api.api_device_get_description, mut desc)
+            if desc_err != 0 {
+                let _ = take_api_error(api, desc_err)
+                continue
+            }
+            if desc.device_description == 0 { continue }
+            let kind = RawDeviceDescriptionKind { device_description: desc.device_description }
+            let kerr = PjrtLib.api_device_description_kind(api.api_device_description_kind, mut kind)
+            if kerr != 0 {
+                let _ = take_api_error(api, kerr)
+                continue
+            }
+            if (try pjrt_string(kind.device_kind, kind.device_kind_size)) is .Ok(text) {
+                entry.device_kinds.push(text)
+            }
+        }
+    }
+
+    if !backend_matches_platform(backend, entry.platform) {
+        entry.error = "expected $backend PJRT, got ${entry.platform}"
+        return entry
+    }
+    if entry.devices == 0 {
+        entry.error = "no visible $backend devices"
+        return entry
+    }
+    entry.usable = true
+    entry
+}
+
+/// Inspect a PJRT installation directory, executable cache settings, and transfer mode
+/// without compiling or executing any graph.
+pub fn run_doctor(dir: str) -> DoctorReport needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    let issues: Vec<str> = []
+    let exists = false
+    let is_dir = false
+    if !dir.is_empty() {
+        if path_lstat(dir)? is .Some((mode, _)) {
+            exists = true
+            // Resolve symlinks when checking whether the PJRT directory itself is a directory.
+            if (mode & 0xf000u32) == 0x4000u32 {
+                is_dir = true
+            } else if PjrtLib.realpath(std.ffi.CStr.from_str(dir)?, 0) is .Some(real) {
+                let addr = real.as_ptr()
+                let resolved = real.to_str()?
+                PjrtLib.free(addr)
+                if path_lstat(resolved)? is .Some((rmode, _)) {
+                    is_dir = (rmode & 0xf000u32) == 0x4000u32
+                }
+            }
+        }
+    }
+    if !exists {
+        issues.push("PJRT directory '$dir' does not exist")
+    } else if !is_dir {
+        issues.push("PJRT path '$dir' is not a directory")
+    }
+
+    let plugins: Vec<DoctorPlugin> = []
+    let usable_count = 0u64
+    let plugin_errors = false
+    for backend in ["cpu", "cuda", "rocm", "tpu"] {
+        let entry = if is_dir {
+            inspect_plugin_entry(dir, backend)?
+        } else {
+            DoctorPlugin { backend: backend.clone(), path: "$dir/pjrt_$backend.so", installed: false }
+        }
+        if entry.usable {
+            usable_count += 1
+        } else if entry.installed {
+            if !entry.loadable {
+                plugin_errors = true
+                issues.push("$backend plugin failed to load: ${entry.error}")
+            } else if !entry.platform.is_empty() && !backend_matches_platform(backend, entry.platform) {
+                plugin_errors = true
+                issues.push("$backend plugin platform mismatch: ${entry.error}")
+            }
+        }
+        plugins.push(move entry)
+    }
+    if is_dir && usable_count == 0 {
+        issues.push("no usable PJRT plugin found in '$dir'")
+    }
+
+    let cache = inspect_cache_env()?
+    if !cache.ok {
+        issues.push("HEMAX_PJRT_CACHE_DIR: ${cache.error}")
+    }
+    let transfer = inspect_transfer_env()?
+    if !transfer.ok {
+        issues.push("HEMAX_PJRT_TRANSFER: ${transfer.error}")
+    }
+
+    let ok = exists && is_dir && usable_count > 0 && !plugin_errors && cache.ok && transfer.ok
+    DoctorReport {
+        ok,
+        pjrt_dir: dir.clone(),
+        pjrt_dir_exists: exists,
+        pjrt_dir_is_dir: is_dir,
+        plugins,
+        cache,
+        transfer,
+        issues,
+    }
+}
+
+priv fn format_doctor_text(report: DoctorReport) -> str {
+    let out = "hemax doctor: ${if report.ok { "OK" } else { "FAILED" }}\n"
+    let dir_state = if !report.pjrt_dir_exists {
+        "missing"
+    } else if !report.pjrt_dir_is_dir {
+        "not a directory"
+    } else {
+        "directory"
+    }
+    out.push("pjrt_dir: ${report.pjrt_dir} ($dir_state)\n")
+    out.push("plugins:\n")
+    for p in report.plugins {
+        if !p.installed {
+            out.push("  ${p.backend}: not installed\n")
+            continue
+        }
+        let abi = match (p.abi_major, p.abi_minor) {
+            (.Some(maj), .Some(min)) => "abi=$maj.$min"
+            _ => "abi=unknown"
+        }
+        let status = if p.usable { "usable" } else if p.loadable { "unavailable" } else { "broken" }
+        let kinds = if p.device_kinds.is_empty() { "-" } else { std.text.join(p.device_kinds, ",") }
+        out.push("  ${p.backend}: $status $abi platform=${if p.platform.is_empty() { "-" } else { p.platform.clone() }} devices=${p.devices} kinds=$kinds ffi=${p.ffi_extension} dma=${p.dma_mapping}")
+        if !p.error.is_empty() { out.push(" error=${p.error}") }
+        out.push("\n")
+    }
+    if report.cache.configured {
+        let mode = if report.cache.mode_octal.is_empty() { "-" } else { report.cache.mode_octal.clone() }
+        out.push("cache: ${report.cache.path} ok=${report.cache.ok} exists=${report.cache.exists} mode=$mode writable=${report.cache.writable}")
+        if !report.cache.error.is_empty() { out.push(" error=${report.cache.error}") }
+        out.push("\n")
+    } else {
+        out.push("cache: disabled\n")
+    }
+    out.push("transfer: mode=${if report.transfer.mode.is_empty() { "invalid" } else { report.transfer.mode.clone() }} ok=${report.transfer.ok}")
+    if !report.transfer.error.is_empty() { out.push(" error=${report.transfer.error}") }
+    out.push("\n")
+    for issue in report.issues {
+        out.push("issue: $issue\n")
+    }
+    out
+}
+
+pub fn pjrt_doctor(dir: str, as_json: bool) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let report = run_doctor(dir)?
+    let text = if as_json { std.json.encode(report) } else { format_doctor_text(report) }
+    std.sys.Stdio.write_out(text)?
+}

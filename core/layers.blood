@@ -76,6 +76,7 @@ pub fn biased_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, logits: D
     let shape = q.shape()
     let batch = shape[0]
     let seq = shape[1]
+    let kv_seq = k.shape()[1]
     let heads = k.shape()[2]
     let group = shape[2] / heads
     let width = shape[3]
@@ -86,7 +87,7 @@ pub fn biased_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, logits: D
     let query_axes = Dimensions { batch: [0, 2], reduce: [4] }
     let scores = contract(k, query, key_axes, query_axes).permute([0, 1, 4, 3, 2])
     if bias is .Some(additive) {
-        assert additive.shape() == [batch, shape[2], seq, seq]
+        assert additive.shape() == [batch, shape[2], seq, kv_seq]
         scores = scores.add(additive.cast(scores.dtype()).reshape(scores.shape()))
     }
     let keep = mask.expand(scores.shape(), [0, 3, 4])

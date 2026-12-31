@@ -110,6 +110,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             let last = start + (g.shape()[axis] - 1) * stride
             accumulate(mut grads, x, g.pad(axis, start, x.shape()[axis] - last - 1, stride - 1))
         }
+        .DynamicUpdateSlice(_, _, _, _) => assert false
         .Pad(x, axis, low, high, interior) => {
             accumulate(mut grads, x, g.slice(axis, low, g.shape()[axis] - high, interior + 1))
         }

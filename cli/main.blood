@@ -16,7 +16,8 @@ Training and data:
   sample PJRT_DIR RECIPE
   generate|generate-cuda PJRT_DIR (--weights HF_DIR | --recipe RECIPE --checkpoint CKPT) ...
 
-Compiler artifacts and low-level probes:
+Compiler artifacts, diagnostics, and low-level probes:
+  doctor [PJRT_DIR] [--json]
   emit <target> [JSON...]
   probe <target> [args...]
 "#
@@ -185,6 +186,24 @@ priv fn emit_main(name: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fa
                 require_ffi_opt_in(config.kernels, false)?
                 link_files(config.compile(), config.kernels)?.graph
             }
+        } else if name == "inference-logits" {
+            let config = checked_training()?
+            config.inference_logits()
+        } else if name == "prefill" {
+            let config = checked_training()?
+            let prompt_len = std.json.decode<u64>(std.sys.Env.arg(3) ?? "1")?
+            if !config.supports_kv_cache() || prompt_len == 0 || prompt_len > config.model.length {
+                std.sys.Stdio.eprintln("prefill requires a KV-cacheable model and 1 <= PROMPT_LEN <= model.length")
+                fail Usage.InvalidTraining
+            }
+            config.inference_prefill(prompt_len)
+        } else if name == "decode-step" {
+            let config = checked_training()?
+            if !config.supports_kv_cache() {
+                std.sys.Stdio.eprintln("decode-step requires a KV-cacheable model")
+                fail Usage.InvalidTraining
+            }
+            config.inference_decode_step()
         } else if name == "embedding-vjp" {
             let config = std.json.decode<Training>(std.sys.Env.arg(2) ?? "{}")?
             embedding_vjp_probe(config)
@@ -232,6 +251,26 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
     }
     if command is "-h" | "--help" | "help" {
         std.sys.Stdio.write_out(usage_text())?
+        return
+    }
+    if command == "doctor" {
+        let dir = ".pjrt"
+        let has_dir = false
+        let as_json = false
+        let args = std.os.args()
+        for i in 1..args.len() {
+            let arg = args[i]
+            if arg == "--json" {
+                as_json = true
+            } else if arg.starts_with("-") || has_dir {
+                std.sys.Stdio.eprintln("usage: hemax doctor [PJRT_DIR] [--json]")
+                fail Usage.InvalidTraining
+            } else {
+                dir = arg.clone()
+                has_dir = true
+            }
+        }
+        provide { std.Unsafe, PjrtLib, std.mem.Arena } { pjrt_doctor(dir, as_json)? }
         return
     }
     if command == "emit" {

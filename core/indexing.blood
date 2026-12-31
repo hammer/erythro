@@ -9,6 +9,18 @@ pub fn Tensor.slice(x: Tensor, axis: u64, start: u64, limit: u64, stride: u64) -
     bind(.Slice(x, axis, start, limit, stride), shape, x.dtype())
 }
 
+/// Write `update` into `x` starting at scalar I32 `index` along `axis`.
+pub fn Tensor.update_slice(x: Tensor, update: Tensor, index: Tensor, axis: u64) -> Tensor needs { Trace } {
+    let shape = x.shape()
+    let patch = update.shape()
+    assert axis < shape.len() && shape.len() == patch.len() && x.dtype() == update.dtype()
+    assert index.dtype() == .I32 && index.shape().is_empty()
+    for i in 0..shape.len() {
+        if i == axis { assert patch[i] <= shape[i] } else { assert patch[i] == shape[i] }
+    }
+    bind(.DynamicUpdateSlice(x, update, index, axis), shape, x.dtype())
+}
+
 /// Zero-pad one axis, inserting interior zeros between neighboring elements.
 pub fn Tensor.pad(x: Tensor, axis: u64, low: u64, high: u64, interior: u64) -> Tensor needs { Trace } {
     let shape = x.shape()

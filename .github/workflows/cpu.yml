@@ -58,6 +58,8 @@ jobs:
         run: |
           python scripts/train/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
           python scripts/train/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_generate.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/train/check_doctor.py --pjrt-dir "$RUNNER_TEMP/pjrt"
           python scripts/train/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch --steps 6 --warmup 2
           python scripts/train/check_observations.py "$RUNNER_TEMP/pjrt"
           python scripts/train/check_pipeline.py "$RUNNER_TEMP/pjrt"
@@ -94,6 +96,7 @@ jobs:
       - name: Verify graph diagnostics, bindings and Python PJRT worker
         run: |
           python -m unittest discover -s tools
+          python -m unittest discover -s scripts/checks
           python -m unittest discover -s scripts/train
           ./scripts/pjrt/pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
           python tools/generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"

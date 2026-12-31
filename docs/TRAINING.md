@@ -123,7 +123,7 @@ Point a recipe at `manifest.json` (or `trial.token_files`) and enable `training.
 ./hemax generate .pjrt --weights out/hf --prompt "Once upon a time" --max-tokens 64 --temperature 0.7 --top-k 40
 ```
 
-`generate` (and `generate-cuda`) loads either an exported Hugging Face directory (`--weights`, automatically reading `config.json` and `tokenizer.json`) or a Hemax checkpoint (`--recipe`, `--checkpoint`, `--tokenizer`). Use `./hemax tokenize path/to/tokenizer.json "sample text"` to inspect tokenization directly.
+`generate` (and `generate-cuda`) loads either an exported Hugging Face directory (`--weights`, automatically reading `config.json` and `tokenizer.json`) or a Hemax checkpoint (`--recipe`, `--checkpoint`, `--tokenizer`). By default, generation traces a prefill program and a donated single-step KV-cache decode program covering GQA, RoPE offsets, causal and sliding-window masks, and DeepSeek MLA. Pass `--no-kv-cache` to recompute full-context logits at every step; short-convolution and key-offset MLA models fall back to full-context recomputation automatically. Use `./hemax tokenize path/to/tokenizer.json "sample text"` to inspect tokenization directly.
 
 ## Compare two training recipes
 

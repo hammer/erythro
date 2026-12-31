@@ -124,6 +124,18 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let dims = slice_text(k, start, limit, stride, p.equations[x.id].shape)
             "slice %v${x.id} $dims : (${types[x.id]}) -> $result"
         }
+        .DynamicUpdateSlice(x, u, index, axis) => {
+            let rank = eq.shape.len()
+            let s = "%zero$id = stablehlo.constant dense<0> : tensor<i32>\n    "
+            let args: Vec<str> = ["%v${x.id}", "%v${u.id}"]
+            let arg_types: Vec<str> = [types[x.id].clone(), types[u.id].clone()]
+            for i in 0..rank {
+                args.push(if i == axis { "%v${index.id}" } else { "%zero$id" })
+                arg_types.push("tensor<i32>")
+            }
+            s.push("%v$id = stablehlo.dynamic_update_slice ${std.text.join(args, ", ")} : (${std.text.join(arg_types, ", ")}) -> $result")
+            return s
+        }
         .Pad(x, k, low, high, interior) => {
             let n = eq.shape.len()
             let init = if eq.dtype is .F32 | .BF16 | .F8E4M3FN { "0.0" } else { "0" }

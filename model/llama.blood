@@ -116,6 +116,22 @@ priv fn Parameters.norm(bank: Parameters, x: Tensor, gain: Tensor) -> Tensor nee
     rms_norm(x.cast(.F32), gain.cast(.F32), 1.0e-5).cast(x.dtype())
 }
 
+priv fn param_weight(mut bank: Parameters, path: str, shape: Vec<u64>) -> Tensor needs { Trace } {
+    bank.weight(path, shape)
+}
+
+priv fn param_norm(bank: Parameters, x: Tensor, gain: Tensor) -> Tensor needs { Trace } {
+    bank.norm(x, gain)
+}
+
+priv fn param_residual(mut bank: Parameters, x: Tensor, delta: Tensor) -> Tensor needs { Trace } {
+    bank.residual(x, delta)
+}
+
+priv fn param_start_history(mut bank: Parameters, c: Llama, x: Tensor) -> Tensor needs { Trace } {
+    bank.start_history(c, x)
+}
+
 /// GatedNorm uses the same rank at every width in the pinned Grug model.
 priv fn gated_norm(mut bank: Parameters, path: str, x: Tensor) -> Tensor needs { Trace } {
     let width = x.shape()[x.last()]

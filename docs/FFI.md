@@ -18,10 +18,11 @@ For an H100, activate the [CUDA runtime](TRAINING.md#measure-gpu-performance) an
 ```sh
 /usr/local/cuda/bin/nvcc -O2 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 \
   --shared -Xcompiler=-fPIC -I"$include" examples/ffi/ffi_gate_cuda.cu -o .pjrt/libgate_cuda.so
+./scripts/checks/check_kernels.sh --check-spills "$include" ffi-gate
 CUDA_VISIBLE_DEVICES=0 ./hemax probe native-ffi-cuda .pjrt "$PWD/.pjrt/libgate_cuda.so"
 ```
 
-Both commands register the functions through the [PJRT FFI extension](../pjrt/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
+Both commands register the functions through the [PJRT FFI extension](../pjrt/pjrt.blood) and verify values and gradients with and without rematerialization across 16 repeated iterations, asserting zero leaked PJRT buffer handles via `Pjrt.live_buffers()` (and flat device peak memory on CUDA). Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples. Pass `--check-spills` to `scripts/checks/check_kernels.sh` to compile with `nvcc --ptxas-options=-v` and fail on any nonzero stack frame or register spill stores/loads.
 
 ## Bind a handler
 

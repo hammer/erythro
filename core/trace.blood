@@ -44,6 +44,7 @@ pub enum Primitive {
     Barrier(Tensor, Tensor)
     Reverse(Tensor, u64)
     Slice(Tensor, u64, u64, u64, u64)
+    DynamicUpdateSlice(Tensor, Tensor, Tensor, u64)
     Pad(Tensor, u64, u64, u64, u64)
     Concat(Tensor, Tensor, u64)
     Take(Tensor, Tensor, u64)

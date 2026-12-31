@@ -1,0 +1,43 @@
+namespace hemax
+
+test "kv cache prefill and donated decode graphs match GQA and sliding-window shapes" {
+    let m = Llama {
+        batch: 1, length: 12, vocab: 64, width: 32, hidden: 48, layers: 3, heads: 4, kv_heads: 2,
+        variants: Variants { sliding_window: 4, global_every: 2, local_kv_heads: 1, rope_full_head: false }
+    }
+    let c = Training { compute: "bf16", model: m }
+    assert c.supports_kv_cache()
+    let prefill = provide { Trace.Local } { c.inference_prefill(5) }
+    let decode = provide { Trace.Local } { c.inference_decode_step() }
+
+    assert prefill.outputs.len() == 1 + 2 * 3
+    assert prefill.outputs[0].name == "logits" && prefill.outputs[0].shape == [1, 1, 64] && prefill.outputs[0].dtype == "f32"
+    // Layers 0 and 2 are local (global_every=2, layer 2 is last -> global! So layer 0 is local (1 kv head), layers 1 and 2 are global (2 kv heads)).
+    assert prefill.outputs[1].name == "cache.layers.0.k" && prefill.outputs[1].shape == [1, 12, 1, 8] && prefill.outputs[1].dtype == "bf16"
+    assert prefill.outputs[3].name == "cache.layers.1.k" && prefill.outputs[3].shape == [1, 12, 2, 8] && prefill.outputs[3].dtype == "bf16"
+    assert prefill.outputs[5].name == "cache.layers.2.k" && prefill.outputs[5].shape == [1, 12, 2, 8] && prefill.outputs[5].dtype == "bf16"
+
+    assert decode.mlir.contains("stablehlo.dynamic_update_slice")
+    assert decode.mlir.contains("tf.aliasing_output = 1 : i32")
+    assert decode.mlir.contains("tf.aliasing_output = 6 : i32")
+    let has_pos = for port in decode.inputs {
+        if port.name == "pos" && port.dtype == "i32" && port.shape.is_empty() { break true }
+    } else { false }
+    assert has_pos
+}
+
+test "kv cache supports DeepSeek MLA and rejects short-conv or key-offset variants" {
+    let ds = std.json.decode<Training>(r#"{"compute":"fp32","balance":0.01,"z_loss":0.0,"model":{"batch":1,"length":8,"vocab":64,"width":16,"hidden":12,"layers":2,"heads":2,"kv_heads":2,"variants":{"moe_experts":8,"moe_top_k":6,"moe_dense_layers":1,"moe_shared_hidden":24,"mla_latent":6,"qk_norm":false},"deepseek":{"dense_hidden":32,"qk_nope":8,"qk_rope":8,"value":8}}}"#)?
+    assert ds.supports_kv_cache()
+    let prefill = provide { Trace.Local } { ds.inference_prefill(3) }
+    let decode = provide { Trace.Local } { ds.inference_decode_step() }
+    assert prefill.outputs[1].shape == [1, 8, 2, 16]
+    assert prefill.outputs[2].shape == [1, 8, 2, 8]
+    assert decode.mlir.contains("stablehlo.dynamic_update_slice")
+    assert decode.mlir.contains("tf.aliasing_output = 1 : i32")
+
+    let sconv = Training { model: Llama { variants: Variants { sconv_k: true } } }
+    assert !sconv.supports_kv_cache()
+    let key_off = Training { model: Llama { variants: Variants { mla_key_offset: true } } }
+    assert !key_off.supports_kv_cache()
+}

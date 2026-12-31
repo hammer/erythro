@@ -110,6 +110,7 @@ For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.Stab
 Build Hemax in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
 
 ~~~sh
+./scripts/checks/check_kernels.sh --check-spills "$include" all
 nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
   examples/kernels/embedding_cuda.cu -o .pjrt/embedding_cuda.so
 python scripts/train/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing

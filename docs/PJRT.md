@@ -9,6 +9,7 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) 
 ```sh
 blood check && blood test && blood build hemax.main --release -o hemax
 ./scripts/pjrt/build_native.sh .pjrt
+./hemax doctor .pjrt --json
 ./hemax probe native-check .pjrt
 ./hemax probe native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
 ```
@@ -17,7 +18,7 @@ blood check && blood test && blood build hemax.main --release -o hemax
 
 The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted directory because the plugin executes native code. Let Hemax load and initialize it. The CLI retains the initialized library for subsequent sessions and assumes exclusive control of first load. Preloading the plugin or opening the first sessions concurrently is unsupported. See [other backends](PLUGINS.md) for CUDA and experimental ROCm and TPU support. Graph-only commands and ordinary Blood tests work offline without plugins.
 
-`native-check` executes the [Blood numerical checks](../cli/native.blood). They cover first and second derivatives, top-1 and top-2 routing, ties, expert counts, FP32 accumulation of a repeated-index BF16 embedding gradient, and rejection of stale or mismatched buffers.
+`native-check` executes the [Blood numerical checks](../cli/native.blood). They cover first and second derivatives, top-1 and top-2 routing, ties, expert counts, FP32 accumulation of a repeated-index BF16 embedding gradient, KV-cache prefill/decode parity against full-context logits, rejection of stale or mismatched buffers, and zero leaked handles via `Pjrt.live_buffers()`.
 
 ## Train a mixture of experts on two files
 

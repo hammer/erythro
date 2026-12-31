@@ -69,7 +69,7 @@ pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, std.sys.Cloc
     let dir = std.sys.Env.arg(1) ?? ""
     if command is "generate" | "generate-cuda" {
         if dir.is_empty() {
-            std.sys.Stdio.eprintln("usage: hemax generate|generate-cuda PJRT_DIR (--weights HF_DIR | --recipe RECIPE --checkpoint CKPT) [--tokenizer PATH] --prompt TEXT [--max-tokens N] [--length N] [--temperature F] [--top-k N] [--seed N]")
+            std.sys.Stdio.eprintln("usage: hemax generate|generate-cuda PJRT_DIR (--weights HF_DIR | --recipe RECIPE --checkpoint CKPT) [--tokenizer PATH] --prompt TEXT [--max-tokens N] [--length N] [--temperature F] [--top-k N] [--seed N] [--no-kv-cache]")
             fail hemax.PjrtError.InvalidTrial
         }
         let req = parse_generate_args(std.os.args())?

@@ -27,6 +27,26 @@ expect_failure() {
 }
 
 "$root/scripts/pjrt/pjrt.sh" install "$work" cpu "$plugin" "${sha%% *}"
+# Native hemax doctor runs with no Python or PATH and checks plugins, cache, and transfer env.
+env -i PATH=/nonexistent "$root/hemax" doctor "$work" --json > "$work/doctor.json"
+grep -Fq '"ok":true' "$work/doctor.json"
+grep -Fq '"backend":"cpu"' "$work/doctor.json"
+grep -Fq '"usable":true' "$work/doctor.json"
+grep -Fq '"abi_major":0' "$work/doctor.json"
+env -i PATH=/nonexistent "$root/hemax" doctor "$work/missing" --json > "$work/doctor_missing.json"
+grep -Fq '"ok":false' "$work/doctor_missing.json"
+grep -Fq '"pjrt_dir_exists":false' "$work/doctor_missing.json"
+mkdir -m 700 "$work/cache_ok"
+env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$work/cache_ok" "$root/hemax" doctor "$work" --json > "$work/doctor_cache_ok.json"
+grep -Fq '"ok":true' "$work/doctor_cache_ok.json"
+grep -Fq '"mode_octal":"0700"' "$work/doctor_cache_ok.json"
+mkdir -m 755 "$work/cache_open"
+env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$work/cache_open" "$root/hemax" doctor "$work" --json > "$work/doctor_cache_open.json"
+grep -Fq '"ok":false' "$work/doctor_cache_open.json"
+grep -Fq '"private_ok":false' "$work/doctor_cache_open.json"
+env -i PATH=/nonexistent HEMAX_PJRT_TRANSFER=bogus "$root/hemax" doctor "$work" --json > "$work/doctor_transfer.json"
+grep -Fq '"ok":false' "$work/doctor_transfer.json"
+grep -Fq 'HEMAX_PJRT_TRANSFER must be pinned or copy' "$work/doctor_transfer.json"
 # Both a corrupt input and a non-plugin ELF file must leave the installation intact.
 other=$(type -P true)
 expect_failure "Unexpected SHA256" "$root/scripts/pjrt/pjrt.sh" install "$work" cpu "$other" "${sha%% *}"
