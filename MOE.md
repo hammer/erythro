@@ -105,3 +105,14 @@ CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pj
 ```
 
 Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage, compiler temporaries and any other allocations in the process. The CUDA handler itself does not allocate device workspace. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
+
+Use [the eager grouped-mm control](benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. Blood gathers already sorted assignment rows, so the two implementations exchange different numbers of bytes.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=1 torchrun --standalone --nproc-per-node=2 \
+  benchmarks/experts/torch_pair.py --cuda
+CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=1 torchrun --standalone --nproc-per-node=2 \
+  benchmarks/experts/torch_pair.py --cuda --synthetic --tokens 4096
+```
+
+Without `--synthetic`, both ranks check all outputs against the smaller NumPy fixture used by `compare.py`. With `--synthetic`, shapes and values match `speed.py`. Both modes accept `--load skew` or `--load starve`. The PyTorch GPU memory metric measures allocated tensor bytes. PJRT reports its own allocator peak.

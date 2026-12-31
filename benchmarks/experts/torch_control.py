@@ -6,6 +6,16 @@ import torch
 import torch.nn.functional as F
 
 
+def project(rows, gate, up, down, ends):
+    """Compute a bank on a contiguous list of rows per expert."""
+
+    def dot(a, bank):
+        return torch._grouped_mm(a, bank.transpose(1, 2), offs=ends)
+
+    h = F.silu(dot(rows, gate)) * dot(rows, up)
+    return dot(h, down)
+
+
 def step(feed, dtype):
     ids = feed["ids"].flatten()
     k = feed["ids"].shape[1]
@@ -17,11 +27,7 @@ def step(feed, dtype):
     rows = x[order // k].to(dtype)
     gate, up, down = (feed[name].to(dtype) for name in ("gate", "up", "down"))
 
-    def dot(a, bank):
-        return torch._grouped_mm(a, bank.transpose(1, 2), offs=ends)
-
-    h = F.silu(dot(rows, gate)) * dot(rows, up)
-    values = dot(h, down)
+    values = project(rows, gate, up, down, ends)
     slots = torch.empty_like(values).index_copy_(0, order, values)
     scales = feed["scales"]
     y = (
