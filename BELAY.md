@@ -81,7 +81,16 @@ OPENBLAS_NUM_THREADS=1 .venv/bin/python check_attention.py --backend gpu_fa4_cut
   --attention gpu_fa4_cute --link-attention --scan-layers --first jax --replay
 ```
 
-Use separate processes with no flags, just `--scan-layers`, just `--link-attention` and both flags, always keeping `--attention gpu_fa4_cute` on Grug. The first process starts with the original unrolled Erythro step. For warmed edits, set `--steps 8 --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75`. Swap `--first` and reverse the edit order in a second process. Add `--runtime-scale` to measure executable reuse. A linked step uses JAX to lower the two kernels as well as to provide the device runtime.
+To reproduce the [four-way test](https://github.com/hammer/erythro/issues/2#issuecomment-8238773044), omit `--replay` and keep `--attention gpu_fa4_cute` on Grug. Run four processes with the following options.
+
+| Erythro flags | Run order |
+| --- | --- |
+| Omit both flags | `--first erythro` |
+| `--scan-layers` | `--first jax` |
+| `--link-attention` | `--first jax` |
+| `--link-attention --scan-layers` | `--first erythro` |
+
+Allow extra time for the loop with materialized attention.
 
 Use these two runs for the unrolled linked path. Keep the 720-step timing separate from replay. The second run measures a repeated Grug step and both Erythro attention implementations on the same incoming state.
 
@@ -91,6 +100,24 @@ Use these two runs for the unrolled linked path. Keep the 720-step timing separa
 .venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 \
   --attention gpu_fa4_cute --link-attention --first jax --replay attention
 ```
+
+### Measure short trials
+
+For a trial that genuinely needs a new executable, start with the layer loop and linked attention. Use the unrolled linked path for sustained training. For a scalar change, first try `--runtime-scale`. The following sweep uses deliberate static changes as a controlled way to force compilation. It does not represent every architecture change.
+
+```sh
+time_edits() {
+    .venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 8 \
+      --attention gpu_fa4_cute --link-attention "$@"
+}
+time_edits --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
+time_edits --first erythro --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
+time_edits --scan-layers --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
+time_edits --scan-layers --first erythro --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
+time_edits --runtime-scale --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
+```
+
+Discard the first configuration of each process for warm comparisons. Group each variant with its paired Grug control. The two-update value is `through_two`. For eight steps, add `lower`, `compile` and `step_time_total`, using zero for the first two on a reused configuration. Do not add `emit` or `link` a second time. Report `init` separately because state initialization is shared. Use different processes to measure the first use of CUDA and FA4, which otherwise favors the second compiler.
 
 ## Reproduce the original controls
 
@@ -133,7 +160,7 @@ run_belay --fresh --first jax --replay --head-backward compute --profile trace-b
 
 `--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
 
-`--replay attention` also duplicates the JAX input state, runs the same JAX executable again, and tests both Erythro attention paths against the first JAX result. Compare `replay_impl`, `replay_linked` and `params.relative_to_update` at the same index. Keep layer layout and head precision fixed. The extra executable, state copies and replays use memory and run outside the step timers. Use a separate run for speed measurements.
+`--replay attention` also duplicates the JAX input state, runs the same JAX executable again, and tests both Erythro attention paths against the first JAX result. Compare `replay_impl`, `replay_linked` and `params.relative_to_update` at the same index. Keep layer layout and head precision fixed. The extra executable, state copies and replays use memory and run outside the step timers. To reproduce the long numerical check, use `--steps 720 --first erythro --replay attention` with the unrolled linked path. Use a separate run for speed measurements.
 
 `--profile` captures two additional updates per implementation on the last batch after saving the measured state. The reader shows GPU 0 stream intervals and the largest summed kernel durations. The union counts concurrent work once. Summed kernel times can overlap. Use trace names as leads and confirm bottlenecks with controlled changes.
 
