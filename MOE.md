@@ -94,3 +94,14 @@ python integrations/levanter/check_deepseek_stages.py --pjrt-dir .pjrt --compute
 ```
 
 The first two commands include sorting and exchange in the timing. The third uses CPU PJRT to compare the logits, routes and full backward pass of four small DeepSeek stages with one unpartitioned update. That check requires NumPy and `ml_dtypes`.
+
+### Time a full-width bank without a host copy of every gradient
+
+After checking the same library on smaller random inputs, use [the resident-input benchmark](benchmarks/experts/speed.py). A separate device program initializes a deterministic batch with 2,048 tokens, width 2,048, expert width 1,408, 64 experts and six selected per token. The timed executable receives ordinary input buffers. It performs routing by supplied IDs, all three projections and the full pullback. Use `--tokens 4096` to double the token count, `--load skew` to pin half the selections to a few experts, or `--load starve` to leave one owner idle.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pjrt/experts.so
+CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pjrt/experts.so --tokens 4096
+```
+
+Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage, compiler temporaries and any other allocations in the process. The CUDA handler itself does not allocate device workspace. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
