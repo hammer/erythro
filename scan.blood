@@ -26,20 +26,61 @@ priv fn components(name: str, count: u64, start: u64) -> str {
     std.text.join(values, ", ")
 }
 
+pub struct Scan { priv step: Program, priv steps: u64, priv donate: bool }
+
 /// Fold an update over a time-major batch. An output sharing an input's
 /// name and type is carried. A false 'enabled' bit skips the entire update.
-/// Transform the update with grad before calling this terminal lowering.
-pub fn Program.scan(p: Program, steps: u64) -> Artifact {
+/// Differentiate the update before scanning. Lower or partition the resulting scan.
+pub fn Program.scan(p: Program, steps: u64) -> Scan {
     assert steps > 0 && steps <= 2147483647
-    let body = function(p, "private @step", .None)
+    // Donation applies to the outer executable, never the private step function.
+    let step = p.clone()
+    step.donate = false
+    Scan { step, steps, donate: p.donate }
+}
+
+pub fn Scan.lower(scan: Scan) -> Artifact {
+    let body = scan.body(.None)
+    body.mlir = "module {\n${body.mlir}}\n"
+    body
+}
+
+/// Give complete layouts for the stacked arguments, including the enabled mask.
+pub fn Scan.partition(scan: Scan, mesh: Mesh) -> Artifact {
+    partitioned_module(mesh, scan.body(.Some(mesh.clone())))
+}
+
+priv fn scan_arg(mut port: Port, symbol: str, layout: Option<Mesh>, alias: Option<u64>) -> str {
+    let attrs: Vec<str> = []
+    if alias is .Some(j) { attrs.push("tf.aliasing_output = $j : i32") }
+    if layout is .Some(mesh) {
+        attrs.push(annotate(mut port, mesh.inputs, mesh))
+        if alias is .Some(_) { assert mesh.outputs.lookup(port.name) == .Some(port.axes.clone()) }
+    }
+    let suffix = if attrs.is_empty() { "" } else { " {${std.text.join(attrs, ", ")}}" }
+    "$symbol: ${port_type(port)}$suffix"
+}
+
+priv fn Scan.body(scan: Scan, layout: Option<Mesh>) -> Artifact {
+    let steps = scan.steps
+    validate_constraints(scan.step, layout)
+    let body = function(scan.step, "private @step", .None)
     let slots: Map<str, u64> = Map.new()
     let result_types: Vec<str> = []
+    let result_ports: Vec<str> = []
     let state: Vec<str> = []
     let init: Vec<str> = []
     let count = body.outputs.len()
     for i in 0..count {
         slots.insert(body.outputs[i].name.clone(), i)
-        result_types.push(port_type(body.outputs[i]))
+        let result = port_type(body.outputs[i])
+        result_types.push(result.clone())
+        if layout is .Some(mesh) {
+            let attrs = annotate(mut body.outputs[i], mesh.outputs, mesh)
+            result_ports.push("$result {$attrs}")
+        } else {
+            result_ports.push(result.clone())
+        }
         state.push("%s$i")
         init.push("")
     }
@@ -53,24 +94,26 @@ pub fn Program.scan(p: Program, steps: u64) -> Artifact {
         assert param.name != "enabled"
         types.push(port_type(param))
         let wire = param.clone()
+        let alias: Option<u64> = .None
         if slots.lookup(param.name) is .Some(j) {
             assert types[i] == result_types[j]
             init[j] = "%s$j = %arg$i"
             arguments.push("%s$j")
+            if scan.donate { alias = .Some(j) }
         } else {
             wire.shape = prepend(steps, param.shape)
             slice_row(mut slices, i, param, wire, "%row$i")
             arguments.push("%row$i")
         }
-        signature.push("%arg$i: ${port_type(wire)}")
+        signature.push(scan_arg(mut wire, "%arg$i", layout, alias))
         inputs.push(move wire)
     }
     for binding in init { assert !binding.is_empty() }
     let flags = Port { name: "enabled", dtype: "i1", shape: [steps] }
-    signature.push("%flags: ${port_type(flags)}")
+    signature.push(scan_arg(mut flags, "%flags", layout, .None))
     inputs.push(move flags)
     let results = std.text.join(result_types, ", ")
-    let s = "module {\n${body.mlir}  func.func public @main(${std.text.join(signature, ", ")}) -> ($results) {\n"
+    let s = "${body.mlir}  func.func public @main(${std.text.join(signature, ", ")}) -> (${std.text.join(result_ports, ", ")}) {\n"
     s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
     s.push("    %limit = stablehlo.constant dense<$steps> : tensor<i32>\n")
     s.push("    %loop:${count + 1} = stablehlo.while(%index = %zero, ${std.text.join(init, ", ")}) : tensor<i32>, $results\n")
@@ -85,7 +128,7 @@ pub fn Program.scan(p: Program, steps: u64) -> Artifact {
     s.push("      stablehlo.return ${components("%update", count, 0)} : $results\n      }, {\n")
     s.push("      stablehlo.return ${std.text.join(state, ", ")} : $results\n      }) : (tensor<i1>) -> ($results)\n")
     s.push("      stablehlo.return %next, ${components("%chosen", count, 0)} : tensor<i32>, $results\n    }\n")
-    s.push("    return ${components("%loop", count + 1, 1)} : $results\n  }\n}\n")
+    s.push("    return ${components("%loop", count + 1, 1)} : $results\n  }\n")
     Artifact { inputs, outputs: body.outputs, mlir: s }
 }
 
@@ -124,4 +167,27 @@ priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Ve
         s.push("    %mb_count$i = stablehlo.constant dense<${fold.count}.0> : ${types[i]}\n")
         s.push("    %v$i = stablehlo.divide %loop#${j + 1}, %mb_count$i : ${types[i]}\n")
     }
+}
+
+/// Compare the same donated recurrent update on one CPU and a 2x2 mesh.
+priv fn scan_probe(partitioned: bool) -> Artifact needs { Trace } {
+    let weight = input("weight", [8], .F32)
+    let x = input("x", [8, 8], .F32)
+    let delta = x.sub(weight.expand(x.shape(), [1]))
+    if partitioned { delta = delta.constrain(["data", "model"]) }
+    let g = grad(delta.mul(delta).total(), [weight])[0]
+    let p = freeze([weight.sub(g.scale(0.015625)).named("weight")])
+    p.donate = true
+    let scan = p.scan(5)
+    if !partitioned { return scan.lower() }
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    inputs.insert("weight", ["model"])
+    inputs.insert("x", ["", "data", "model"])
+    inputs.insert("enabled", [""])
+    outputs.insert("weight", ["model"])
+    scan.partition(Mesh {
+        axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }],
+        inputs, outputs,
+    })
 }

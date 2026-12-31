@@ -35,7 +35,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
     let name = std.sys.Env.arg(0) ?? "llama"
     provide { Trace.Local } {
         let artifact = if name == "scan" {
-            Llama {}.update().scan(26)
+            Llama {}.update().scan(26).lower()
+        } else if name is "weight-scan" | "mesh-weight-scan" {
+            scan_probe(name == "mesh-weight-scan")
         } else if name == "mesh-embedding" {
             embedding_probe().partition(embedding_mesh())
         } else if name == "mesh-llama" {

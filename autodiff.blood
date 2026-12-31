@@ -101,6 +101,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         }
         .Broadcast(x, dims) => accumulate(mut grads, x, unbroadcast(g, x, dims))
         .Permute(x, order) => accumulate(mut grads, x, g.permute(inverse(order)))
+        .Constraint(x, names) => accumulate(mut grads, x, g.constrain(names))
         .Reshape(x) => accumulate(mut grads, x, g.reshape(x.shape()))
         .Reverse(x, dim) => accumulate(mut grads, x, g.flip(dim))
         .Slice(x, axis, start, _, stride) => {

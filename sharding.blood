@@ -10,28 +10,48 @@ pub struct Mesh {
     outputs: Map<str, Vec<str>>
 }
 
-priv fn annotate(mut port: Port, layout: Map<str, Vec<str>>, mesh: Mesh) -> str {
-    let .Some(names) = layout.lookup(port.name) else { return "" }
-    assert names.len() == port.shape.len()
-    let axes: Vec<str> = []
+/// Require an intermediate and its cotangent to use this mesh layout.
+pub fn Tensor.constrain(x: Tensor, names: Vec<str>) -> Tensor needs { Trace } {
+    assert names.len() == x.rank()
+    bind(.Constraint(x, names.clone()), x.shape(), x.dtype())
+}
+
+priv fn layout_text(names: Vec<str>) -> str {
+    let axes = [if name == "" { "{}" } else { "{${std.json.encode(name)}}" } for name in names]
+    "<@mesh, [${std.text.join(axes, ", ")}]>"
+}
+
+priv fn validate_layout(shape: Vec<u64>, names: Vec<str>, mesh: Mesh) {
+    assert names.len() == shape.len()
     let used: Set<str> = Set.new()
     for i in 0..names.len() {
         let key = names[i]
-        if key == "" {
-            axes.push("{}")
-        } else {
+        if key != "" {
             assert used.insert(key.clone())
             let n: u64 = 0
             for axis in mesh.axes { if key == axis.name { n = axis.size } }
-            assert n > 0 && port.shape[i] % n == 0
-            axes.push("{\"$key\"}")
+            assert n > 0 && shape[i] % n == 0
         }
     }
-    port.axes = names.clone()
-    "sdy.sharding = #sdy.sharding<@mesh, [${std.text.join(axes, ", ")}]>"
 }
 
-pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
+priv fn validate_constraints(p: Program, layout: Option<Mesh>) {
+    for eq in p.equations {
+        if eq.op is .Constraint(_, names) {
+            let .Some(mesh) = layout else { assert false }
+            validate_layout(eq.shape, names, mesh)
+        }
+    }
+}
+
+priv fn annotate(mut port: Port, layout: Map<str, Vec<str>>, mesh: Mesh) -> str {
+    let .Some(names) = layout.lookup(port.name) else { assert false }
+    validate_layout(port.shape, names, mesh)
+    port.axes = names.clone()
+    "sdy.sharding = #sdy.sharding${layout_text(names)}"
+}
+
+priv fn partitioned_module(mesh: Mesh, move body: Artifact) -> Artifact {
     let n: u64 = 1
     let names: Set<str> = Set.new()
     let dims: Vec<str> = []
@@ -42,7 +62,6 @@ pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
         n *= axis.size
         dims.push("${std.json.encode(axis.name)}=${axis.size}")
     }
-    let body = function(p, "public @main", .Some(mesh.clone()))
     assert mesh.inputs.len() == body.inputs.len() && mesh.outputs.len() == body.outputs.len()
     let s = "module attributes {mhlo.num_partitions = $n : i32, mhlo.num_replicas = 1 : i32} {\n"
     s.push("  sdy.mesh @mesh = <[${std.text.join(dims, ", ")}]>\n")
@@ -51,6 +70,12 @@ pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
     body.mlir = s
     body.mesh = mesh.axes.clone()
     body
+}
+
+pub fn Program.partition(p: Program, mesh: Mesh) -> Artifact {
+    let layout = Option.Some(mesh.clone())
+    validate_constraints(p, layout)
+    partitioned_module(mesh, function(p, "public @main", layout))
 }
 
 priv fn embedding_mesh() -> Mesh {

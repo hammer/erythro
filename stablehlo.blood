@@ -109,6 +109,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
+        .Constraint(x, names) => return "%v$id = sdy.sharding_constraint %v${x.id} ${layout_text(names)} : $result"
         .Bitcast(x) => "bitcast_convert %v${x.id} : (${types[x.id]}) -> $result"
         .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
         .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
@@ -263,6 +264,7 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
 }
 
 pub fn Program.lower(p: Program) -> Artifact {
+    validate_constraints(p, .None)
     let body = function(p, "public @main", .None)
     body.mlir = "module {\n${body.mlir}}\n"
     body
