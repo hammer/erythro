@@ -34,7 +34,6 @@ priv struct Block {
     forward: erythro.PjrtProgram
     backward: erythro.PjrtProgram
     zero: erythro.PjrtProgram
-    add: erythro.PjrtProgram
     norm: erythro.PjrtProgram
     adam: erythro.PjrtProgram
     graph: u64
@@ -49,19 +48,18 @@ priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs
     let f = provide { erythro.Trace.Local } { s.linked(c)? }
     let graph = std.hash.fnv1a(f.graph.mlir)
     let forward = p.prepare_linked_at(f, first)?
-    s.mode = "backward"
+    s.mode = "accumulate"
     s.routes = c.trace_routes
     let b = provide { erythro.Trace.Local } { s.linked(c)? }
     graph = std.hash.fnv1a_from(graph, b.graph.mlir)
     let backward = p.prepare_linked_at(b, first)?
     let w = erythro.stage_weights(backward.inputs)
     let zero = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_zero(w, owners) }, first)?
-    let add = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_add(w, owners) }, first)?
     let norm = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_squared(w, owners, c.microbatches) }, first)?
     let update = provide { erythro.Trace.Local } { erythro.stage_adam(w, owners, c.microbatches, c.optimizer) }
     graph = std.hash.fnv1a_from(graph, update.mlir)
     let adam = p.prepare_at(update, first)?
-    Block { stage: s, forward, backward, zero, add, norm, adam, graph }
+    Block { stage: s, forward, backward, zero, norm, adam, graph }
 }
 
 priv fn stage_scalar(p: erythro.Pjrt, b: Block, value: f32) -> u64 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
@@ -104,28 +102,32 @@ priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<
     p.keep(live)?
 }
 
-priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, running: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in prog.inputs {
         let id = match port.name {
             "tokens" => p.stage_tokens(prog, port.shape, tokens)?
             "hidden" => hidden
             "dy" => dy
-            _ => erythro.get_buffer(state, port.name)?
+            _ => if port.name.starts_with("sum/") {
+                erythro.get_buffer(running, port.name)?
+            } else { erythro.get_buffer(state, port.name)? }
         }
         feed.insert(port.name.clone(), id)
     }
     feed
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct PipelineStep {
     step: u64
     loss: f32 = 0.0
     grad_norm: f32 = 0.0
     forward_group_ns: u64 = 0
     backward_group_ns: u64 = 0
-    accumulate_ns: u64 = 0
+    zero_ns: u64 = 0
+    norm_ns: u64 = 0
+    adam_ns: u64 = 0
     transfer_submit_ns: u64 = 0
     update_ns: u64 = 0
     held: Option<f32> = .None
@@ -138,7 +140,14 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     let stats = PipelineStep { step }
     let sums: Vec<Map<str, u64>> = []
     if train_step {
-        for b in blocks { sums.push(p.execute(b.zero, Map.new())?) }
+        let jobs: Vec<erythro.PjrtProgram> = []
+        let inputs: Vec<Map<str, u64>> = []
+        for b in blocks {
+            jobs.push(b.zero.clone())
+            inputs.push(Map.new())
+        }
+        sums = p.execute_parallel(jobs, inputs)?
+        stats.zero_ns = std.sys.Clock.now() - start
     }
     let size = batch.len() / c.microbatches
     let loss = 0.0f64
@@ -163,7 +172,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     let tokens = batch[j * size..(j + 1) * size]
                     let prog = blocks[i].forward
                     calls.push(prog.clone())
-                    feeds.push(stage_feed(p, prog, states[i], tokens, hidden[row * job.stages + i], 0)?)
+                    feeds.push(stage_feed(p, prog, states[i], Map.new(), tokens, hidden[row * job.stages + i], 0)?)
                 }
                 let start_group = std.sys.Clock.now()
                 let results = p.execute_parallel(calls, feeds)?
@@ -194,13 +203,11 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     let tokens = batch[j * size..(j + 1) * size]
                     let prog = blocks[i].backward
                     calls.push(prog.clone())
-                    feeds.push(stage_feed(p, prog, states[i], tokens, hidden[row * job.stages + i], dy[row])?)
+                    feeds.push(stage_feed(p, prog, states[i], sums[i], tokens, hidden[row * job.stages + i], dy[row])?)
                 }
                 let begin = std.sys.Clock.now()
                 let results = p.execute_parallel(calls, feeds)?
                 stats.backward_group_ns += std.sys.Clock.now() - begin
-                let additions: Vec<erythro.PjrtProgram> = []
-                let partials: Vec<Map<str, u64>> = []
                 for k in first..last {
                     let row = tick - k
                     let j = offset + row
@@ -215,12 +222,11 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                         m.batch /= c.microbatches
                         dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$i-row-$j.npz")?
                     }
-                    let feed = sums[i].clone()
                     for key in out.keys_view() {
-                        if key.starts_with("grad/") { feed.insert(key.clone(), erythro.get_buffer(out, key)?) }
+                        if key.starts_with("sum/") {
+                            sums[i].insert(key.clone(), erythro.get_buffer(out, key)?)
+                        }
                     }
-                    additions.push(b.add.clone())
-                    partials.push(move feed)
                     hidden[row * job.stages + i] = 0
                     dy[row] = 0
                     if i > 0 {
@@ -229,10 +235,6 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                         stats.transfer_submit_ns += std.sys.Clock.now() - t
                     }
                 }
-                let add_at = std.sys.Clock.now()
-                let next = p.execute_parallel(additions, partials)?
-                stats.accumulate_ns += std.sys.Clock.now() - add_at
-                for k in first..last { sums[job.stages - 1 - k] = next[k - first].clone() }
                 collect_live(p, states, sums, hidden, dy)?
             }
         }
@@ -241,21 +243,32 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     }
     stats.loss = (loss / c.microbatches.to_f64()).to_f32()
     if train_step {
+        let norm_start = std.sys.Clock.now()
+        let norms: Vec<erythro.PjrtProgram> = []
+        for b in blocks { norms.push(b.norm.clone()) }
+        let parts = p.execute_parallel(norms, sums)?
         let squared = 0.0f64
-        for i in 0..job.stages {
-            let part = p.execute(blocks[i].norm, sums[i])?
-            squared += scalar(p, part, "squared")?.to_f64()
-        }
+        for part in parts { squared += scalar(p, part, "squared")?.to_f64() }
         stats.grad_norm = std.f64.sqrt(squared).to_f32()
+        let adam_start = std.sys.Clock.now()
+        stats.norm_ns = adam_start - norm_start
+        let updates: Vec<erythro.PjrtProgram> = []
+        let inputs: Vec<Map<str, u64>> = []
         for i in 0..job.stages {
             let b = blocks[i]
             let feed = states[i].clone()
             for key in sums[i].keys_view() { feed.insert(key.clone(), erythro.get_buffer(sums[i], key)?) }
             feed.insert("grad_norm", stage_scalar(p, b, stats.grad_norm)?)
-            states[i] = p.execute(b.adam, feed)?
-            states[i].insert("step", stage_scalar(p, b, step.to_f32())?)
+            updates.push(b.adam.clone())
+            inputs.push(move feed)
+        }
+        let next = p.execute_parallel(updates, inputs)?
+        for i in 0..job.stages {
+            states[i] = next[i].clone()
+            states[i].insert("step", stage_scalar(p, blocks[i], step.to_f32())?)
         }
         collect_live(p, states, [], [], [])?
+        stats.adam_ns = std.sys.Clock.now() - adam_start
     }
     stats.update_ns = std.sys.Clock.now() - start
     stats

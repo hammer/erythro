@@ -30,8 +30,8 @@ pub fn Stage.validation_error(s: Stage, c: Training) -> Option<str> {
     if s.first >= s.last || s.last > c.model.layers {
         return .Some("expected 0 <= first < last <= model.layers")
     }
-    if !(s.mode is "forward" | "backward" | "score") {
-        return .Some("expected stage mode forward, backward or score")
+    if !(s.mode is "forward" | "backward" | "accumulate" | "score") {
+        return .Some("expected stage mode forward, backward, accumulate or score")
     }
     if !(s.expert_parallel is 1 | 2) || c.model.variants.moe_experts % s.expert_parallel != 0 {
         return .Some("expert_parallel must be 1 or 2 and divide moe_experts")
@@ -59,7 +59,8 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
     m.batch /= c.microbatches
     let initial = s.first == 0
     let terminal = s.last == m.layers
-    let reverse = s.mode == "backward"
+    let fuse = s.mode == "accumulate"
+    let reverse = s.mode == "backward" || fuse
     let compute: DType = if c.compute == "bf16" { .BF16 } else { .F32 }
     let backward: DType = if c.head_backward == "compute" { compute } else { .F32 }
     let config = Vanilla {
@@ -104,9 +105,20 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
         if !initial { params.push(incoming) }
         let grads = grad(objective, params)
         if !initial { outputs.push(grads[bank.names.len()].named("dx")) }
-        for i in 0..bank.names.len() { outputs.push(grads[i].named("grad/${bank.names[i]}")) }
+        for i in 0..bank.names.len() {
+            if fuse {
+                // Add to one FP32 running sum in microbatch order. Only sum
+                // buffers have matching input and output names for donation.
+                let key = "sum/${bank.names[i]}"
+                let acc = input(key, bank.values[i].shape(), .F32)
+                outputs.push(acc.add(grads[i]).named(key))
+            } else {
+                outputs.push(grads[i].named("grad/${bank.names[i]}"))
+            }
+        }
     }
     let p = freeze(outputs)
+    p.donate = fuse
     p.precision = c.precision.clone()
     p
 }

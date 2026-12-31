@@ -54,6 +54,18 @@ test "stage accumulation donates only the sums and Adam donates only model and m
     assert add.inputs.len() == 2 * weights.len()
     assert add.outputs.len() == weights.len()
     assert add.mlir.contains("tf.aliasing_output")
+    stage.mode = "accumulate"
+    let combined = provide { Trace.Local } { stage.compile(c) }
+    let fused = port_shapes(combined.outputs)
+    let inputs = port_shapes(combined.inputs)
+    assert combined.mlir.contains("tf.aliasing_output")
+    assert fused.lookup("dx") == .Some([2, 4, 16])
+    for port in weights {
+        let key = "sum/${port.name}"
+        assert inputs.lookup(key) == .Some(port.shape.clone())
+        assert fused.lookup(key) == .Some(port.shape.clone())
+        assert fused.lookup("grad/${port.name}") is .None
+    }
     let adam = provide { Trace.Local } { stage_adam(weights, 2, 3, c.optimizer) }
     assert adam.outputs.len() == 3 * weights.len()
     assert adam.inputs.len() == 2 + 4 * weights.len()
