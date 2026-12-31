@@ -92,7 +92,10 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
-    let ids = selected.reshape([n * k])
+    let assignments = selected.reshape([n * k])
+    // Every owner sorts the same IDs. Replicating this small vector once
+    // lets the lookup below reuse the input to the sort.
+    let ids = if owners > 1 { assignments.constrain([""]) } else { assignments }
     let order = ids.argsort()
     let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     if owners > 1 {
