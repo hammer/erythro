@@ -44,8 +44,8 @@ def corpus(root, vocab, seed):
     return encode(train), encode(valid)
 
 
-def batches(options, mesh, source):
-    count = options.steps + 1
+def batches(options, mesh, source, validation_batches):
+    count = options.steps + validation_batches
     if source is None:
         data = belay.synthetic_batches(
             argparse.Namespace(**(vars(options) | dict(steps=count, fresh=True))),
@@ -56,15 +56,17 @@ def batches(options, mesh, source):
         return list(data)
     train, valid = source
     size = options.batch * options.length
-    if len(train) < options.steps * size or len(valid) < size:
+    if len(train) < options.steps * size or len(valid) < size * validation_batches:
         raise ValueError(
             f"insufficient distinct tokens, have {len(train)} train and {len(valid)} held out"
         )
     rows = train[: options.steps * size].reshape(
         options.steps, options.batch, options.length
     )
-    test = valid[:size].reshape(options.batch, options.length)
-    return [belay.batch_on_mesh(belay.example(row, 0), mesh) for row in [*rows, test]]
+    test = valid[: size * validation_batches].reshape(
+        validation_batches, options.batch, options.length
+    )
+    return [belay.batch_on_mesh(belay.example(row, 0), mesh) for row in [*rows, *test]]
 
 
 def state_projection(params, scan):
@@ -170,7 +172,7 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         leaves, tree = jax.tree.flatten(state)
         memory = belay.footprint(step.memory_analysis())
         prepared = perf_counter()
-        for batch in data[:-1]:
+        for batch in data[: options.steps]:
             leaves, metrics, _ = step(leaves, batch)
         jax.block_until_ready((leaves, metrics))
         trained = perf_counter()
@@ -189,7 +191,7 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         args = step.place(weights | belay.batch_inputs(first, options.microbatches))
         jax.block_until_ready(args)
         prepared = perf_counter()
-        for batch in data[:-1]:
+        for batch in data[: options.steps]:
             for index, buf in belay.place_batch(
                 batch, options.microbatches, slots, step
             ):
@@ -204,7 +206,9 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
     jax.block_until_ready(model)
     converted = perf_counter()
 
-    score = float(score_fn(model, data[-1]))
+    scores = [score_fn(model, batch) for batch in data[options.steps :]]
+    losses = [float(value) for value in scores]
+    score = float(np.mean(losses))
     end = perf_counter()
     if not np.isfinite(score):
         raise ArithmeticError(score)
@@ -214,6 +218,13 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         seed=options.seed,
         steps=options.steps,
         loss=score,
+        validation_losses=losses,
+        recipe=dict(
+            config=config,
+            attention=options.attention,
+            reference_window_bounds=options.reference_window_bounds,
+            device=jax.devices()[0].device_kind,
+        ),
         overlap=overlap,
         init=None if overlap else initialized - start,
         prepare=prepared - initialized,
@@ -232,6 +243,12 @@ def main():
         action="store_true",
         help="prepare the model, training step and validation executable concurrently",
     )
+    p.add_argument(
+        "--validation-batches",
+        type=int,
+        default=1,
+        help="score this many nonoverlapping validation batches with equal weight",
+    )
     p.add_argument("--engine", choices=("jax", "erythro"), required=True)
     p.add_argument(
         "--levanter",
@@ -248,11 +265,15 @@ def main():
     args = p.parse_args()
     common = args.flags[1:] if args.flags[:1] == ["--"] else args.flags
     base = belay.parse_args(common)
+    if args.validation_batches < 1:
+        p.error("--validation-batches must be positive")
     if base.tiny and args.levanter:
         p.error("use full vocabulary with --levanter")
     source = corpus(args.levanter, 16384, base.seed) if args.levanter else None
     with jax.set_mesh(mesh := belay.compact_grug_mesh(replica_axis_size=1)):
-        data = jax.block_until_ready(batches(base, mesh, source))
+        data = jax.block_until_ready(
+            batches(base, mesh, source, args.validation_batches)
+        )
         fingerprint = hashlib.sha256()
         for batch in data:
             for value in belay.batch_inputs(batch, 1).values():
