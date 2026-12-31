@@ -31,6 +31,12 @@ step = load_module(spec, runtime, strict=True)
 
 See [the test](test_expert_parallel.py) for the initial feeds. Carry forward the returned FP32 weights, moments, step counter and bias. Without an optimizer the block returns gradients and pending bias. The BF16 latent mode adds two shared experts and currently supports just the forward and gradient computation. The BF16 transport sums route derivatives in FP32. A [regression check](test_expert_parallel.py) uses derivatives of 1280, 1.25, −1280 and 1.25. Summing those contributions in BF16 lost half of the correct input gradient of 2.5 on CPU.
 
+### Match a decoder layer
+
+The block's default normalized gates sum to 2.5, following the Marin router. A standalone decoder with at least two selections uses 1.0. Pass `renorm=1.0` to `routed_mlp` and use zero routing bias to compare their first updates. For top-1 the decoder instead uses an unnormalized sigmoid, so a fixed gate sum cannot reproduce it.
+
+[The decoder comparison](test_expert_parallel.py) reconstructs the inputs of one attention-disabled layer, packs its expert matrices into the two-device layout and reserves enough capacity for every assignment. It scores the sharded output through the residual and language model head, then supplies the resulting cotangent to the block. It checks routes, loss, router and expert weights and both Adam moments against a complete decoder update. This requires two block invocations. Fusing the distributed block into decoder training and carrying bias across updates remain separate work.
+
 ### Which assignments survive?
 
 For `T` total tokens, `K` selections, `E` experts, `D` devices and capacity factor `f`, the one-wave implementation applies two limits.

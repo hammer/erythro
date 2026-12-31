@@ -38,6 +38,7 @@ def routed_mlp(
     hidden: int,
     implementation: str = "pooled",
     capacity_factor: float = 1.05,
+    renorm: float | None = None,
     compute: str = "fp32",
     activation: str = "swiglu",
     optimizer: dict | None = None,
@@ -47,6 +48,9 @@ def routed_mlp(
 
     The pooled transport requires only core dependencies. The named Marin
     transports load the optional Grug adapter on demand.
+
+    Set renorm=1 to match the standalone decoder for top-k with k >= 2.
+    The default uses the Blood router's Marin scaling.
 
     Supply an Adam configuration with clip=0, warmup=0 and min_ratio=1
     for a constant learning rate. Leave optimizer unset for the VJP alone.
@@ -76,6 +80,10 @@ def routed_mlp(
         width=width,
         hidden=hidden,
     )
+    if renorm is not None:
+        if not math.isfinite(renorm) or renorm <= 0:
+            raise ValueError("renorm must be finite and positive")
+        model["routing"]["renorm"] = renorm
     if optimizer is not None:
         model["optimizer"] = optimizer
     if latent and (width % 2 or compute != "bf16" or optimizer is not None):

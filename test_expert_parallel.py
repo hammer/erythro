@@ -1,13 +1,16 @@
 """Compare the distributed expert block to a local FP64 model and finite differences."""
 
+import json
 import unittest
 
 import jax
+import jax.numpy as jnp
 from ml_dtypes import bfloat16
 import numpy as np
 
 from experts import routed_mlp
-from host import Runtime, load_module
+from host import Runtime, jit, load_module
+from standalone import batch, initial_state, parameters
 
 
 def _example(ids, activation):
@@ -124,6 +127,105 @@ class ExpertParallelTests(unittest.TestCase):
                             np.testing.assert_allclose(
                                 got[name], after, atol=1e-6, err_msg=name
                             )
+
+    def test_sharded_update_matches_a_decoder_layer(self):
+        # At zero attention output, the decoder's expert input is exactly
+        # reconstructible from its token embeddings and two normalization gains.
+        tokens = np.array([[1, 1, 5, 1], [3, 5, 5, 3]], np.int32)
+        opt = dict(clip=0, b1=0, eps=1e-5, warmup=0, min_ratio=1)
+        model = dict(
+            width=4,
+            hidden=3,
+            heads=2,
+            kv_heads=1,
+            layers=1,
+            length=4,
+            vocab=8,
+            variants=dict(moe_experts=4, moe_top_k=2),
+        )
+        text = json.dumps(
+            dict(model=model, compute="fp32", z_loss=0, optimizer=opt, audit=True)
+        )
+        train = jit("train", text, strict=True)
+        state = initial_state(train, 17, False)
+        state["model.layers.0.self_attn.o_proj.weight"].fill(0)
+        score = jit("score", text, strict=True)(
+            parameters(state, False) | batch(tokens)
+        )
+        expected = train(state | batch(tokens))
+
+        def rms(x, name):
+            return (
+                x
+                * state[name + ".weight"]
+                / jnp.sqrt(jnp.mean(x * x, -1, keepdims=True) + 1e-5)
+            )
+
+        def bank(weights, prefix):
+            path = prefix + "model.layers.0.mlp."
+
+            def projection(kind):
+                return np.asarray(
+                    weights[path + f"experts.{kind}_proj.weight"]
+                ).swapaxes(1, 2)
+
+            return dict(
+                router=np.asarray(weights[path + "router.weight"]).T,
+                gate_up=np.concatenate([projection("gate"), projection("up")], -1),
+                down=projection("down"),
+            )
+
+        residual = rms(state["model.embed_tokens.weight"][tokens], "model.embed_norm")
+        x = rms(residual, "model.layers.0.post_attention_layernorm").reshape(8, 4)
+        runtime = Runtime()
+        block = load_module(
+            routed_mlp(
+                runtime,
+                devices=2,
+                tokens=8,
+                experts=4,
+                k=2,
+                width=4,
+                hidden=3,
+                capacity_factor=2,
+                renorm=1,
+                optimizer=opt,
+            ),
+            runtime,
+            strict=True,
+        )
+        feed = dict(x=np.asarray(x), bias=np.zeros(4, np.float32), step=state["step"])
+        for prefix in ("", "mu/", "nu/"):
+            feed.update({prefix + name: v for name, v in bank(state, prefix).items()})
+        # Use the actual sharded output and propagate the downstream loss back
+        # into the block. Its first call computes an unused zero-cotangent step.
+        result = block(feed | dict(cot=np.zeros_like(x)))
+        self.assertEqual(int(result["dropped"]), 0)
+        np.testing.assert_array_equal(
+            result["routes"],
+            np.asarray(score["model.layers.0.mlp.routes"]).reshape(8, 2),
+        )
+
+        def loss(y):
+            final = rms(residual + y.reshape(residual.shape), "model.norm")
+            logits = final[:, :-1] @ state["lm_head.weight"].T
+            return -jnp.take_along_axis(
+                jax.nn.log_softmax(logits), tokens[:, 1:, None], axis=2
+            ).mean()
+
+        value, cot = jax.value_and_grad(loss)(np.asarray(result["output"]))
+        np.testing.assert_allclose(value, expected["loss"], rtol=1e-6)
+        got = block(feed | dict(cot=np.asarray(cot)))
+        for prefix in ("", "mu/", "nu/"):
+            for name, ref in bank(expected, prefix).items():
+                np.testing.assert_allclose(
+                    got[prefix + name],
+                    ref,
+                    rtol=2e-5,
+                    atol=5e-7,
+                    equal_nan=False,
+                    err_msg=prefix + name,
+                )
 
     def test_bf16_input_pullback_retains_small_routes(self):
         # The first four experts get weight 0.625 each. Their derivatives
