@@ -91,6 +91,16 @@ def check(args, root):
         run = recipe | dict(resume=str(early), checkpoint=str(resumed))
         broken = dict(run, trial=dict(recipe["trial"], seeds=[99]))
         attempt(args, stages, 2, broken, reject=True)
+        if stages > 1:
+            # A crash partway through a save can leave individually valid stages
+            # at different, individually resumable steps. Keep the older one last.
+            first = root / "first"
+            attempt(args, stages, 2, recipe | dict(checkpoint=str(first), stop_after=1))
+            stale = early / f"stage-{stages - 1}"
+            original = stale.read_bytes()
+            stale.write_bytes((first / stale.name).read_bytes())
+            attempt(args, stages, 2, run, reject=True)
+            stale.write_bytes(original)
         continued = attempt(args, stages, 2, run)
         assert [step["step"] for step in continued["steps"]] == [3, 4]
         for i in range(stages):
