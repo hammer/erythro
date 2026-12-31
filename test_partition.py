@@ -6,19 +6,8 @@ import unittest
 import jax
 import numpy as np
 
+from check_distributed import example
 from host import emit, jit
-
-
-def example():
-    rng = np.random.default_rng(901)
-    x = rng.integers(-4, 4, size=(5, 8, 8)).astype(np.float32)
-    weight = np.arange(8, dtype=np.float32)
-    enabled = np.array([True, False, True, True, False])
-    x[~enabled] = np.nan
-    expected = weight.copy()
-    for batch in x[enabled]:
-        expected += 0.25 * (batch.mean(axis=0) - expected)
-    return dict(weight=weight, x=x, enabled=enabled), expected
 
 
 class PartitionTests(unittest.TestCase):

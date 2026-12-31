@@ -1,9 +1,10 @@
-"""Execute trusted Erythro artifacts. Only buffers and client discovery use JAX."""
+"""Execute trusted Erythro artifacts on local devices or a distributed mesh."""
 
 import io
 import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -11,8 +12,12 @@ from pathlib import Path
 import jax
 import ml_dtypes
 import numpy as np
+from jax.experimental import multihost_utils
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jaxlib import xla_client
+
+ShardReader = Callable[[tuple[slice, ...]], np.ndarray]
+Feed = Mapping[str, jax.Array | np.ndarray | ShardReader]
 
 BINARY = Path(__file__).resolve().with_name("erythro")
 DTYPES = {
@@ -43,24 +48,68 @@ class Port:
 
 @dataclass(frozen=True)
 class Runtime:
-    """Select local devices in mesh order. Set process-wide XLA_FLAGS before importing JAX."""
+    """Select devices in mesh order, defaulting to local execution."""
 
     backend: str = "cpu"
     device_ids: tuple[int, ...] = ()
     overrides: tuple[tuple[str, bool | int | float | str], ...] = ()
 
+    @classmethod
+    def global_mesh(cls, backend: str) -> "Runtime":
+        """Use all devices after a trainer has initialized jax.distributed."""
+        return cls(backend, tuple(d.id for d in jax.devices(backend)))
+
     def devices(self, count: int) -> list[jax.Device]:
-        available = {d.id: d for d in jax.local_devices(backend=self.backend)}
-        ids = self.device_ids or tuple(available)[:count]
+        local = jax.local_devices(backend=self.backend)
+        available = {d.id: d for d in jax.devices(self.backend)}
+        ids = self.device_ids or tuple(d.id for d in local[:count])
         if (
             len(ids) != count
             or len(set(ids)) != count
             or not set(ids) <= available.keys()
         ):
             raise ValueError(
-                f"need {count} distinct local {self.backend} devices, requested {ids}, available {list(available)}"
+                f"need {count} distinct {self.backend} devices, requested {ids}, available {list(available)}"
             )
-        return [available[i] for i in ids]
+        devices = [available[i] for i in ids]
+        if not set(devices).intersection(local):
+            raise ValueError("this process owns no devices in the mesh")
+        return devices
+
+
+@contextmanager
+def distributed_runtime(
+    coordinator: str,
+    processes: int,
+    rank: int,
+    *,
+    backend: str,
+    local_device_ids: tuple[int, ...] | None = None,
+    bind_address: str | None = None,
+    timeout: int = 300,
+) -> Iterator[Runtime]:
+    """Initialize before any device access. All ranks must enter together."""
+    jax.distributed.initialize(
+        coordinator_address=coordinator,
+        coordinator_bind_address=bind_address,
+        num_processes=processes,
+        process_id=rank,
+        local_device_ids=local_device_ids,
+        initialization_timeout=timeout,
+        shutdown_timeout_seconds=timeout,
+    )
+    try:
+        yield Runtime.global_mesh(backend)
+    finally:
+        compile_artifact.cache_clear()
+        jax.distributed.shutdown()
+
+
+def to_host(value: jax.Array) -> np.ndarray:
+    """Gather a small global result. All ranks must call this in the same order."""
+    if value.is_fully_addressable:
+        return np.asarray(value)
+    return multihost_utils.process_allgather(value, tiled=True)
 
 
 @dataclass(frozen=True)
@@ -74,8 +123,8 @@ class Executable:
     output_layouts: tuple
     handlers: tuple
 
-    def place(self, feed):
-        """Check a named feed once and return buffers in executable order."""
+    def place(self, feed: Feed) -> list[jax.Array]:
+        """Accept resident arrays, global NumPy data or per-shard index callbacks."""
         expected = {p.name for p in self.inputs}
         if expected != feed.keys():
             raise ValueError(
@@ -84,10 +133,19 @@ class Executable:
         args = []
         for port, layout in zip(self.inputs, self.input_layouts, strict=True):
             value = feed[port.name]
-            port.check(value)
             if port.dtype == "i64" and not jax.config.x64_enabled:
                 raise ValueError("set JAX_ENABLE_X64=1 to avoid narrowing int64 inputs")
-            if isinstance(value, jax.Array) and value.sharding == layout:
+            if not callable(value):
+                port.check(value)
+            if isinstance(value, np.ndarray) and not layout.is_fully_addressable:
+                value = value.__getitem__
+            if callable(value):
+                args.append(
+                    jax.make_array_from_callback(
+                        tuple(port.shape), layout, value, dtype=DTYPES[port.dtype]
+                    )
+                )
+            elif isinstance(value, jax.Array) and value.sharding == layout:
                 args.append(value)
             else:
                 args.append(jax.device_put(value, layout))
@@ -99,9 +157,7 @@ class Executable:
             return self.compiled.execute(args)
         return self.compiled.execute_sharded(args).consume_with_handlers(self.handlers)
 
-    def __call__(
-        self, feed: Mapping[str, jax.Array | np.ndarray]
-    ) -> dict[str, jax.Array]:
+    def __call__(self, feed: Feed) -> dict[str, jax.Array]:
         results = self.execute(self.place(feed))
         out = {}
         for port, value in zip(self.outputs, results, strict=True):
@@ -135,7 +191,9 @@ def load_module(spec, runtime: Runtime, strict: bool = False) -> Executable:
     dims = tuple(axis["size"] for axis in spec["mesh"])
     names = tuple(axis["name"] for axis in spec["mesh"])
     devices = runtime.devices(int(np.prod(dims)))
-    device = devices[0]
+    device = next(
+        d for d in devices if d.process_index == jax.process_index(runtime.backend)
+    )
     options = xla_client.CompileOptions()
     flags = dict(runtime.overrides)
     if strict:

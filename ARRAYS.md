@@ -1,0 +1,34 @@
+# Array transforms and distributed execution
+
+Use the CPU installation from the [README](README.md). Rebuild after editing the Blood package.
+
+```sh
+blood check && blood lint && blood test && blood test --engine native
+blood build --release
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 .venv/bin/python -m unittest test_indexing test_partition
+.venv/bin/python check_distributed.py
+```
+
+The [indexing test](test_indexing.py) runs two nested batch transforms and compares the output, pullback and tangent against JAX. Its gather uses repeated indices, with singleton dimensions on both operands. [The scan test](test_partition.py) checks discarded batches containing NaNs and confirms XLA donates only the recurrent weights.
+
+## Array operations
+
+[Tensor transforms](indexing.blood) use static nonnegative axes and nonempty dimensions.
+
+- `x.slice(axis, start, limit, stride)` uses an exclusive limit and a positive stride.
+- `x.pad(axis, low, high, interior)` inserts zeros before, after and between elements.
+- `x.concat(y, axis)` requires equal shapes on every other axis.
+- `x.take_along_axis(ids, axis)` requires valid nonnegative I32 indices of the same rank as `x`. Non-indexed dimensions broadcast. A repeated index accumulates all cotangents in the operand dtype.
+- [`x.bitcast(dtype)`](bitcast.blood) reinterprets the bits. Changing word size adds or consumes the trailing dimension. Use `cast` for numerical conversion. Run with `JAX_ENABLE_X64=1` when supplying I64 inputs. U32 comparisons use unsigned order.
+
+[`x.short_conv(weight, segments)`](short_conv.blood) accepts a batch of sequences of channel vectors, weights indexed by lag and channel, and I32 segment IDs. The first tap multiplies the current position. Give each document a distinct ID within its row. The operation composes slicing, padding and masked arithmetic. For an independent FP32 and BF16 check against Levanter, load the [pinned Belay environment](BELAY.md) and run `JAX_PLATFORMS=cpu .venv/bin/python check_short_conv.py`.
+
+## Scans and placement
+
+Differentiate the step before scanning. Use `step.scan(n).lower()` for local execution or `step.scan(n).partition(mesh)` for a named mesh. Input and output names identify carried state. Supply layouts for the full time-major input shapes, including a length-`n` Boolean `enabled` array. If donation is enabled, use returned state for the next scan. [The example](scan.blood) also uses `delta.constrain(["data", "model"])` to set the layout of an intermediate and its cotangent within each step. Constraints require partitioning.
+
+[The distributed check](check_distributed.py) starts two processes on loopback with two logical CPU devices each. It tests a gradient update over five batches, an embedding lookup with repeated IDs and a two-layer decoder. This checks process boundaries and collective execution on a single host. Cross-host GPU fabrics and failure recovery still need qualification.
+
+For a standalone job, every process should enter [`distributed_runtime`](host.py) with the same coordinator address and process count, a distinct rank and its local device IDs, before using JAX devices. In a trainer that already initialized JAX, call `Runtime.global_mesh(backend)` instead. Pass this runtime to `jit` for a partitioned program whose mesh spans all devices. Every process must issue the same sequence of collective operations.
+
+Pass an existing globally sharded array, a NumPy array covering the global shape, or a callable that reads a given global index from local storage. The callback sees only addressable slices. Outputs remain distributed. Use `value.addressable_shards` to consume local results and call `to_host(value)` on every rank when a small global result is needed on all hosts.
