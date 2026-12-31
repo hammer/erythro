@@ -53,8 +53,13 @@ def routed_mlp(
     capacity_factor: float = 1.05,
     compute: str = "fp32",
     activation: str = "swiglu",
+    optimizer: dict | None = None,
 ):
-    """Link one routed expert block on an explicit one-dimensional expert mesh."""
+    """Link a routed block, optionally carrying FP32 weights and AdamW moments.
+
+    Supply an Adam configuration with clip=0, warmup=0 and min_ratio=1
+    for a constant learning rate. Leave optimizer unset for the VJP alone.
+    """
     if implementation not in ("fixed_pooled_wave_all_to_all", "ragged_all_to_all"):
         raise ValueError(f"unsupported expert transport {implementation}")
     if devices < 2 or experts % devices or tokens % devices:
@@ -74,6 +79,8 @@ def routed_mlp(
         width=width,
         hidden=hidden,
     )
+    if optimizer is not None:
+        model["optimizer"] = optimizer
     spec = json.loads(emit("routed", json.dumps(model)))
     mesh = Mesh(runtime.devices(devices), ("expert",), axis_types=(AxisType.Explicit,))
 

@@ -38,6 +38,7 @@ pub struct RoutedMlp {
     hidden: u64
     activation: str = "swiglu"
     compute: str = "fp32"
+    optimizer: Option<Adam> = .None
 }
 
 /// Route in Blood, link the expert bank and its derivative, then pull the
@@ -49,18 +50,21 @@ pub fn RoutedMlp.compile(m: RoutedMlp) -> Artifact needs { Trace } {
     assert m.compute is "fp32" | "bf16" && m.activation is "swiglu" | "relu2"
     let d = if m.compute == "bf16" { DType.BF16 } else { DType.F32 }
     let up_width = if m.activation == "swiglu" { 2 * m.hidden } else { m.hidden }
+    let storage: DType = if m.optimizer is .Some(_) { .F32 } else { d }
     let x = input("x", [c.tokens, m.width], d)
-    let router = input("router", [m.width, c.experts], d)
+    let router = input("router", [m.width, c.experts], storage)
     let bias = input("bias", [c.experts], .F32)
-    let gate_up = input("gate_up", [c.experts, m.width, up_width], d)
-    let down = input("down", [c.experts, m.hidden, m.width], d)
+    let gate_up = input("gate_up", [c.experts, m.width, up_width], storage)
+    let down = input("down", [c.experts, m.hidden, m.width], storage)
     let cot = input("cot", x.shape(), d)
-    let logits = x.dot(router).cast(.F32)
+    let logits = x.dot(router.cast(d)).cast(.F32)
     // Grug casts the pending bias with the model, then promotes it for routing.
     let (ids, alpha, scores) = routing(logits, bias.cast(d).cast(.F32), c.k, c.renorm)
     let weights = scores.cast(d)
     let outputs = balance(c, logits.stop().sub(alpha.along(logits, 1)))
     load_metrics(mut outputs, c, logits, ids)
+    let up_compute = gate_up.cast(d)
+    let down_compute = down.cast(d)
     let y = bind(.LoopValue, x.shape(), d)
     let dropped = bind(.LoopValue, [], .I32)
     let dx = bind(.LoopValue, x.shape(), d)
@@ -69,7 +73,7 @@ pub fn RoutedMlp.compile(m: RoutedMlp) -> Artifact needs { Trace } {
     let dd = bind(.LoopValue, down.shape(), d)
     let call = KernelCall {
         name: "experts"
-        args: [x, ids, weights, gate_up, down, cot]
+        args: [x, ids, weights, up_compute, down_compute, cot]
         results: [y, dropped, dx, dw, dg, dd]
     }
     let g = vjp(weights, dw, [x, router])
@@ -99,5 +103,8 @@ pub fn RoutedMlp.compile(m: RoutedMlp) -> Artifact needs { Trace } {
     mesh.outputs.insert("drouter", ["", ""])
     mesh.outputs.insert("dgate_up", ["expert", "", ""])
     mesh.outputs.insert("ddown", ["expert", "", ""])
+    if m.optimizer is .Some(a) {
+        expert_update(mut outputs, mut mesh, a, [router, gate_up, down], [g[1], dg, dd])
+    }
     partition_call(freeze(outputs), mesh, .Some(move call))
 }

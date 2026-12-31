@@ -1,0 +1,33 @@
+namespace erythro
+
+/// Apply AdamW to the router and expert bank in the routed executable.
+/// Quantile bias comes from the histogram and stays outside Adam's moments.
+priv fn expert_update(mut outputs: Vec<Output>, mut mesh: Mesh, a: Adam, params: Vec<Tensor>, grads: Vec<Tensor>) needs { Trace } {
+    assert a.hyperball is .None && a.clip == 0.0
+    assert a.b1 >= 0.0 && a.b1 < 1.0 && a.b2 >= 0.0 && a.b2 < 1.0
+    assert a.eps > 0.0 && a.decay >= 0.0
+    let index = input("step", [], .F32)
+    let step = index.shift(1.0)
+    assert a.lr > 0.0 && a.warmup == 0 && a.min_ratio == 1.0
+    let rate = scalar(a.lr)
+    let bc1 = scalar(1.0).sub(scalar(a.b1.to_f32()).pow(step))
+    let bc2 = scalar(1.0).sub(scalar(a.b2.to_f32()).pow(step))
+    outputs.push(step.named("step"))
+    mesh.inputs.insert("step", [])
+    mesh.outputs.insert("step", [])
+    for i in 0..params.len() {
+        let param = params[i]
+        let .Input(name) = Trace.read(param).op else { assert false }
+        let .Some(layout) = mesh.inputs.lookup(name) else { assert false }
+        let d = adam_direction(a, name, grads[i].cast(.F32), bc1, bc2)
+        let delta = d.update.add(param.scale(a.decay)).mul(rate.expand(param.shape(), []))
+        outputs.push(param.sub(delta).named(name))
+        outputs.push(d.first.named("mu/$name"))
+        outputs.push(d.second.named("nu/$name"))
+        mesh.outputs.insert(name.clone(), layout.clone())
+        for moment in ["mu/$name", "nu/$name"] {
+            mesh.inputs.insert(moment.clone(), layout.clone())
+            mesh.outputs.insert(moment.clone(), layout.clone())
+        }
+    }
+}
