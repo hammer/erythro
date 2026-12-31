@@ -5,7 +5,7 @@ Start with [the two-layer example](examples/deepseek-tiny.json). It runs a dense
 From the workspace root, after [installing Blood and the CPU plugin](../docs/PJRT.md), run
 
 ```sh
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 blood build rill.main --release -o rill/run
 ./rill/run train .pjrt rill/examples/deepseek-tiny.json
 ./rill/run plan rill/examples/deepseek-v2-lite.json

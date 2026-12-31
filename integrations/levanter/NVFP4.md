@@ -1,6 +1,6 @@
 # Replay one NVFP4 expert projection
 
-[Marin’s backward audit](https://github.com/marin-community/marin/issues/13695#issuecomment-7892293451) found that a projection could produce the expected forward result while differentiating with the original inputs. [Erythro #19](https://github.com/hammer/erythro/issues/19) checks where the first difference appears, from the saved operands to the first nonzero update. The [MXFP8-only controls](MXFP8.md) remain separate.
+[Marin’s backward audit](https://github.com/marin-community/marin/issues/13695#issuecomment-7892293451) found that a projection could produce the expected forward result while differentiating with the original inputs. [Hemax #19](https://github.com/hammer/hemax/issues/19) checks where the first difference appears, from the saved operands to the first nonzero update. The [MXFP8-only controls](MXFP8.md) remain separate.
 
 ## CPU reference and grouped products
 
@@ -8,7 +8,7 @@ Use [Blood 0.0.28 and Clang 18](../../docs/VALIDATION.md) on Linux x86-64. Run f
 
 ```sh
 blood check && blood lint && blood test
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 uv venv --python 3.12 .venv-pjrt
 uv pip install --python .venv-pjrt/bin/python -r integrations/levanter/pjrt-requirements.txt
 .venv-pjrt/bin/python -m unittest discover -s integrations/levanter -p test_nvfp4.py
@@ -57,13 +57,13 @@ git worktree remove "$baseline"
 
 ## Native Blackwell checks
 
-Use an SM100 GPU, CUDA 13.0 nvcc on PATH and the saved CPU fixture. Run the conversion and matrix checks separately. On a fresh host, build the same Erythro binary or copy the Linux x86-64 executable along with the scripts, CUDA source and fixture.
+Use an SM100 GPU, CUDA 13.0 nvcc on PATH and the saved CPU fixture. Run the conversion and matrix checks separately. On a fresh host, build the same Hemax binary or copy the Linux x86-64 executable along with the scripts, CUDA source and fixture.
 
 ```sh
 uv venv --python 3.12 .venv-gpu
 uv pip install --python .venv-gpu/bin/python numpy==2.3.5 torch==2.9.1
 .venv-gpu/bin/python integrations/levanter/check_rounding.py
-.venv-gpu/bin/python integrations/levanter/native_fp4.py --erythro ./erythro --projections /tmp/experts.json
+.venv-gpu/bin/python integrations/levanter/native_fp4.py --hemax ./hemax --projections /tmp/experts.json
 ```
 
 [The CUDA probe](native_rounding.cu) converts four FP32 lanes at a time. For stochastic E4M3, the CPU uses the low halfword, its bit reversal, the high halfword and its bit reversal, following [Marin’s device replay](https://github.com/marin-community/marin/issues/13695#issuecomment-7877221178). The [matrix check](native_fp4.py) packs Blood’s codes and scale bytes into cuBLASLt tiles. It uses FP32 output and disables fast accumulation. The normal-input case reports differences without applying a tolerance threshold. It repeats the same packets three times and isolates the first differing weight-gradient dot product.

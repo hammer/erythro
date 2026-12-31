@@ -1,21 +1,21 @@
-# Run Erythro from Blood through PJRT
+# Run Hemax from Blood through PJRT
 
-Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](../rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Erythro C++ runtime.
+Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](../rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Hemax C++ runtime.
 
 ## Build and run on Linux x86-64
 
 Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18 for linking, Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
 
 ```sh
-blood check && blood test && blood build erythro.main --release -o erythro
+blood check && blood test && blood build hemax.main --release -o hemax
 ./scripts/pjrt/build_native.sh .pjrt
-./erythro native-check .pjrt
-./erythro native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
+./hemax native-check .pjrt
+./hemax native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
 ```
 
-[The installer](../scripts/pjrt/pjrt_artifacts.sh) verifies the SHA-256 digests of the [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before extracting the plugin. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/erythro/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./scripts/checks/check_pjrt_cache.sh .pjrt`.
+[The installer](../scripts/pjrt/pjrt_artifacts.sh) verifies the SHA-256 digests of the [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before extracting the plugin. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/hemax/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./scripts/checks/check_pjrt_cache.sh .pjrt`.
 
-The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted directory because the plugin executes native code. Let Erythro load and initialize it. The CLI retains the initialized library for subsequent sessions and assumes exclusive control of first load. Preloading the plugin or opening the first sessions concurrently is unsupported. See [other backends](PLUGINS.md) for CUDA and experimental ROCm and TPU support. Graph-only commands and ordinary Blood tests work offline without plugins.
+The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted directory because the plugin executes native code. Let Hemax load and initialize it. The CLI retains the initialized library for subsequent sessions and assumes exclusive control of first load. Preloading the plugin or opening the first sessions concurrently is unsupported. See [other backends](PLUGINS.md) for CUDA and experimental ROCm and TPU support. Graph-only commands and ordinary Blood tests work offline without plugins.
 
 `native-check` executes the [Blood numerical checks](../cli/native.blood). They cover first and second derivatives, top-1 and top-2 routing, ties, expert counts, FP32 accumulation of a repeated-index BF16 embedding gradient, and rejection of stale or mismatched buffers.
 
@@ -24,10 +24,10 @@ The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted d
 ```sh
 moe='{"compute":"fp32","audit":true,"donate":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
 trial='{"steps":24,"seeds":[31,17,37],"files":["model/llama.blood","core/trace.blood"]}'
-./erythro native .pjrt "$moe" "$trial"
+./hemax native .pjrt "$moe" "$trial"
 ```
 
-The first JSON argument is a [Training](../model/training.blood) recipe. Inspect its defaults with `./erythro config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
+The first JSON argument is a [Training](../model/training.blood) recipe. Inspect its defaults with `./hemax config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
 
 - The example consumes 3,072 training bytes and 128 validation bytes. Each row masks its final target. The runner rejects short files and exact row overlap across splits. Check for near-duplicates and shifted copies separately. The example tests execution on a small sample.
 - Without files the runner counts up modulo the vocabulary, reserving distinct starting tokens for validation. It prepares all requested batches in host memory. Use small trials.
@@ -40,7 +40,7 @@ The first JSON argument is a [Training](../model/training.blood) recipe. Inspect
 For repeated trials with the same graph, set a private directory for the [executable cache](../pjrt/pjrt_cache.blood). This option uses the OpenSSL 3 runtime library (`libcrypto.so.3`). The executable cache is separate from the download cache. Try two invocations in the same shell.
 
 ```sh
-export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
+export HEMAX_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
 ./rill/run train .pjrt rill/examples/mesh.json
 ./rill/run train .pjrt rill/examples/mesh.json
 ```
@@ -56,11 +56,11 @@ The [generator](../tools/generate_pjrt.py) uses Clang and the verified C header 
 ```sh
 ./scripts/pjrt/pjrt_artifacts.sh --header .pjrt
 python tools/generate_pjrt.py --check .pjrt/pjrt_c_api.h
-./erythro pjrt-probe .pjrt/pjrt_cpu.so
-./erythro pjrt-derivative .pjrt/pjrt_cpu.so
+./hemax pjrt-probe .pjrt/pjrt_cpu.so
+./hemax pjrt-derivative .pjrt/pjrt_cpu.so
 ```
 
-The two Blood commands load the plugin directly. The [derivative example](../pjrt/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./erythro native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
+The two Blood commands load the plugin directly. The [derivative example](../pjrt/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./hemax native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
 
 ## Use PJRT in a Blood workload
 
@@ -92,6 +92,6 @@ For a split input, pass the global shape, contiguous data and zero-based split d
 
 ## Runtime boundaries
 
-- The Erythro native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](../rill/README.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](../rill/PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
+- The Hemax native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](../rill/README.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](../rill/PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
 - The [optional reference suite](../integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

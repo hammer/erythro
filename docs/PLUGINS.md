@@ -50,7 +50,7 @@ Try `./scripts/pjrt/pjrt.sh run .pjrt rocm train rill/examples/moe.json` or subs
 
 ## Offline installs and verification
 
-Pinned downloads use the [shared cache](PJRT.md#build-and-run-on-linux-x86-64) under `${XDG_CACHE_HOME:-$HOME/.cache}/erythro/pjrt/<sha256>/`. Prime it on a connected machine or place the original files under their exact names in the installation directory. Keep the directories private. Loading a plugin executes native code.
+Pinned downloads use the [shared cache](PJRT.md#build-and-run-on-linux-x86-64) under `${XDG_CACHE_HOME:-$HOME/.cache}/hemax/pjrt/<sha256>/`. Prime it on a connected machine or place the original files under their exact names in the installation directory. Keep the directories private. Loading a plugin executes native code.
 
 To supply your own plugin, get its digest from a trusted source and run
 

@@ -13,7 +13,7 @@ blood build rill.main --release -o rill/run
 
 Compare the [plan](../rill/README.md#first-run) before and after the edit. A change to the number of experts should affect parameter counts. Changing a seed should leave the graph alone. A changed fingerprint tells you to inspect the graph. It cannot establish mathematical correctness.
 
-For the underlying training graph, run `blood build erythro.main --release -o erythro` followed by `./erythro train '{"scan_layers":true}'`. The JSON includes named inputs and outputs and the StableHLO module. For a smaller summary, [the optional graph tool](../tools/query.py) needs only Python’s standard library and the built executable.
+For the underlying training graph, run `blood build hemax.main --release -o hemax` followed by `./hemax train '{"scan_layers":true}'`. The JSON includes named inputs and outputs and the StableHLO module. For a smaller summary, [the optional graph tool](../tools/query.py) needs only Python’s standard library and the built executable.
 
 ## Compare a pair
 
@@ -45,14 +45,14 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 | New mathematical behavior | An independent numerical expectation. See the [reference suite](../integrations/levanter/VALIDATION.md#where-to-test-a-change) for finite differences and comparisons. |
 | Device-specific behavior | [GPU checks](../rill/README.md#measure-gpu-performance) on the intended backend |
 
-## Use Erythro without the decoder
+## Use Hemax without the decoder
 
 ```sh
 ./scripts/pjrt/build_native.sh .pjrt
 ./scripts/checks/check_core.sh .pjrt
 ```
 
-[This example](../scripts/checks/check_core.sh) creates an independent workspace with `core/` and `pjrt/`. It verifies that a pure `erythro_core` package traces and lowers with no FFI capability, then builds a small `erythro_pjrt` application that differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
+[This example](../scripts/checks/check_core.sh) creates an independent workspace with `core/` and `pjrt/`. It verifies that a pure `hemax_core` package traces and lowers with no FFI capability, then builds a small `hemax_pjrt` application that differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
 
 ## How a training step reaches XLA
 

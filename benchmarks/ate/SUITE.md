@@ -1,10 +1,10 @@
 # Measure effort against two PithTrain revisions
 
-Use [suite.py](suite.py) for [#17](https://github.com/hammer/erythro/issues/17). The [original pilot](README.md) remains reproducible with its earlier two-arm driver.
+Use [suite.py](suite.py) for [#17](https://github.com/hammer/hemax/issues/17). The [original pilot](README.md) remains reproducible with its earlier two-arm driver.
 
 ## Freeze the design
 
-From the Erythro workspace, check the plan without starting agents, installing environments or allocating GPUs.
+From the Hemax workspace, check the plan without starting agents, installing environments or allocating GPUs.
 
 ~~~sh
 rev=$(git rev-parse HEAD)

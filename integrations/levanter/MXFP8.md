@@ -1,10 +1,10 @@
 # Check MXFP8 numerics and expert layouts
 
-[Blood's MXFP8 implementation](../../core/mxfp8.blood) produces E4M3FN values, E8M0FNU scales and packed byte rows. Its matrix products simulate block scaling on ordinary FP32 or BF16 dots. This lets a CPU catch rounding, layout and gradient mistakes before testing a fused kernel on a GB200. [Issue #8](https://github.com/hammer/erythro/issues/8) tracks SM100 GEMMs and end-to-end throughput separately.
+[Blood's MXFP8 implementation](../../core/mxfp8.blood) produces E4M3FN values, E8M0FNU scales and packed byte rows. Its matrix products simulate block scaling on ordinary FP32 or BF16 dots. This lets a CPU catch rounding, layout and gradient mistakes before testing a fused kernel on a GB200. [Issue #8](https://github.com/hammer/hemax/issues/8) tracks SM100 GEMMs and end-to-end throughput separately.
 
 ## Reproduce
 
-Run from the Erythro repository root. Use the [basic CPU installation](VALIDATION.md#install-the-jax-cpu-environment) for the independent NumPy test. For the Grug comparison, follow [the Belay installation](BELAY.md#install) including the pinned Marin checkout.
+Run from the Hemax repository root. Use the [basic CPU installation](VALIDATION.md#install-the-jax-cpu-environment) for the independent NumPy test. For the Grug comparison, follow [the Belay installation](BELAY.md#install) including the pinned Marin checkout.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python -m unittest discover -s integrations/levanter -p test_mxfp8.py
@@ -38,4 +38,4 @@ JAX_PLATFORMS=cpu .venv/bin/python integrations/levanter/check_offload.py
 XLA_FLAGS="--xla_gpu_enable_host_memory_offloading=true" JAX_PLATFORMS=cuda,cpu .venv/bin/python integrations/levanter/check_offload.py
 ```
 
-The check compares every result against an otherwise identical resident program for three steps. Inspect both host and device arguments, outputs, aliases and temporary bytes. Moving persistent state to the host can increase the temporary allocation. Measure total device memory and synchronized step time on a realistic workload before adopting the layout. Full expert-state offload and split backward remain open in [issue #8](https://github.com/hammer/erythro/issues/8).
+The check compares every result against an otherwise identical resident program for three steps. Inspect both host and device arguments, outputs, aliases and temporary bytes. Moving persistent state to the host can increase the temporary allocation. Measure total device memory and synchronized step time on a realistic workload before adopting the layout. Full expert-state offload and split backward remain open in [issue #8](https://github.com/hammer/hemax/issues/8).

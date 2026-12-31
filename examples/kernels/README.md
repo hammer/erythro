@@ -1,30 +1,30 @@
 # Replace a training kernel
 
-The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Erythro](../../docs/PJRT.md#build-and-run-on-linux-x86-64) and [Rill](../../rill/README.md#first-run) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
+The [Blood linker](../../core/linker.blood) swaps a training operation while keeping the held-out scorer fixed. [Build Hemax](../../docs/PJRT.md#build-and-run-on-linux-x86-64) and [Rill](../../rill/README.md#first-run) first. Paths resolve from the working directory. Run from the repository root with trusted inputs.
 
 ## Compare a StableHLO function with the built-in gradient
 
 When a token appears twice, both occurrences must contribute to its embedding gradient. [embedding.mlir](embedding.mlir) adds those contributions with a scatter. The [paired recipe](../../rill/examples/kernels.json) runs the built-in and linked versions on identical inputs for six updates per seed.
 
 ```sh
-./erythro kernels '{"compute":"fp32","linked_embedding":true}'
+./hemax kernels '{"compute":"fp32","linked_embedding":true}'
 ./rill/run compare .pjrt rill/examples/kernels.json
 ./scripts/checks/check_kernels.sh .pjrt
 ```
 
 Expect two ties on CPU. The [check](../../scripts/checks/check_kernels.sh) then substitutes [a deliberately wrong gradient](zero.mlir) at the same path. This must change the result and invalidate an earlier checkpoint.
 
-For a single FP32 run, put the binding in the training object. For Erythro’s default BF16 setting use [embedding_bf16.mlir](embedding_bf16.mlir) instead. It adds repeated rows in FP32 and rounds once at the end.
+For a single FP32 run, put the binding in the training object. For Hemax’s default BF16 setting use [embedding_bf16.mlir](embedding_bf16.mlir) instead. It adds repeated rows in FP32 and rounds once at the end.
 
 ```sh
 model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding.mlir"}]}'
 ./rill/run plan "{\"training\":$model}"
-./erythro native .pjrt "$model" '{"steps":6,"seeds":[31]}'
+./hemax native .pjrt "$model" '{"steps":6,"seeds":[31]}'
 ```
 
 ## Choose the signature
 
-`./erythro kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file or an `ffi` object. Omit flags and bindings for built-in operations.
+`./hemax kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file or an `ffi` object. Omit flags and bindings for built-in operations.
 
 | Training flag | Required functions |
 | --- | --- |
@@ -42,12 +42,12 @@ The [importer](../../core/kernel_text.blood) checks the entry signature and give
 
 ```sh
 g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o .pjrt/embedding.so
-model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./.pjrt/embedding.so","handler":"erythro_embedding_vjp"}}]}'
+model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./.pjrt/embedding.so","handler":"hemax_embedding_vjp"}}]}'
 ./rill/run train .pjrt "{\"training\":$model}" --allow-ffi
 ./scripts/checks/check_kernels.sh .pjrt .pjrt/embedding.so
 ```
 
-Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./erythro native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
+Review the library before passing `--allow-ffi`. Loading it executes native code. Put this flag last for Rill training or comparisons, or after the trial argument for `./hemax native`. Rill’s `plan` reads the library for the graph fingerprint without loading it.
 
 Use a matching platform. The gate accepts a single device. See the sharding rules below for embeddings and expert projections. Handlers must validate shapes and dtypes. Buffers default to compact row-major order. For explicit layouts, attributes or aliasing, set `options` inside `ffi`. For instance, the [gate](../../cli/native_ffi.blood) takes a column-major matrix, a weight vector and a mask. The handler checks that the result reuses the first input buffer.
 
@@ -107,7 +107,7 @@ For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.Stab
 
 ## Compare embedding implementations on H100
 
-Build Erythro and Rill in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
+Build Hemax and Rill in release mode, install the [CUDA plugin](../../docs/PJRT.md) in `.pjrt` and set `include` to the XLA FFI header directory. The driver needs Python and NumPy. All updates run in native Blood processes.
 
 ~~~sh
 nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
@@ -116,7 +116,7 @@ python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embeddin
 python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
 ~~~
 
-The timing command starts with the paired recipe, tests the MoE mesh and forces repeated IDs on each shard. It compares the entire optimizer state, including the first moment which contains the embedding gradient, and all expert counts. It then runs three alternating pairs of cold and fresh-process restart trials for each implementation. Each trial has ten warmup steps and 100 synchronized measurements. Cold means an empty Erythro executable cache. Driver and operating-system caches may persist across trials. Use an unused directory for the separate profile command. It reports static optimized HLO instruction counts in the larger of the two compiled modules. A static count does not measure the time spent in a kernel.
+The timing command starts with the paired recipe, tests the MoE mesh and forces repeated IDs on each shard. It compares the entire optimizer state, including the first moment which contains the embedding gradient, and all expert counts. It then runs three alternating pairs of cold and fresh-process restart trials for each implementation. Each trial has ten warmup steps and 100 synchronized measurements. Cold means an empty Hemax executable cache. Driver and operating-system caches may persist across trials. Use an unused directory for the separate profile command. It reports static optimized HLO instruction counts in the larger of the two compiled modules. A static count does not measure the time spent in a kernel.
 
 | Operation | Supported layout | Limits |
 |---|---|---|

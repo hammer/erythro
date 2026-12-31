@@ -1,12 +1,12 @@
 # Measure one Belay edit
 
-The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Erythro emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
+The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Hemax emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
 
-For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.
+For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](#where-does-hemax-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.
 
 ## Install
 
-Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run these commands in Bash from the Erythro repository root. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
+Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run these commands in Bash from the Hemax repository root. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
 
 ```sh
 git init -q ../marin-belay
@@ -15,7 +15,7 @@ git -C ../marin-belay checkout --detach FETCH_HEAD
 export BELAY="$(realpath ../marin-belay)"
 export PYTHONPATH="$BELAY:$(printf '%s:' "$BELAY"/lib/*/src)"
 blood check && blood lint && blood test && blood test --engine native
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r integrations/levanter/belay-requirements.txt
 ```
@@ -51,10 +51,10 @@ unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
 ```
 
 - **Scalar tuning.** `--runtime-scale` passes the same replicated FP32 query multiplier to both executables. `--edit` restarts from the same seed with a different multiplier. The initializer and the two compiled steps are reused. A `reused` record has zero compile time. The benchmark still initializes fresh state, prepares each batch and synchronizes. Checkpoint metadata includes the scalar. [The check](check_edits.py) compares each implementation with its static version on two successive updates.
-- **Changing depth.** `--scan-layers` stacks parameters, stores layer inputs and recomputes each layer in reverse. It changes the Erythro state layout. Start a new checkpoint when toggling it. The [gradient test](test_runtime.py) compares one and three layers to unrolling. The loop can run inside gradient accumulation.
-- **Frontend and compiler.** [The probe](frontends.py) alternates order and varies the static scale at each depth. `ready_ms` ends at an in-memory module. Erythro’s measurement includes JSON decoding and an independent MLIR parse. Grug’s includes tracing and lowering. `--compile` measures direct text and MLIR bytecode through uncached XLA loads. Each total charges only the work on that path. Bytecode pays for conversion because Blood emits text. The Grug comparison uses CPU reference attention.
+- **Changing depth.** `--scan-layers` stacks parameters, stores layer inputs and recomputes each layer in reverse. It changes the Hemax state layout. Start a new checkpoint when toggling it. The [gradient test](test_runtime.py) compares one and three layers to unrolling. The loop can run inside gradient accumulation.
+- **Frontend and compiler.** [The probe](frontends.py) alternates order and varies the static scale at each depth. `ready_ms` ends at an in-memory module. Hemax’s measurement includes JSON decoding and an independent MLIR parse. Grug’s includes tracing and lowering. `--compile` measures direct text and MLIR bytecode through uncached XLA loads. Each total charges only the work on that path. Bytecode pays for conversion because Blood emits text. The Grug comparison uses CPU reference attention.
 - **Source changes.** [The workflow test](edit_workflow.py) copies the Blood workspace and Python drivers into a temporary Git repository, builds a baseline and alternates two and three layers. It edits Adam’s first decay coefficient in the copies of [the Blood optimizer](../../model/optimizer.blood) and [the reference step](edit_step.py). Each engine gets a fresh Python process with the persistent compilation cache disabled. `elapsed` includes any Blood rebuild, Python startup, imports, Grug initialization, two training steps, conversion to Grug for scoring, evaluation on a third synthetic batch and process exit. Copying the files, the initial release build and writing the edit are outside the timer. The test uses a single CPU and checks agreement on the held-out loss. Its results say little about actual language modeling quality.
-- **Linked attention.** `--link-attention` uses the selected Grug backend for both implementations. Blood emits two typed function calls. [The linker](packed.py) lowers Grug’s packed attention and vector–Jacobian product with JAX and merges them into the training module before XLA compilation. It uses local MLIR bytecode because the module is already in memory. The standard Erythro path still takes direct text. Each linked compile reports `emit` and `link` separately, both included in `lower`. The backward function can recompute forward work. [The kernel probe](check_attention.py) checks nonuniform segments, repeated vectors, causal masking and all three gradients against independent NumPy equations. Only use contiguous packed documents with distinct segment IDs within each row for FA4.
+- **Linked attention.** `--link-attention` uses the selected Grug backend for both implementations. Blood emits two typed function calls. [The linker](packed.py) lowers Grug’s packed attention and vector–Jacobian product with JAX and merges them into the training module before XLA compilation. It uses local MLIR bytecode because the module is already in memory. The standard Hemax path still takes direct text. Each linked compile reports `emit` and `link` separately, both included in `lower`. The backward function can recompute forward work. [The kernel probe](check_attention.py) checks nonuniform segments, repeated vectors, causal masking and all three gradients against independent NumPy equations. Only use contiguous packed documents with distinct segment IDs within each row for FA4.
 
 ## Set up one H100 host
 
@@ -82,18 +82,18 @@ OPENBLAS_NUM_THREADS=1 .venv/bin/python integrations/levanter/check_attention.py
   --attention gpu_fa4_cute --link-attention --scan-layers --first jax --replay
 ```
 
-To reproduce the [four-way test](https://github.com/hammer/erythro/issues/2#issuecomment-8238773044), omit `--replay` and keep `--attention gpu_fa4_cute` on Grug. Run four processes with the following options.
+To reproduce the [four-way test](https://github.com/hammer/hemax/issues/2#issuecomment-8238773044), omit `--replay` and keep `--attention gpu_fa4_cute` on Grug. Run four processes with the following options.
 
-| Erythro flags | Run order |
+| Hemax flags | Run order |
 | --- | --- |
-| Omit both flags | `--first erythro` |
+| Omit both flags | `--first hemax` |
 | `--scan-layers` | `--first jax` |
 | `--link-attention` | `--first jax` |
-| `--link-attention --scan-layers` | `--first erythro` |
+| `--link-attention --scan-layers` | `--first hemax` |
 
 Allow extra time for the loop with materialized attention.
 
-Use these two runs for the unrolled linked path. Keep the 720-step timing separate from replay. The second run measures a repeated Grug step and both Erythro attention implementations on the same incoming state.
+Use these two runs for the unrolled linked path. Keep the 720-step timing separate from replay. The second run measures a repeated Grug step and both Hemax attention implementations on the same incoming state.
 
 ```sh
 .venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --fresh --steps 720 \
@@ -112,30 +112,30 @@ time_edits() {
       --attention gpu_fa4_cute --link-attention "$@"
 }
 time_edits --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
-time_edits --first erythro --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
+time_edits --first hemax --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
 time_edits --scan-layers --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
-time_edits --scan-layers --first erythro --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
+time_edits --scan-layers --first hemax --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
 time_edits --runtime-scale --first jax --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
 ```
 
 Discard the first configuration of each process for warm comparisons. Group each variant with its paired Grug control. The two-update value is `through_two`. For eight steps, add `lower`, `compile` and `step_time_total`, using zero for the first two on a reused configuration. Do not add `emit` or `link` a second time. Report `init` separately because state initialization is shared. Use different processes to measure the first use of CUDA and FA4, which otherwise favors the second compiler.
 
-## Where does Erythro save time or memory?
+## Where does Hemax save time or memory?
 
-The [matched systems test](https://github.com/hammer/erythro/issues/6#issuecomment-8239627516) holds FlashAttention-4 (FA4) fixed. All rows use fresh synthetic tokens, BF16, batch 128 and length 4,096 on eight H100s. The median covers 32 synchronized updates after five warmups. Each row had its own Grug control.
+The [matched systems test](https://github.com/hammer/hemax/issues/6#issuecomment-8239627516) holds FlashAttention-4 (FA4) fixed. All rows use fresh synthetic tokens, BF16, batch 128 and length 4,096 on eight H100s. The median covers 32 synchronized updates after five warmups. Each row had its own Grug control.
 
-| Erythro configuration | Step | Grug step | Estimated GiB per GPU | Grug GiB |
+| Hemax configuration | Step | Grug step | Estimated GiB per GPU | Grug GiB |
 | --- | ---: | ---: | ---: | ---: |
 | Unrolled, linked attention | 61.00 ms | 65.59 ms | 16.39 | 3.82 |
 | Also link loss and embedding gradient | **52.57 ms** | 64.94 ms | 10.56 | 3.82 |
 | Also loop over layers | 65.18 ms | 64.61 ms | 3.83 | 3.82 |
 | Also reduce the loss tile to 2,048 | 65.81 ms | 64.32 ms | **2.56** | 3.82 |
 
-The speedup persisted for [720 updates](https://github.com/hammer/erythro/issues/6#issuecomment-8240338219). With the unrolled decoder and three linked kernels, the median was **53.40 ms versus 65.76 ms** for Grug. That saved 18.8% in step time and used 2.76 times the estimated memory. The distance between the final weights reached 74.3% of the Grug weight norm despite nearly equal losses on random data.
+The speedup persisted for [720 updates](https://github.com/hammer/hemax/issues/6#issuecomment-8240338219). With the unrolled decoder and three linked kernels, the median was **53.40 ms versus 65.76 ms** for Grug. That saved 18.8% in step time and used 2.76 times the estimated memory. The distance between the final weights reached 74.3% of the Grug weight norm despite nearly equal losses on random data.
 
 For a smaller footprint, a follow-up with the layer loop and a 4,096-column tile used **2.56 GiB** at 65.07 ms versus 64.30 ms for Grug over 60 timed updates. Grug kept its release loss tile throughout. Compilation, input preparation and validation are outside these timers.
 
-[Two-way replay](https://github.com/hammer/erythro/issues/2#issuecomment-8239801932) found that even from identical weights and moments, individual updates can differ substantially. Disabling XLA excess precision on both trainers shrank some discrepancies and also moved the Grug control. Track gradient drift and rankings alongside speed. The [release data test](#what-would-qualify-as-a-belay-comparison) remains open.
+[Two-way replay](https://github.com/hammer/hemax/issues/2#issuecomment-8239801932) found that even from identical weights and moments, individual updates can differ substantially. Disabling XLA excess precision on both trainers shrank some discrepancies and also moved the Grug control. Track gradient drift and rankings alongside speed. The [release data test](#what-would-qualify-as-a-belay-comparison) remains open.
 
 ## Reproduce the original controls
 
@@ -147,7 +147,7 @@ run_belay() {
 }
 run_belay --fresh --steps 8 --first jax \
   --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75
-run_belay --fresh --steps 8 --first erythro \
+run_belay --fresh --steps 8 --first hemax \
   --edit 0.75 --edit 1.25 --edit 0.875 --edit 1.125
 run_belay --fresh --first jax --steps 720 --save paired.npz
 .venv/bin/python integrations/levanter/belay.py --batch 128 --length 4096 --attention reference \
@@ -159,12 +159,12 @@ Synthetic inputs have a repeated ID at the start of each row and an EOS boundary
 
 ### Read the JSON records
 
-- `lower` and `compile` are seconds. The Erythro frontend includes starting the compiled Blood program. The JAX frontend includes tracing and any required kernel setup. `through_two` adds both times and two synchronized updates. The first scheduled learning rate is zero, so the second update is the first to change weights. These timings exclude imports, initial state creation, rebuilding Blood after source edits, data transfer, validation and checkpoint I/O.
+- `lower` and `compile` are seconds. The Hemax frontend includes starting the compiled Blood program. The JAX frontend includes tracing and any required kernel setup. `through_two` adds both times and two synchronized updates. The first scheduled learning rate is zero, so the second update is the first to change weights. These timings exclude imports, initial state creation, rebuilding Blood after source edits, data transfer, validation and checkpoint I/O.
 - `median_ms`, `p10_ms` and `p90_ms` cover synchronized updates after five warmups by default. `step_time_total` includes warmups. The two paths alternate who goes first. The driver waits for both inputs before starting the timers. `memory.bytes` is the XLA estimate per device after accounting for donated buffers.
 - `mfu_percent_at_median` uses [Grug’s architecture-based FLOP count](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/model.py#L2338-L2392), three times forward FLOPs for training and Fray’s device peak. It is a model FLOP utilization estimate at the median step. The learning rate uses the launcher’s separate compute-matching formula. `--wandb-offline DIR` writes per-step rates and sampled losses locally after timing.
-- The loss printed at `index` uses incoming weights and includes z-loss. Samples cover local indices 0, 1, 7, 36, the final step and every 100th outgoing step. Parameter and moment differences compare outgoing states. `reference_l2`, `observed_l2` and `difference_l2` report the norms of the two sets of state tensors and their difference for each group. `relative_l2` divides the error norm by the corresponding JAX state norm. For a small denominator, inspect the absolute norms too. Use [the comparison tool](compare_belay.py) to measure both JAX-to-JAX and Erythro-to-Erythro drift. It checks the saved step and permits only the attention choice to differ in the recorded recipe. Repeat identical processes before attributing long-run divergence to a particular change.
+- The loss printed at `index` uses incoming weights and includes z-loss. Samples cover local indices 0, 1, 7, 36, the final step and every 100th outgoing step. Parameter and moment differences compare outgoing states. `reference_l2`, `observed_l2` and `difference_l2` report the norms of the two sets of state tensors and their difference for each group. `relative_l2` divides the error norm by the corresponding JAX state norm. For a small denominator, inspect the absolute norms too. Use [the comparison tool](compare_belay.py) to measure both JAX-to-JAX and Hemax-to-Hemax drift. It checks the saved step and permits only the attention choice to differ in the recorded recipe. Repeat identical processes before attributing long-run divergence to a particular change.
 
-To inspect the memory effect of gradient accumulation without running updates, use `run_belay --compile-only --microbatches 4`. Repeat with one, two or eight microbatches in separate processes. This only compiles Erythro. It cannot predict allocation failures caused by other users of the device heap.
+To inspect the memory effect of gradient accumulation without running updates, use `run_belay --compile-only --microbatches 4`. Repeat with one, two or eight microbatches in separate processes. This only compiles Hemax. It cannot predict allocation failures caused by other users of the device heap.
 
 ### Compare the linked output layer
 
@@ -185,11 +185,11 @@ For a full-shape systems run on eight H100s, use the GPU environment above.
     --attention gpu_fa4_cute --link-attention --link-loss --link-embedding
 ```
 
-The default vocabulary tile is 8,192. Add `--scan-layers --vocab-tile 4096` to trade some speed for a lower allocation. Use `--vocab-tile 2048` with the same layer loop for the original smaller-tile comparison. The tile setting affects only Erythro. Hold the Grug tile constant when reproducing the table.
+The default vocabulary tile is 8,192. Add `--scan-layers --vocab-tile 4096` to trade some speed for a lower allocation. Use `--vocab-tile 2048` with the same layer loop for the original smaller-tile comparison. The tile setting affects only Hemax. Hold the Grug tile constant when reproducing the table.
 
 ### Diagnose an update
 
-Use `--audit --replay both --trigger 0.5` to measure both incoming states and include repeated Grug updates. The audit records gradient norms, clipping and embedding moments. It captures the first threshold crossing on each path. `--replay precision` adds a second pair compiled with XLA excess precision disabled, starting from the same default Grug state. Compare `strict_pair` with the ordinary Erythro replay. `grug_delta` measures the effect of changing precision on Grug alone. Compare absolute parameter distances across policies because the relative denominator is the respective Grug update. The [same-state test](https://github.com/hammer/erythro/issues/2#issuecomment-8239965727) shows why. Diagnostic copies and synchronization invalidate performance comparisons.
+Use `--audit --replay both --trigger 0.5` to measure both incoming states and include repeated Grug updates. The audit records gradient norms, clipping and embedding moments. It captures the first threshold crossing on each path. `--replay precision` adds a second pair compiled with XLA excess precision disabled, starting from the same default Grug state. Compare `strict_pair` with the ordinary Hemax replay. `grug_delta` measures the effect of changing precision on Grug alone. Compare absolute parameter distances across policies because the relative denominator is the respective Grug update. The [same-state test](https://github.com/hammer/hemax/issues/2#issuecomment-8239965727) shows why. Diagnostic copies and synchronization invalidate performance comparisons.
 
 ```sh
 XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async run_belay --fresh --first jax --replay heads
@@ -199,9 +199,9 @@ run_belay --fresh --first jax --replay --head-backward compute --profile trace-b
 .venv/bin/python integrations/levanter/belay_profile.py trace-bf16
 ```
 
-`--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
+`--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Hemax update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
 
-`--replay attention` also duplicates the JAX input state, runs the same JAX executable again, and tests both Erythro attention paths against the first JAX result. Compare `replay_impl`, `replay_linked` and `params.relative_to_update` at the same index. Keep layer layout and head precision fixed. The extra executable, state copies and replays use memory and run outside the step timers. To reproduce the long numerical check, use `--steps 720 --first erythro --replay attention` with the unrolled linked path. Use a separate run for speed measurements.
+`--replay attention` also duplicates the JAX input state, runs the same JAX executable again, and tests both Hemax attention paths against the first JAX result. Compare `replay_impl`, `replay_linked` and `params.relative_to_update` at the same index. Keep layer layout and head precision fixed. The extra executable, state copies and replays use memory and run outside the step timers. To reproduce the long numerical check, use `--steps 720 --first hemax --replay attention` with the unrolled linked path. Use a separate run for speed measurements.
 
 `--profile` captures two additional updates per implementation on the last batch after saving the measured state. The reader shows GPU 0 stream intervals and the largest summed kernel durations. The union counts concurrent work once. Summed kernel times can overlap. Use trace names as leads and confirm bottlenecks with controlled changes.
 
@@ -222,7 +222,7 @@ run_fixture --resume eight.npz --steps 2 --warmup 1 --save ten.npz
 
 On the eight-H100 test host, the default allocator failed to find a 41.5 GiB temporary buffer on the second cache-backed update. Selecting `cuda_async` allowed the unsplit fixture to complete. The allocator is a process-level setting. Keep it fixed between implementations and record it with results. The long synthetic timing runs used the default allocator.
 
-A second option is to pass `--microbatches 4` on both the save and resume commands. This reduced Erythro’s compiler estimate to 10.6 GiB per GPU on this shape. The compiled loop averages four microbatch means before clipping and applying AdamW. Use a new checkpoint filename for each experiment.
+A second option is to pass `--microbatches 4` on both the save and resume commands. This reduced Hemax’s compiler estimate to 10.6 GiB per GPU on this shape. The compiled loop averages four microbatch means before clipping and applying AdamW. Use a new checkpoint filename for each experiment.
 
 ### What would qualify as a Belay comparison?
 

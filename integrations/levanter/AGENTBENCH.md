@@ -1,12 +1,12 @@
 # Compare agent effort on the same architecture edit
 
-[Issue #10](https://github.com/hammer/erythro/issues/10) asks how much time and money an agent needs to produce a correct result. The [benchmark](agentbench/bench.py) gives a fresh agent one function to write in Blood or Python/JAX. A pass requires correct FP32 values **and gradients through both inputs**.
+[Issue #10](https://github.com/hammer/hemax/issues/10) asks how much time and money an agent needs to produce a correct result. The [benchmark](agentbench/bench.py) gives a fresh agent one function to write in Blood or Python/JAX. A pass requires correct FP32 values **and gradients through both inputs**.
 
 Use the [CPU setup](VALIDATION.md#install-the-jax-cpu-environment). The benchmark runs trusted local code with the current user's permissions. Keep the experiment directories outside the repository. Give each agent access only to its own prepared directory and the toolchain. The checker and examples are public. Holding back the scoring seed prevents accidental reuse of the public example. The harness provides no isolation against deliberate tampering.
 
 ## Run one pair
 
-Choose a task and a positive scoring seed before starting. Keep the model, budget and tool access fixed across both runs. Start a new conversation for each arm. Run the preparation, scoring and reporting commands from the Erythro repository root.
+Choose a task and a positive scoring seed before starting. Keep the model, budget and tool access fixed across both runs. Start a new conversation for each arm. Run the preparation, scoring and reporting commands from the Hemax repository root.
 
 ```sh
 source .venv/bin/activate

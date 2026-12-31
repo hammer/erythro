@@ -16,7 +16,7 @@ Run commands from the **repository root**. Python entry points, dependency files
 | Do expert gradients use the saved NVFP4 operands? | [Mixed-precision replay](NVFP4.md) | NumPy for scalar checks, optional Grug and Blackwell GPU checks |
 | Can an agent make the same edit in both systems? | [Paired edit tasks](AGENTBENCH.md) | JAX environment and a separate workspace for each edit |
 
-The comparison harness can submit a Blood graph through [JAX](host.py) or use the [MLIR linker](linker.py) to insert kernels compiled with JAX. The native Erythro and Rill entry points go directly to [PJRT](../../docs/PJRT.md). Their release binaries do not import this directory.
+The comparison harness can submit a Blood graph through [JAX](host.py) or use the [MLIR linker](linker.py) to insert kernels compiled with JAX. The native Hemax and Rill entry points go directly to [PJRT](../../docs/PJRT.md). Their release binaries do not import this directory.
 
 Keep the reference checks independent. Two hosts can agree on the same wrong graph. Use separate mathematical expectations, gradients and [matched training runs](SEARCH.md#how-stable-are-the-rankings) before relying on an architecture ranking.
 
@@ -38,7 +38,7 @@ For numerical comparisons, [direct.py](direct.py) starts one [Blood process](../
 uv venv --python 3.12 .venv-pjrt
 uv pip install --python .venv-pjrt/bin/python -r integrations/levanter/pjrt-requirements.txt
 source .venv-pjrt/bin/activate
-blood check && blood build erythro.main --release -o erythro
+blood check && blood build hemax.main --release -o hemax
 ./scripts/pjrt/build_native.sh .pjrt
 plugin=$PWD/.pjrt/pjrt_cpu.so
 python integrations/levanter/check_direct.py --pjrt-plugin "$plugin"

@@ -2,7 +2,7 @@
 
 For the full three-arm protocol, see [the ATE suite](SUITE.md).
 
-The [ATE-Bench paper](https://arxiv.org/abs/2605.31463) separates correctness from the effort a coding agent spends on a task. The [experiment log](https://github.com/hammer/erythro/issues/11) records the design, failure cases and measurements. For the separate cost of an MoE operation, use the [execution benchmark](../balance).
+The [ATE-Bench paper](https://arxiv.org/abs/2605.31463) separates correctness from the effort a coding agent spends on a task. The [experiment log](https://github.com/hammer/hemax/issues/11) records the design, failure cases and measurements. For the separate cost of an MoE operation, use the [execution benchmark](../balance).
 
 ## Reproduce the source comparison
 
@@ -17,7 +17,7 @@ python benchmarks/ate/run.py --ate ../ate-bench --pith ../pith-train \
   --root "$root" --workers 3 --rounds 3 --timeout 300
 ```
 
-For a smoke test use a new root and add `--task Q7 --rounds 1` for two sessions. For the development trial use revision `66447c8e37fa33a56e64cd06f7842baeb612d6a1`. The [driver](run.py) loads the original prompts from [ATE-Bench 8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee), substituting the checkout name. Each attempt gets a fresh archive of [PithTrain 23db182](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539) or the Erythro workspace including Rill and excluding this benchmark directory. Order alternates by task and round. Reuse a root only to resume the same run. An interrupted attempt counts as a failure.
+For a smoke test use a new root and add `--task Q7 --rounds 1` for two sessions. For the development trial use revision `66447c8e37fa33a56e64cd06f7842baeb612d6a1`. The [driver](run.py) loads the original prompts from [ATE-Bench 8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee), substituting the checkout name. Each attempt gets a fresh archive of [PithTrain 23db182](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539) or the Hemax workspace including Rill and excluding this benchmark directory. Order alternates by task and round. Reuse a root only to resume the same run. An interrupted attempt counts as a failure.
 
 ## Interpret the result
 
@@ -35,4 +35,4 @@ Run `python benchmarks/ate/check_local.py .pjrt` after setting up [CPU PJRT](../
 
 Each JSON line includes the measured build time, wall time for one [comparison](../../tools/diagnose.py) and first difference. A broken build or command is a failed experiment. A faulty executable must produce the expected diagnosis and a nonzero exit status. The summary counts how many faulty candidates would have passed the CPU gate. The combined time charges one build per diagnostic, even though the driver reuses each binary across seeds. Build times can include compiler cache hits.
 
-These public mutations are development checks for [#10](https://github.com/hammer/erythro/issues/10). Keep this directory outside agent archives, as the [driver](run.py) does. In held-out comparisons use different edits, a fresh checkout per attempt and an external grader. Record every diagnosis, repair and GPU admission alongside agent time and token use. Passing the CPU checks alone establishes neither agent productivity nor production-scale correctness.
+These public mutations are development checks for [#10](https://github.com/hammer/hemax/issues/10). Keep this directory outside agent archives, as the [driver](run.py) does. In held-out comparisons use different edits, a fresh checkout per attempt and an external grader. Record every diagnosis, repair and GPU admission alongside agent time and token use. Passing the CPU checks alone establishes neither agent productivity nor production-scale correctness.

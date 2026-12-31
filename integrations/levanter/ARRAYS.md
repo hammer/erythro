@@ -3,7 +3,7 @@
 Start with [the array operations](../../docs/ARRAYS.md) and install the [JAX CPU environment](VALIDATION.md#install-the-jax-cpu-environment). Run from the repository root with the environment active.
 
 ```sh
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 python -m unittest discover -s integrations/levanter -p 'test_indexing.py'
 JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=4 python -m unittest discover -s integrations/levanter -p 'test_partition.py'
 JAX_PLATFORMS=cpu python -m unittest discover -s integrations/levanter -p 'test_remat.py'
@@ -20,7 +20,7 @@ The rematerialization test compares gradients, forward outputs and XLA temporary
 
 For a standalone job, every process should enter [`distributed_runtime`](host.py) with the same coordinator address and process count, a distinct rank and its local device IDs, before using JAX devices. In a trainer that already initialized JAX, call `Runtime.global_mesh(backend)` instead. Pass this runtime to `jit` for a partitioned program whose mesh spans all devices. Every process must issue the same sequence of collective operations.
 
-For the [two-host check](https://github.com/hammer/erythro/issues/4#issuecomment-8239782104), use two machines in the same isolated private network with one GPU each and the same Erythro build. Set `COORDINATOR` on both hosts to the first host’s private IP and port. Set `RANK` to 0 there and 1 on the other. Launch both workers together.
+For the [two-host check](https://github.com/hammer/hemax/issues/4#issuecomment-8239782104), use two machines in the same isolated private network with one GPU each and the same Hemax build. Set `COORDINATOR` on both hosts to the first host’s private IP and port. Set `RANK` to 0 there and 1 on the other. Launch both workers together.
 
 ```sh
 JAX_PLATFORMS=cuda,cpu NCCL_IB_DISABLE=1 .venv/bin/python integrations/levanter/check_distributed.py "$COORDINATOR" "$RANK" gpu

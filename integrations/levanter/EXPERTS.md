@@ -6,7 +6,7 @@ Use this block to study traffic, overflow, gradients and updates on a sharded ex
 
 ## Run without Marin or Grug
 
-Run these commands from the Erythro repository root.
+Run these commands from the Hemax repository root.
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
@@ -54,7 +54,7 @@ Buffers are capped at the maximum possible assignments. Each sender can offer at
 
 ## Compare with Grug
 
-Follow the [Belay installation](BELAY.md#install) for the pinned Grug checkout. The BF16, trajectory and latent comparisons below pair Erythro’s independent transport with Grug’s fixed pooled reference. Both receive the same input fixtures. Use the [optional adapter](grug_experts.py) to link Marin’s own kernels instead by choosing `fixed_pooled_wave_all_to_all` or `ragged_all_to_all`.
+Follow the [Belay installation](BELAY.md#install) for the pinned Grug checkout. The BF16, trajectory and latent comparisons below pair Hemax’s independent transport with Grug’s fixed pooled reference. Both receive the same input fixtures. Use the [optional adapter](grug_experts.py) to link Marin’s own kernels instead by choosing `fixed_pooled_wave_all_to_all` or `ragged_all_to_all`.
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
@@ -102,4 +102,4 @@ Check the first batch after the skew. The `replay` record reuses the same weight
 
 - **Balanced and overloaded routing.** Each test predicts which assignments fit capacity, checks drop counts and compares outputs and gradients. FP32 uses a dense reference with a mask. BF16 uses the pinned Grug block. The forced overload sends every token to the first group of experts. On eight logical CPUs with 384 experts the load metric stayed near 8 even as 6,008 of 6,144 assignments dropped. Log counts and drops alongside load.
 - **Rounding.** The optional probe places more logits near the selection boundary. With XLA's default precision on eight CPU devices, the two implementations disagreed on expert membership for 16 of 768 tokens with 128 experts and 21 with 384. Strict rounding removed those differences in this test. Use `load_module(spec, runtime, strict=True)` for BF16 comparisons and set `xla_allow_excess_precision=False` on the reference. Compare the `strict` and `defaults` records on each backend. Slot differences include reordering the same experts.
-- **Scope.** These fixtures measure correctness. See [issue #7](https://github.com/hammer/erythro/issues/7) for hardware results and remaining training work.
+- **Scope.** These fixtures measure correctness. See [issue #7](https://github.com/hammer/hemax/issues/7) for hardware results and remaining training work.

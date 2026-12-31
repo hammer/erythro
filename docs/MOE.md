@@ -32,7 +32,7 @@ Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.la
 
 ## What the checks establish
 
-Run `./erythro native-check .pjrt` after `blood build erythro.main --release -o erythro` to exercise top-1, top-2, tie breaking and counts in Blood. The [optional comparison environment](../integrations/levanter/VALIDATION.md) adds independent tests.
+Run `./hemax native-check .pjrt` after `blood build hemax.main --release -o hemax` to exercise top-1, top-2, tie breaking and counts in Blood. The [optional comparison environment](../integrations/levanter/VALIDATION.md) adds independent tests.
 
 [The tests](../integrations/levanter/test_moe.py) compare a complete one-layer model with its attention output zeroed against a float64 NumPy calculation that evaluates **all** experts. They check top-1 and top-2 routes, counts, loss and finite differences for every router, expert and embedding entry. Other checks exercise shared branches, tied logits, scanned layers, microbatch accumulation, expert norms and partitioning of the width across two logical CPU devices.
 
@@ -40,7 +40,7 @@ Run `./erythro native-check .pjrt` after `blood build erythro.main --release -o 
 
 For small projections the decoder gathers the selected weights. Once `tokens × k × width × hidden` reaches 1,048,576 elements per projection it [groups rows by expert](../model/snowball.blood) instead. Each row carries its original slot so the sum still follows top-k order. The [grouped dot](../core/grouped.blood) processes at most 32 consecutive rows from the same expert at once. The reverse pass recomputes the hidden activations and adds each tile’s weight gradients into an FP32 bank. This bounds storage for expanded activations by `tokens × k × (width + hidden)` and removes the expansion of expert weights per token.
 
-The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./erythro expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
+The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./hemax expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
 
 The `balance` setting adds a training penalty for uneven routing. No token is dropped to meet a capacity limit. The [optional expert-parallel comparison](../integrations/levanter/EXPERTS.md) explores capacity limits and other transports.
 
@@ -82,7 +82,7 @@ The recipe helper sets `training.linked_experts` and binds `expert_expand` for t
 
 ### Use grouped GEMM on Hopper
 
-The optional `ERYTHRO_CUTLASS` build generates expert pointers, strides and row counts on the GPU. It uses SM90a grouped GEMM for BF16 projections with both widths divisible by eight and up to 256 experts per owner. The assignment count and the second dimension of each result must both fit the 65,535-block grid limit. Other shapes and FP32 use the original kernels. Leave out the flag to keep the default build free of CUTLASS.
+The optional `HEMAX_CUTLASS` build generates expert pointers, strides and row counts on the GPU. It uses SM90a grouped GEMM for BF16 projections with both widths divisible by eight and up to 256 experts per owner. The assignment count and the second dimension of each result must both fit the 65,535-block grid limit. Other shapes and FP32 use the original kernels. Leave out the flag to keep the default build free of CUTLASS.
 
 #### Reproduce the build
 
@@ -96,7 +96,7 @@ uv pip install --no-deps --target "$deps" \
   nvidia-cutlass==4.2.0.0 jaxlib==0.11.1
 cu="$deps/nvidia/cu13"
 cutlass="$deps/cutlass_library/source"
-"$cu/bin/nvcc" -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90a -DERYTHRO_CUTLASS \
+"$cu/bin/nvcc" -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90a -DHEMAX_CUTLASS \
   -I"$cutlass/include" -I"$cutlass/tools/util/include" --shared -Xcompiler=-fPIC \
   -I"$cu/include" -I"$cu/include/cccl" -I"$deps/jaxlib/include" -L"$cu/lib" \
   examples/kernels/experts.cu -o .pjrt/hopper.so

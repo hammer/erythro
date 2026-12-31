@@ -1,6 +1,6 @@
 # Rill
 
-Rill is a Blood training library for dense and mixture-of-experts language models. Use it to test a model edit, inspect the actual expert choices for a training batch, and resume with the same optimizer state. It runs [Erythro](../README.md) graphs directly through PJRT.
+Rill is a Blood training library for dense and mixture-of-experts language models. Use it to test a model edit, inspect the actual expert choices for a training batch, and resume with the same optimizer state. It runs [Hemax](../README.md) graphs directly through PJRT.
 
 ## First run
 
@@ -55,29 +55,29 @@ The [recipe](examples/mesh.json) trains an MoE on 16 sequences per update. Two m
 - Every device holds the full model and optimizer state. The plan reports `resident_state_bytes` per device. Expert routing and balancing use the global microbatch. Route archives preserve the original batch order.
 - Validation runs on the first device with the full held-out batch. The runner currently copies this batch to all devices. A checkpoint saves one copy of the state. Resume with the same topology.
 
-We checked the same MoE workload on one, two and eight H100s. The [results](https://github.com/hammer/erythro/issues/13) include expert choices and checkpoint restart. This small batch tests correctness. To train on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`.
+We checked the same MoE workload on one, two and eight H100s. The [results](https://github.com/hammer/hemax/issues/13) include expert choices and checkpoint restart. This small batch tests correctness. To train on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`.
 
 ## Measure GPU performance
 
-Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head widths divisible by 8 and at most 128, and at most one data axis. DeepSeek MLA on Hopper also accepts [192 query/key channels and 128 value channels](https://docs.nvidia.com/cudnn/operations/Attention/). Run `./erythro fmha-check-cuda .pjrt 192 128` on the target host first. It compares the forward output and all three gradients to materialized FP32 causal attention, using the query/key width for scaling. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
+Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head widths divisible by 8 and at most 128, and at most one data axis. DeepSeek MLA on Hopper also accepts [192 query/key channels and 128 value channels](https://docs.nvidia.com/cudnn/operations/Attention/). Run `./hemax fmha-check-cuda .pjrt 192 128` on the target host first. It compares the forward output and all three gradients to materialized FP32 causal attention, using the query/key width for scaling. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
 
 The following checks require a dedicated host. The optional Python drivers use the standard library, select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
 
 ```sh
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 blood build rill.main --release -o rill/run
 # When using the optional bundled runtime, activate it once in this shell.
 source ./scripts/pjrt/cuda_runtime.sh
 activate_cuda_runtime "$PWD/.pjrt"
-export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
-CUDA_VISIBLE_DEVICES=0 ./erythro fmha-check-cuda .pjrt
+export HEMAX_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
+CUDA_VISIBLE_DEVICES=0 ./hemax fmha-check-cuda .pjrt
 python scripts/rill/bench_attention.py --pjrt-dir .pjrt --length 4096 --steps 20 --warmup 4 --repeats 3
 python scripts/rill/check_mesh.py --pjrt-dir .pjrt --cuda --prefetch
 ```
 
 The [benchmark](../scripts/rill/bench_attention.py) alternates execution order. Check accuracy, synchronized update times and allocator peaks together. A top-level `"profile_memory": true` requests the peak bytes reported by PJRT for each device over the client lifetime. A tool such as `nvidia-smi` also sees the runtime’s reserved memory. Plugins without memory statistics reject this option.
 
-For transfer experiments, use `python scripts/rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../docs/PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
+For transfer experiments, use `python scripts/rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `HEMAX_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../docs/PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
 
 ## Find a nonfinite value
 
@@ -195,10 +195,10 @@ The step report includes `gradient_norm` before clipping and `clip_scale`, the f
 
 - [Recipe](recipe.blood) validates the [training graph settings](../model/training.blood), [trial data](../model/native_trial.blood) and artifact policy. Unknown fields fail decoding.
 - [Engine](engine.blood) prepares a training graph and scorer. Call `rill.train(client, recipe)` for the complete loop. Call `rill.prepare`, `Engine.advance` and `Engine.evaluate` for an experiment with a custom outer loop. Dedicate one PJRT client to each active trainer. Advancing replaces the live buffers and releases prior temporaries.
-- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [The model package](../model/package.blood) supplies the [decoder](../model/llama.blood) and [optimizer](../model/optimizer.blood) with no FFI capability. [Erythro core](../core/package.blood) handles automatic differentiation, graph transformations and StableHLO lowering with no FFI capability. [Erythro PJRT](../pjrt/package.blood) owns the C API runtime and FFI handler registration.
+- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [The model package](../model/package.blood) supplies the [decoder](../model/llama.blood) and [optimizer](../model/optimizer.blood) with no FFI capability. [Hemax core](../core/package.blood) handles automatic differentiation, graph transformations and StableHLO lowering with no FFI capability. [Hemax PJRT](../pjrt/package.blood) owns the C API runtime and FFI handler registration.
 
 Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-To use Rill in a separate workspace, copy `core/`, `pjrt/`, `model/` and `rill/` and list `core`, `pjrt`, `model` and `rill` as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares all three dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
+To use Rill in a separate workspace, copy `core/`, `pjrt/`, `model/` and `rill/` and list `core`, `pjrt`, `model` and `rill` as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `hemax` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares all three dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
 
 Rill runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.

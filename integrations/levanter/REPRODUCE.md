@@ -4,16 +4,16 @@ These are small CPU experiments. They use synthetic inputs and models initialize
 
 ## Set up a clean checkout
 
-Run the following in Bash from an empty directory. The [experimental revision](https://github.com/hammer/erythro/tree/b5bd928c2f52b9bf1381da447cd0b6f248e2d747) includes the diagnostic controls. Omit the Erythro checkout line to test a newer revision. The variable `drivers` selects the scripts at the repository root in the historical checkout or in `integrations/levanter` today. Run all comparisons from the Erythro root.
+Run the following in Bash from an empty directory. The [experimental revision](https://github.com/hammer/hemax/tree/b5bd928c2f52b9bf1381da447cd0b6f248e2d747) includes the diagnostic controls. Omit the Hemax checkout line to test a newer revision. The variable `drivers` selects the scripts at the repository root in the historical checkout or in `integrations/levanter` today. Run all comparisons from the Hemax root.
 
 ```sh
-git clone https://github.com/hammer/erythro.git
-git -C erythro checkout --detach b5bd928c2f52b9bf1381da447cd0b6f248e2d747
+git clone https://github.com/hammer/hemax.git
+git -C hemax checkout --detach b5bd928c2f52b9bf1381da447cd0b6f248e2d747
 git init -q marin
 git -C marin fetch --depth=1 https://github.com/marin-community/marin.git a9e370a0e9b5387d62db5ef94c296e5eff354b26
 git -C marin checkout --detach FETCH_HEAD
 export MARIN="$PWD/marin"
-cd erythro
+cd hemax
 drivers=.
 if [[ -d integrations/levanter ]]; then drivers=integrations/levanter; fi
 
@@ -22,7 +22,11 @@ blood check
 blood lint
 blood test
 blood test --engine native
-blood build erythro.main --release -o erythro
+if [[ -f cli/package.blood ]] && grep -q 'name: "hemax"' cli/package.blood; then
+  blood build hemax.main --release -o hemax
+else
+  blood build erythro.main --release -o erythro
+fi
 
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r "$drivers/marin-requirements.txt"

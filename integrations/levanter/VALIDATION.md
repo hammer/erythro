@@ -9,7 +9,7 @@ Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag
 ```sh
 blood check && blood lint
 blood test && blood test --engine native
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r integrations/levanter/requirements.txt
 source .venv/bin/activate
@@ -35,7 +35,7 @@ The default two-layer model has 4,960 parameters. This change adds 64, one per c
 
 [verify.py](verify.py) prints one JSON object per stage with elapsed seconds and exits on the first failure. Stop at `check` for Blood’s static checks, `properties` for native Blood tests or `graph` to include a release rebuild, recipe checks and tracing. These stages require no accelerator. A static check alone never reads the candidate JSON. After a source edit, rebuild before calling `python tools/query.py --config`, `python integrations/levanter/standalone.py` or the binary directly.
 
-- `./erythro config "$edit"` shows every resolved field. Passing an explicit `{}` selects Blood defaults, including BF16. Omitting `--config` in the validation or standalone runner selects FP32.
+- `./hemax config "$edit"` shows every resolved field. Passing an explicit `{}` selects Blood defaults, including BF16. Omitting `--config` in the validation or standalone runner selects FP32.
 - `python tools/query.py --symbol Tensor.along --callers 3` gives the signature, caller count and three call sites. Use `blood show Tensor.along` to read the implementation.
 - `python integrations/levanter/test_properties.py --seed 17 --cases 4` runs four generated cases against NumPy. Replay a reported failing seed with `--cases 1`. The tag list describes the traces exercised. Many distinct operations can share a tag. With the core JAX environment, add `--boundaries` and set `JAX_NUM_CPU_DEVICES=8` to run the separate numerical checks for tags omitted by the generated probe.
 
@@ -84,15 +84,15 @@ The last command runs only seeded tests. It complements the ordinary suite. Use 
 | Is the model configuration valid? | [Blood recipe checks](../../model/contracts_tests.blood) and [MoE constraints](../../model/moe_tests.blood) |
 | Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](../../core/trace_tests.blood), [mapped derivatives](../../core/properties_tests.blood) and [MoE gradient and placement tests](../../model/moe_tests.blood) |
 | Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](../../model/native_inputs_tests.blood) |
-| Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./erythro native-check .pjrt` after the [native build](../../docs/PJRT.md) |
+| Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./hemax native-check .pjrt` after the [native build](../../docs/PJRT.md) |
 | Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
 | Do the plugin, JAX and device collectives execute the same update? | [Blood trials against jaxlib](check_native.py), [all Python PJRT outputs](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
 
 For example, a Blood test traces repeated expert selection and inspects the accumulation precision of the gradient. Checking the values also requires executing the program. The independent calculation evaluates every expert and compares individual gradients, avoiding reuse of the compiler’s derivative rules.
 
-## Use Erythro without the decoder
+## Use Hemax without the decoder
 
-For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`erythro_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`erythro_model`](../../model/package.blood) to reuse the pure decoder and optimizer. All three packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
+For a new model, depend on [`hemax_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`hemax_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`hemax_model`](../../model/package.blood) to reuse the pure decoder and optimizer. All three packages use the `hemax` namespace. Blood requires a direct dependency on each package you call.
 
 After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing `core/` and `pjrt/`, checks pure tracing without FFI, then differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
 
@@ -115,7 +115,7 @@ PY
 Expect two scalar losses, two gradients and two Hessian–vector products. The shapes are `(2,)`, `(2, 3, 4)` and `(2, 3, 4)`. Change the values and call `f` again to reuse the executable. The command below prints the training graph before XLA compilation.
 
 ```sh
-./erythro train '{"scan_layers":true,"runtime_scale":true}' \
+./hemax train '{"scan_layers":true,"runtime_scale":true}' \
   | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["mlir"])'
 ```
 
@@ -151,4 +151,4 @@ For smaller workloads, see [Snowball expert routing](../../model/snowball.blood)
 
 The examples use static shapes and trusted inputs. The paired Belay trainer runs in one process. The [distributed runtime](ARRAYS.md) has exercised a donated update, embedding gradients and a small decoder across two hosts. Use valid token IDs and contiguous documents with distinct segment IDs for linked FA4. The first-order layer loop is specific to a uniform decoder stack. General Python tracing, arbitrary loop differentiation, multi-host Belay training, distributed checkpoints and a full MoE Belay run remain open.
 
-Blood is pre-alpha. The generated Blood interface pins the OpenXLA C API. The JAX runtime and Python linker use version-sensitive JAX and MLIR interfaces. Use [the pinned setup](BELAY.md) for comparisons. [Issue #1](https://github.com/hammer/erythro/issues/1) tracks training and validation on the actual Belay data.
+Blood is pre-alpha. The generated Blood interface pins the OpenXLA C API. The JAX runtime and Python linker use version-sensitive JAX and MLIR interfaces. Use [the pinned setup](BELAY.md) for comparisons. [Issue #1](https://github.com/hammer/hemax/issues/1) tracks training and validation on the actual Belay data.

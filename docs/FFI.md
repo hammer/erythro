@@ -1,6 +1,6 @@
 # Call a custom kernel from Blood
 
-Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Erythro and Rill builds skip this step. See the [CPU gate](../examples/ffi/ffi_gate.cc), [CUDA gate](../examples/ffi/ffi_gate_cuda.cu) and [Blood caller](../cli/native_ffi.blood).
+Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Hemax and Rill builds skip this step. See the [CPU gate](../examples/ffi/ffi_gate.cc), [CUDA gate](../examples/ffi/ffi_gate_cuda.cu) and [Blood caller](../cli/native_ffi.blood).
 
 To substitute a kernel in an existing training recipe, use the [native linker](../examples/kernels/README.md). The examples below show how to define a new operation and its gradient in the Blood trace.
 
@@ -10,7 +10,7 @@ Start with [the native setup](PJRT.md#build-and-run-on-linux-x86-64). Set `inclu
 
 ```sh
 g++ -std=c++17 -shared -fPIC -isystem "$include" examples/ffi/ffi_gate.cc -o .pjrt/libgate.so
-./erythro native-ffi .pjrt "$PWD/.pjrt/libgate.so"
+./hemax native-ffi .pjrt "$PWD/.pjrt/libgate.so"
 ```
 
 For an H100, activate the [CUDA runtime](../rill/README.md#measure-gpu-performance) and use the CUDA toolkit compiler.
@@ -18,7 +18,7 @@ For an H100, activate the [CUDA runtime](../rill/README.md#measure-gpu-performan
 ```sh
 /usr/local/cuda/bin/nvcc -O2 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 \
   --shared -Xcompiler=-fPIC -I"$include" examples/ffi/ffi_gate_cuda.cu -o .pjrt/libgate_cuda.so
-CUDA_VISIBLE_DEVICES=0 ./erythro native-ffi-cuda .pjrt "$PWD/.pjrt/libgate_cuda.so"
+CUDA_VISIBLE_DEVICES=0 ./hemax native-ffi-cuda .pjrt "$PWD/.pjrt/libgate_cuda.so"
 ```
 
 Both commands register the functions through the [PJRT FFI extension](../pjrt/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
@@ -30,7 +30,7 @@ Both commands register the functions through the [PJRT FFI extension](../pjrt/pj
 3. Provide the two target names and result type in [the trace](../core/ffi.blood).
 
 ```blood
-let norm = FfiCall { target: "erythro_norm2", backward: "erythro_norm2_vjp" }
+let norm = FfiCall { target: "hemax_norm2", backward: "hemax_norm2_vjp" }
 let loss = norm.apply([x], [], .F32)
 let dx = grad(loss, [x])[0]
 ```
