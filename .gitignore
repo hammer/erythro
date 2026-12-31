@@ -14,3 +14,4 @@ __pycache__/
 *.npz
 *.xplane.pb
 /wandb/
+/_erythro_pjrt*.so

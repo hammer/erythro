@@ -1,0 +1,48 @@
+"""Typed Blood artifacts shared by the JAX and direct PJRT runtimes."""
+
+from dataclasses import dataclass
+from pathlib import Path
+import subprocess
+from typing import Protocol
+
+import ml_dtypes
+import numpy as np
+
+BINARY = Path(__file__).resolve().with_name("erythro")
+DTYPES = {
+    "i1": np.bool_,
+    "i32": np.int32,
+    "i64": np.int64,
+    "ui32": np.uint32,
+    "f32": np.float32,
+    "bf16": ml_dtypes.bfloat16,
+    "f8E4M3FN": ml_dtypes.float8_e4m3fn,
+    "f8E8M0FNU": ml_dtypes.float8_e8m0fnu,
+    "ui8": np.uint8,
+}
+
+
+class Array(Protocol):
+    shape: tuple[int, ...]
+    dtype: np.dtype
+
+
+@dataclass(frozen=True)
+class Port:
+    name: str
+    shape: list[int]
+    dtype: str
+    axes: list[str]
+
+    def check(self, value: Array) -> None:
+        if tuple(self.shape) != value.shape or value.dtype != np.dtype(
+            DTYPES[self.dtype]
+        ):
+            raise TypeError(
+                f"{self.name} expects {self.shape} {self.dtype}, got {value.shape} {value.dtype}"
+            )
+
+
+def emit(name: str, *args: str) -> bytes:
+    """Trace a Blood program in a fresh process."""
+    return subprocess.check_output([BINARY, name, *args])

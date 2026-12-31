@@ -9,7 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
-from host import Runtime, emit, jit
+from artifact import emit
 
 BATCH = {"tokens", "segments", "weights"}
 
@@ -114,28 +114,50 @@ def batch(tokens, microbatches=1):
     return dict(tokens=tokens, weights=weights, segments=np.zeros_like(tokens))
 
 
-def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu"):
+def programs(config, spec, backend, plugin):
+    """Build a pair of training and scoring executables for one runtime."""
+    linked = any(
+        config[k] for k in ("linked_attention", "linked_loss", "linked_embedding")
+    )
+    if plugin:
+        if linked:
+            raise ValueError(
+                "direct PJRT requires built-in kernels. Remove the linked_* options"
+            )
+        from direct import Executable
+
+        def bind(name):
+            return Executable(json.loads(emit(name, spec)), plugin, backend=backend)
+
+        return bind("train"), bind("score")
+
+    from host import Runtime, jit, load_module
+
+    runtime = Runtime(backend=backend)
+    if linked:
+        from reference_kernels import link_reference
+
+        module = link_reference(json.loads(emit("train", spec)), config)
+        step = load_module(module, runtime, strict=True)
+    else:
+        step = jit("train", spec, runtime=runtime, strict=True)
+    return step, jit("score", spec, runtime=runtime, strict=True)
+
+
+def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugin=None):
     """Compile once per candidate and report each independent trajectory."""
     start = perf_counter()
     spec = json.dumps(recipe, allow_nan=False)
     config = json.loads(emit("config", spec))
-    for name in (
-        "linked_loss",
-        "linked_attention",
-        "linked_embedding",
-        "runtime_scale",
-        "axes",
-    ):
+    for name in ("runtime_scale", "axes"):
         if config[name]:
             raise ValueError(
-                f"standalone requires a single device and built-in kernels, remove {name}"
+                f"standalone requires one device and fixed scaling, remove {name}"
             )
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("supply distinct initialization seeds")
     train, test = examples(config, steps, data_seed, files)
-    runtime = Runtime(backend=backend)
-    step = jit("train", spec, runtime=runtime, strict=True)
-    score = jit("score", spec, runtime=runtime, strict=True)
+    step, score = programs(config, spec, backend, plugin)
     scan = config["scan_layers"]
     validation = batch(test)
     prepared = perf_counter()
@@ -147,7 +169,13 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu"):
         for tokens in train:
             result = step(state | batch(tokens, config["microbatches"]))
             state = {name: result[name] for name in state}
-        final = float(score(parameters(state, scan) | validation)["loss"])
+        scored = score(parameters(state, scan) | validation)
+        final = float(scored["loss"])
+        counts = {
+            k: np.asarray(v).tolist()
+            for k, v in scored.items()
+            if k.endswith(".counts")
+        }
         last = float(result["loss"])
         if (
             not all(map(math.isfinite, (initial, final, last)))
@@ -163,11 +191,13 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu"):
                 loss=final,
                 last_train_loss=last,
                 seconds=perf_counter() - begin,
+                **({"expert_counts": counts} if counts else {}),
             )
         )
     return dict(
         config=config,
         backend=backend,
+        runtime="pjrt" if plugin else "jax",
         steps=steps,
         trials=trials,
         loss=sum(t["loss"] for t in trials) / len(trials),
@@ -187,6 +217,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, action="append")
     parser.add_argument("--data-seed", type=int, default=0)
     parser.add_argument("--files", type=Path, nargs=2, metavar=("TRAIN", "VALIDATION"))
+    parser.add_argument(
+        "--pjrt-plugin", type=Path, help="trusted standalone PJRT shared library"
+    )
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
     print(
@@ -198,6 +231,7 @@ if __name__ == "__main__":
                 args.data_seed,
                 args.files,
                 args.backend,
+                args.pjrt_plugin,
             ),
             allow_nan=False,
         )

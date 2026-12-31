@@ -3,7 +3,6 @@
 import ctypes
 import io
 import json
-import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,28 +11,15 @@ from pathlib import Path
 from threading import Lock
 
 import jax
-import ml_dtypes
 import numpy as np
 from jax.experimental import multihost_utils
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jaxlib import xla_client
 
+from artifact import DTYPES, Port, emit
+
 ShardReader = Callable[[tuple[slice, ...]], np.ndarray]
 Feed = Mapping[str, jax.Array | np.ndarray | ShardReader]
-
-BINARY = Path(__file__).resolve().with_name("erythro")
-DTYPES = {
-    "i1": np.bool_,
-    "i32": np.int32,
-    "i64": np.int64,
-    "ui32": np.uint32,
-    "f32": np.float32,
-    "bf16": ml_dtypes.bfloat16,
-    "f8E4M3FN": ml_dtypes.float8_e4m3fn,
-    "f8E8M0FNU": ml_dtypes.float8_e8m0fnu,
-    "ui8": np.uint8,
-}
-
 
 # XLA stores function pointers for the lifetime of the process. Keep a strong
 # reference to every library and never silently redirect a compiled program.
@@ -54,22 +40,6 @@ def register_ffi_target(path: Path, name: str, *, platform: str = "cpu") -> None
         handler = jax.ffi.pycapsule(library[name])
         jax.ffi.register_ffi_target(name, handler, platform=platform, api_version=1)
         _FFI_TARGETS[key] = (path, library)
-
-
-@dataclass(frozen=True)
-class Port:
-    name: str
-    shape: list[int]
-    dtype: str
-    axes: list[str]
-
-    def check(self, value: jax.Array | np.ndarray) -> None:
-        if tuple(self.shape) != value.shape or value.dtype != np.dtype(
-            DTYPES[self.dtype]
-        ):
-            raise TypeError(
-                f"{self.name} expects {self.shape} {self.dtype}, got {value.shape} {value.dtype}"
-            )
 
 
 @dataclass(frozen=True)
@@ -190,11 +160,6 @@ class Executable:
             port.check(value)
             out[port.name] = value
         return out
-
-
-def emit(name: str, *args: str) -> bytes:
-    """Trace a Blood program in a fresh process."""
-    return subprocess.check_output([BINARY, name, *args])
 
 
 @lru_cache(maxsize=16)
