@@ -8,12 +8,13 @@ from jax._src.interpreters import mlir
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 from jaxlib.mlir import ir
 from levanter.grug.grug_moe import moe_mlp
+from levanter.utils.activation import ActivationFunctionEnum
 
 from host import Runtime, bytecode, emit
 from packed import merge_kernel
 
 
-def expert_step(mesh, implementation, capacity_factor):
+def expert_step(mesh, implementation, capacity_factor, activation):
     """Call the selected transport in both directions, sharing dispatch residuals."""
 
     def step(x, routes, weights, gate_up, down, cot):
@@ -25,6 +26,7 @@ def expert_step(mesh, implementation, capacity_factor):
                 up_proj,
                 down_proj,
                 implementation=implementation,
+                activation=activation,
                 mesh=mesh.abstract_mesh,
                 capacity_factor=capacity_factor,
                 pooled_transport_capacity_factor=capacity_factor,
@@ -49,13 +51,25 @@ def routed_mlp(
     hidden: int,
     implementation: str,
     capacity_factor: float = 1.05,
+    compute: str = "fp32",
+    activation: str = "swiglu",
 ):
-    """Link one FP32 SwiGLU block on an explicit one-dimensional expert mesh."""
+    """Link one routed expert block on an explicit one-dimensional expert mesh."""
     if implementation not in ("fixed_pooled_wave_all_to_all", "ragged_all_to_all"):
         raise ValueError(f"unsupported expert transport {implementation}")
     if devices < 2 or experts % devices or tokens % devices:
         raise ValueError("tokens and experts must divide across at least two devices")
+    if not 0 < k < experts or min(tokens, width, hidden, capacity_factor) <= 0:
+        raise ValueError("invalid router shape or expert capacity")
+    dtype = {"fp32": jnp.float32, "bf16": jnp.bfloat16}[compute]
+    nonlinearity = {
+        "swiglu": ActivationFunctionEnum.silu,
+        "relu2": ActivationFunctionEnum.relu2,
+    }[activation]
+    up_width = hidden * 2 if activation == "swiglu" else hidden
     model = dict(
+        activation=activation,
+        compute=compute,
         routing=dict(tokens=tokens, experts=experts, k=k, devices=devices),
         width=width,
         hidden=hidden,
@@ -63,18 +77,18 @@ def routed_mlp(
     spec = json.loads(emit("routed", json.dumps(model)))
     mesh = Mesh(runtime.devices(devices), ("expert",), axis_types=(AxisType.Explicit,))
 
-    def shard(shape, dtype=jnp.float32):
+    def shard(shape, kind=dtype):
         return jax.ShapeDtypeStruct(
-            shape, dtype, sharding=NamedSharding(mesh, P("expert"))
+            shape, kind, sharding=NamedSharding(mesh, P("expert"))
         )
 
-    step = expert_step(mesh, implementation, capacity_factor)
+    step = expert_step(mesh, implementation, capacity_factor, nonlinearity)
     with jax.set_mesh(mesh):
         lowered = jax.jit(step).lower(
             shard((tokens, width)),
             shard((tokens, k), jnp.int32),
             shard((tokens, k)),
-            shard((experts, width, hidden * 2)),
+            shard((experts, width, up_width)),
             shard((experts, hidden, width)),
             shard((tokens, width)),
         )

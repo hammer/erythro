@@ -31,11 +31,13 @@ priv fn kernel_text(call: KernelCall, p: Program, types: Vec<str>) -> (str, str)
     (decl, op)
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct RoutedMlp {
     routing: Router
     width: u64
     hidden: u64
+    activation: str = "swiglu"
+    compute: str = "fp32"
 }
 
 /// Route in Blood, link the expert bank and its derivative, then pull the
@@ -44,22 +46,27 @@ pub fn RoutedMlp.compile(m: RoutedMlp) -> Artifact needs { Trace } {
     let c = m.routing
     check_router(c)
     assert m.width > 0 && m.hidden > 0 && c.devices > 1 && c.experts % c.devices == 0
-    let x = input("x", [c.tokens, m.width], .F32)
-    let router = input("router", [m.width, c.experts], .F32)
+    assert m.compute is "fp32" | "bf16" && m.activation is "swiglu" | "relu2"
+    let d = if m.compute == "bf16" { DType.BF16 } else { DType.F32 }
+    let up_width = if m.activation == "swiglu" { 2 * m.hidden } else { m.hidden }
+    let x = input("x", [c.tokens, m.width], d)
+    let router = input("router", [m.width, c.experts], d)
     let bias = input("bias", [c.experts], .F32)
-    let gate_up = input("gate_up", [c.experts, m.width, 2 * m.hidden], .F32)
-    let down = input("down", [c.experts, m.hidden, m.width], .F32)
-    let cot = input("cot", x.shape(), .F32)
-    let logits = x.dot(router)
-    let (ids, alpha, weights) = routing(logits, bias, c.k, c.renorm)
+    let gate_up = input("gate_up", [c.experts, m.width, up_width], d)
+    let down = input("down", [c.experts, m.hidden, m.width], d)
+    let cot = input("cot", x.shape(), d)
+    let logits = x.dot(router).cast(.F32)
+    // Grug casts the pending bias with the model, then promotes it for routing.
+    let (ids, alpha, scores) = routing(logits, bias.cast(d).cast(.F32), c.k, c.renorm)
+    let weights = scores.cast(d)
     let outputs = balance(c, logits.stop().sub(alpha.along(logits, 1)))
     load_metrics(mut outputs, c, logits, ids)
-    let y = bind(.LoopValue, x.shape(), .F32)
+    let y = bind(.LoopValue, x.shape(), d)
     let dropped = bind(.LoopValue, [], .I32)
-    let dx = bind(.LoopValue, x.shape(), .F32)
-    let dw = bind(.LoopValue, weights.shape(), .F32)
-    let dg = bind(.LoopValue, gate_up.shape(), .F32)
-    let dd = bind(.LoopValue, down.shape(), .F32)
+    let dx = bind(.LoopValue, x.shape(), d)
+    let dw = bind(.LoopValue, weights.shape(), d)
+    let dg = bind(.LoopValue, gate_up.shape(), d)
+    let dd = bind(.LoopValue, down.shape(), d)
     let call = KernelCall {
         name: "experts"
         args: [x, ids, weights, gate_up, down, cot]
