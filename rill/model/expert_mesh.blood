@@ -1,0 +1,24 @@
+namespace erythro
+
+// Model-parallel stages present replicated activation boundaries to the
+// pipeline. Only an expert bank and its gradient have an expert dimension.
+priv fn owner_layout(ports: Vec<Port>, owners: u64) -> Map<str, Vec<str>> {
+    let placements: Map<str, Vec<str>> = Map.new()
+    for port in ports {
+        let axes = Vec.filled<str>(port.shape.len(), "")
+        if port.name.contains(".mlp.experts.") {
+            assert port.shape.len() == 3 && port.shape[0] % owners == 0
+            axes[0] = "expert"
+        }
+        placements.insert(port.name.clone(), axes)
+    }
+    placements
+}
+
+pub fn expert_mesh(p: Program, owners: u64) -> Mesh {
+    let (args, results) = p.ports()
+    Mesh {
+        axes: [Axis { name: "expert", size: owners }],
+        inputs: owner_layout(args, owners), outputs: owner_layout(results, owners)
+    }
+}
