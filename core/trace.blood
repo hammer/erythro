@@ -20,6 +20,8 @@ pub enum Primitive {
     Custom(Tensor, Tensor, Tensor, str)
     Pullback(Tensor, Tensor, str)
     Objective(Tensor, Tensor, Tensor, Tensor)
+    Argsort(Tensor)
+    GroupDot(GroupProduct, Tensor, Tensor, Tensor)
     Fmha(Tensor, Tensor, Tensor)
     FmhaGrad(Tensor, Tensor)
     Sibling(Tensor, u64)

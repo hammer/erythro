@@ -40,9 +40,7 @@ priv fn expert_weights(w: Tensor, selected: Tensor) -> Tensor needs { Trace } {
     table.rows_accumulating(selected, .F32).reshape([count, shape[1], shape[2]])
 }
 
-/// Apply one output-first SwiGLU bank to each token's selected experts.
-/// Repeated expert indices scatter-add gradients into the same master weight.
-priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+priv fn gathered_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
@@ -53,8 +51,77 @@ priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, 
     values.cast(.F32).mul(scale.expand(values.shape(), [0, 1])).sum(1).cast(x.dtype())
 }
 
-/// Gather only routed weights. This tests the mathematics of a small expert bank.
-/// Production grouped GEMM and inter-device dispatch are separate layers.
+/// Apply one local expert to each sorted row. Supply output-first banks
+/// [experts, out, in] and sorted rank-one I32 expert IDs. The caller owns
+/// dispatch and any combine weights, including exchange between devices.
+pub fn grouped_swiglu(rows: Tensor, sorted_ids: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+    assert gate.shape() == up.shape() && gate.shape()[0] == down.shape()[0]
+    assert rows.shape()[1] == down.shape()[1]
+    let mark = checkpoint()
+    let hidden = grouped_dot(rows, gate, sorted_ids).silu().mul(grouped_dot(rows, up, sorted_ids))
+    mark.finish(grouped_dot(hidden, down, sorted_ids), [])
+}
+
+priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+    let n = x.shape()[0]
+    let width = x.shape()[1]
+    let k = selected.shape()[1]
+    assert k <= 16777216
+    let ids = selected.reshape([n * k])
+    let order = ids.argsort()
+    let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
+    let tokens = order.div(order.fill(k.to_f32()))
+    let rows = x.rows_accumulating(tokens, .F32)
+    let values = grouped_swiglu(rows, sorted, gate, up, down)
+    // Undo the permutation before the top-k reduction to preserve slot order.
+    let unpacked = bind(.Scatter(values, order), [n * k, width], x.dtype())
+    let outputs = unpacked.reshape([n, k, width]).cast(.F32)
+    outputs.mul(scale.expand(outputs.shape(), [0, 1])).sum(1).cast(x.dtype())
+}
+
+/// Tiny banks cost less to gather than to sort. Bound the size of each
+/// expanded projection independent of model width, routing skew and top-k.
+priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+    if volume(selected.shape()) * gate.shape()[1] * gate.shape()[2] < 1048576 {
+        return gathered_swiglu(x, selected, scale, gate, up, down)
+    }
+    tiled_swiglu(x, selected, scale, gate, up, down)
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExpertProbe {
+    tokens: u64 = 2048
+    width: u64 = 64
+    hidden: u64 = 48
+    experts: u64 = 64
+    k: u64 = 6
+    bf16: bool = false
+    gather: bool = false
+}
+
+/// Compare the same inputs, outputs and all differentiable arguments on
+/// the small gathered oracle and the grouped implementation.
+pub fn ExpertProbe.program(c: ExpertProbe) -> Program needs { Trace } {
+    let dt = if c.bf16 { DType.BF16 } else { DType.F32 }
+    let x = input("x", [c.tokens, c.width], .F32).cast(dt)
+    let ids = input("ids", [c.tokens, c.k], .I32)
+    let scale = input("scales", ids.shape(), .F32)
+    let gate = input("gate", [c.experts, c.hidden, c.width], .F32).cast(dt)
+    let up = input("up", gate.shape(), .F32).cast(dt)
+    let down = input("down", [c.experts, c.width, c.hidden], .F32).cast(dt)
+    let cot = input("cot", x.shape(), .F32).cast(dt)
+    let y = if c.gather {
+        gathered_swiglu(x, ids, scale, gate, up, down)
+    } else {
+        tiled_swiglu(x, ids, scale, gate, up, down)
+    }
+    let g = vjp(y, cot, [x, scale, gate, up, down])
+    freeze([y.cast(.F32).named("y"), g[0].cast(.F32).named("dx"), g[1].named("ds"),
+            g[2].cast(.F32).named("dg"), g[3].cast(.F32).named("du"), g[4].cast(.F32).named("dd")])
+}
+
+/// Top-2 routing and gradients on a small input-first SwiGLU bank.
 pub fn snowball() -> Program needs { Trace } {
     let x = input("x", [5, 8], .F32)
     let router = input("router", [8, 4], .F32)

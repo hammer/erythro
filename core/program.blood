@@ -52,7 +52,7 @@ priv fn shifted_axes(dims: Vec<u64>) -> Vec<u64> {
 }
 
 @derive(Copy, Show)
-pub enum MapError { PackedAttention, LinkedObjective, CustomDerivative }
+pub enum MapError { GroupedRows, PackedAttention, LinkedObjective, CustomDerivative }
 
 /// Add one leading mapped dimension to every argument and result.
 /// All constants become splats. A dot contracts the same two trailing matrices.
@@ -82,6 +82,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .CustomCall(_, _, _) => fail .CustomDerivative
             .Custom(_, _, _, _) | .Pullback(_, _, _) => fail .CustomDerivative
             .Objective(_, _, _, _) => fail .LinkedObjective
+            .Argsort(_) | .GroupDot(_, _, _, _) => fail .GroupedRows
             .Fmha(_, _, _) | .FmhaGrad(_, _) => fail .PackedAttention
             .MxProduct(_, _, _) | .Sibling(_, _) | .Remat(_, _, _) | .Barrier(_, _) | .LoopValue | .Pick(_, _) | .Put(_, _) | .Sigmoid(_) | .Normalize(_, _) | .Input(_) | .Fill(_) | .Apply(_, _) | .Zip(_, _, _) | .Choose(_, _, _) | .Reshape(_) | .Bitcast(_) => eq.op.clone()
         }

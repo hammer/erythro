@@ -153,6 +153,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         } else if name == "routed" {
             let config = std.json.decode<RoutedMlp>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()
+        } else if name == "expert-bank" {
+            std.json.decode<ExpertProbe>(std.sys.Env.arg(1) ?? "{}")?.program().lower()
         } else if name == "router" {
             let config = std.json.decode<Router>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()

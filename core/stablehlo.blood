@@ -75,6 +75,8 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             .Ffi(k) => return ffi_text(p, id, types, k, args, cot)
             .Linked(_) => return call_text(p, id, types)
         }
+        .Argsort(ids) => return argsort_text(id, ids, result)
+        .GroupDot(op, x, w, ids) => return group_text(p, id, op, x, w, ids)
         .Fmha(_, _, _) => return fmha_text(p, id, id, .None)
         .FmhaGrad(y, g) => return fmha_text(p, id, y.id, .Some(g))
         .Custom(x, _, _, _) => "reshape %v${x.id} : ($result) -> $result"

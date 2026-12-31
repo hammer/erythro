@@ -1,0 +1,29 @@
+namespace erythro
+
+test "a DeepSeek-sized projection never expands an expert weight per assignment" {
+    provide { Trace.Local } {
+        let x = input("x", [2048, 2048], .BF16)
+        let ids = input("ids", [2048, 6], .I32)
+        let scales = input("scales", ids.shape(), .F32)
+        let gate = input("gate", [64, 1408, 2048], .BF16)
+        let up = input("up", gate.shape(), .BF16)
+        let down = input("down", [64, 2048, 1408], .BF16)
+        let y = sparse_swiglu(x, ids, scales, gate, up, down)
+        let wrt: Vec<Tensor> = [x, scales, gate, up, down]
+        let g = vjp(y, input("cot", x.shape(), .BF16), wrt)
+        for i in 0..wrt.len() {
+            assert g[i].shape() == wrt[i].shape()
+            assert g[i].dtype() == wrt[i].dtype()
+        }
+        let banks = 0u64
+        for i in 0..Trace.len() {
+            let eq = equation_at(i)
+            assert volume(eq.shape) <= volume(gate.shape())
+            if eq.op is .GroupDot(.Outer, _, _, _) {
+                assert eq.dtype == .F32
+                banks += 1
+            }
+        }
+        assert banks == 3
+    }
+}

@@ -70,6 +70,8 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, head, dw.mul(g.cast(head.dtype()).expand(head.shape(), [])))
         }
         .Sibling(_, _) => assert false
+        .Argsort(_) => {}
+        .GroupDot(op, x, w, ids) => group_pullback(mut grads, op, x, w, ids, g)
         .Fmha(q, k, v) => fmha_pullback(mut grads, q, k, v, y, g)
         .FmhaGrad(_, _) => assert false
         .Sigmoid(x) => accumulate(mut grads, x, g.mul(y.mul(y.fill(1.0).sub(y))))

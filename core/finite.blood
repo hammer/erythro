@@ -13,6 +13,7 @@ priv fn checked_op(p: Program, eq: Equation) -> Option<str> {
         .Sum(x, _) => .Some("sum %v${x.id}")
         .Normalize(x, z) => .Some("normalize %v${x.id}, %v${z.id}")
         .Sigmoid(x) => .Some("sigmoid %v${x.id}")
+        .GroupDot(_, x, w, _) => .Some("grouped_dot %v${x.id}, %v${w.id}")
         .Fmha(_, _, _) => .Some("cuDNN attention")
         .FmhaGrad(_, _) => .Some("cuDNN attention dq")
         .Pullback(_, _, name) => .Some("kernel @$name")
