@@ -82,9 +82,9 @@ The recipe helper sets `training.linked_experts` and binds `expert_expand` for t
 
 ### Split a bank between two owners
 
-The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of assignments, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange the sorted activation rows and their gradients. An odd row count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
+The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
 
-This scheme sends all assignment rows to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
+This scheme sends the full token batch to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
 
 ```sh
 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py --bf16 --expert-parallel 2
@@ -106,7 +106,7 @@ CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pj
 
 Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage, compiler temporaries and any other allocations in the process. The CUDA handler itself does not allocate device workspace. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
 
-Use [the eager grouped-mm control](benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. Blood gathers already sorted assignment rows, so the two implementations exchange different numbers of bytes.
+Use [the eager grouped-mm control](benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. Blood combines the slots locally before exchanging FP32 token outputs, so the two implementations exchange different numbers of bytes.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=1 torchrun --standalone --nproc-per-node=2 \

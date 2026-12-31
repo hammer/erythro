@@ -23,23 +23,26 @@ pub fn expert_mesh(p: Program, owners: u64) -> Mesh {
     }
 }
 
-// Route the complete sorted token list to the owners, keeping the weights
-// sharded throughout. Each rebased label vector has one contiguous local
-// interval [0, experts / owners). The grouped loop skips both remote tails.
-// Summing disjoint partial results restores all rows. The transpose of
-// this exchange sums input gradients and leaves the bank gradients local.
-priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, down: Tensor, owners: u64, linked: bool) -> Tensor needs { Trace } {
-    let n = rows.shape()[0]
-    let width = rows.shape()[1]
+// Exchange one row per token. The top-k expansion and weighted sum happen
+// locally so the communication volume is independent of k. Keep token sums
+// and their transposes in FP32 through the cross-device reduction.
+priv fn owner_swiglu(x: Tensor, sorted: Tensor, tokens: Tensor, scales: Tensor, order: Tensor,
+                     gate: Tensor, up: Tensor, down: Tensor, owners: u64, linked: bool) -> Tensor needs { Trace } {
+    let n = x.shape()[0]
+    let width = x.shape()[1]
+    let k = scales.shape()[1]
     let groups = gate.shape()[0]
     assert owners > 1 && groups % owners == 0 && groups <= 16777216
-    let labels = sorted.expand([owners, n], [1])
+    let labels = sorted.expand([owners, n * k], [1])
     let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
-    let all = if n % owners == 0 {
-        gather_expert_rows(rows, owners)
+    let dispatched = if n % owners == 0 {
+        gather_expert_rows(x.cast(.F32), owners)
     } else {
-        rows.expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
+        x.cast(.F32).expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
     }
+    let expanded = tokens.expand(labels.shape(), [1])
+    let shape: Vec<u64> = [owners, n * k, width]
+    let all = dispatched.rows(expanded).cast(x.dtype())
     let partial = if linked {
         linked_swiglu(all, ids, gate, up, down)
     } else {
@@ -47,8 +50,12 @@ priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, dow
         let hidden = grouped_dot(all, gate, ids).silu().mul(grouped_dot(all, up, ids))
         mark.finish(grouped_dot(hidden, down, ids), [])
     }
-    if n % owners == 0 { return scatter_expert_rows(partial) }
-    partial.sum(0)
+    let slots = order.expand(labels.shape(), [1])
+    let unpacked = bind(.Scatter(partial, slots), shape, x.dtype())
+    let outputs = unpacked.reshape([owners, n, k, width]).cast(.F32)
+    let mixed = outputs.mul(scales.expand(outputs.shape(), [1, 2])).sum(2)
+    let result = if n % owners == 0 { scatter_expert_rows(mixed) } else { mixed.sum(0) }
+    result.cast(x.dtype())
 }
 
 /// Shard every row-bearing argument in the standalone test when the batch

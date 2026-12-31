@@ -97,10 +97,11 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let order = ids.argsort()
     let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     let tokens = order.div(order.fill(k.to_f32()))
+    if owners > 1 {
+        return owner_swiglu(x, sorted, tokens, scale, order, gate, up, down, owners, linked)
+    }
     let rows = x.rows_accumulating(tokens, .F32)
-    let values = if owners > 1 {
-        owner_swiglu(rows, sorted, gate, up, down, owners, linked)
-    } else if linked {
+    let values = if linked {
         linked_swiglu(rows, sorted, gate, up, down)
     } else {
         grouped_swiglu(rows, sorted, gate, up, down)

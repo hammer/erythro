@@ -274,10 +274,13 @@ pub fn Tensor.rows(table: Tensor, ids: Tensor) -> Tensor needs { Trace } {
 
 /// Gather in the table dtype, choosing the scatter-add accumulator separately.
 pub fn Tensor.rows_accumulating(table: Tensor, ids: Tensor, accumulator: DType) -> Tensor needs { Trace } {
-    assert table.rank() == 2 && ids.dtype() == .I32
+    assert table.rank() >= 2 && ids.dtype() == .I32
+    let batch = table.rank() - 2
+    assert ids.rank() >= batch
+    for axis in 0..batch { assert table.shape()[axis] == ids.shape()[axis] }
     assert accumulator == table.dtype() || (table.dtype() is .BF16 && accumulator is .F32)
     let shape = ids.shape()
-    shape.push(table.shape()[1])
+    shape.push(table.shape()[table.last()])
     bind(.Gather(table, ids, accumulator), shape, table.dtype())
 }
 
