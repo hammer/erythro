@@ -1,6 +1,8 @@
 """Compare local PJRT partitions at a fixed global batch without importing JAX."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -126,12 +128,27 @@ def measure(args, count, directory):
 
 
 def check(args):
-    with tempfile.TemporaryDirectory() as tmp:
-        reference = None
-        for count in args.devices:
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        if not args.timing_only and not os.environ.get("HEMAX_PJRT_CACHE_DIR"):
+            os.environ["HEMAX_PJRT_CACHE_DIR"] = stack.enter_context(
+                tempfile.TemporaryDirectory()
+            )
+
+        def run_device(count):
             directory = Path(tmp) / str(count)
             directory.mkdir()
-            full, result = measure(args, count, directory)
+            return count, directory, *measure(args, count, directory)
+
+        if not args.cuda and not args.timing_only and len(args.devices) > 1:
+            workers = min(len(args.devices), os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                measured = list(pool.map(run_device, args.devices))
+        else:
+            measured = [run_device(count) for count in args.devices]
+
+        reference = None
+        for count, directory, full, result in measured:
             scores = [full["initial_loss"], full["loss"]] + [
                 s["train_loss"] for s in full["steps"]
             ]

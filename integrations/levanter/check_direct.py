@@ -1,10 +1,12 @@
 """Check direct CPU PJRT state and scoring, optionally against pinned JAX."""
 
 import argparse
-import json
-import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import json
+import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -141,9 +143,11 @@ def run_training(cfg, step, score, compare_jax):
 
 
 if __name__ == "__main__":
+    all_recipes = ("dense", "mesh", "moe", "scan", "bf16")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pjrt-plugin", type=Path, required=True)
     parser.add_argument("--compare-jax", action="store_true")
+    parser.add_argument("--recipes", nargs="+", choices=all_recipes)
     args = parser.parse_args()
     check_io(args.pjrt_plugin)
     mesh_error = check_sharding(args.pjrt_plugin)
@@ -158,10 +162,20 @@ if __name__ == "__main__":
         "scan": base | moe | dict(microbatches=2, scan_layers=True),
         "bf16": base | moe | dict(compute="bf16"),
     }
-    results = {
-        name: check_training(args.pjrt_plugin, recipe, args.compare_jax)
-        for name, recipe in recipes.items()
-    }
+    selected = args.recipes or list(recipes)
+    if args.compare_jax or len(selected) == 1:
+        results = {
+            name: check_training(args.pjrt_plugin, recipes[name], args.compare_jax)
+            for name in selected
+        }
+    else:
+        workers = min(len(selected), os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                name: pool.submit(check_training, args.pjrt_plugin, recipes[name], False)
+                for name in selected
+            }
+            results = {name: futures[name].result() for name in selected}
     results["mesh_recurrence_max_abs"] = mesh_error
     forbidden = {"experiments.grug", "levanter", "marin"}
     if not args.compare_jax:

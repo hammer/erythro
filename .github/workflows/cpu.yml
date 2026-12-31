@@ -27,14 +27,89 @@ jobs:
           git init -q
           ./scripts/checks/check_native.sh "$RUNNER_TEMP/pjrt"
 
-  reference:
-    name: ${{ matrix.suite }}
+  rill:
+    name: Rill · NumPy only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [NumPy and tools, JAX comparisons]
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: integrations/levanter/pjrt-requirements.txt
+      - name: Build Rill and install CPU PJRT
+        run: |
+          ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt" &
+          pjrt_pid=$!
+          python -m pip install -r integrations/levanter/pjrt-requirements.txt &
+          pip_pid=$!
+          blood build hemax.main --release -o hemax
+          blood build rill.main --release -o rill/run
+          wait "$pjrt_pid"
+          wait "$pip_pid"
+          mkdir -m 700 "$RUNNER_TEMP/pjrt-cache"
+          echo "HEMAX_PJRT_CACHE_DIR=$RUNNER_TEMP/pjrt-cache" >> "$GITHUB_ENV"
+      - name: Exercise Rill without JAX
+        run: |
+          python scripts/rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch --steps 6 --warmup 2
+          python scripts/rill/check_observations.py "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_pipeline.py "$RUNNER_TEMP/pjrt"
+
+  tools:
+    name: Tools and diagnostics · NumPy only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      REF: integrations/levanter
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: integrations/levanter/pjrt-requirements.txt
+      - name: Build Hemax and install CPU PJRT
+        run: |
+          ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt" &
+          pjrt_pid=$!
+          python -m pip install -r "$REF/pjrt-requirements.txt" &
+          pip_pid=$!
+          blood build hemax.main --release -o hemax
+          wait "$pjrt_pid"
+          wait "$pip_pid"
+          mkdir -m 700 "$RUNNER_TEMP/pjrt-cache"
+          echo "PLUGIN=$RUNNER_TEMP/pjrt/pjrt_cpu.so" >> "$GITHUB_ENV"
+          echo "HEMAX_PJRT_CACHE_DIR=$RUNNER_TEMP/pjrt-cache" >> "$GITHUB_ENV"
+      - name: Verify graph diagnostics, bindings and Python PJRT worker
+        run: |
+          python -m unittest discover -s tools
+          python -m unittest discover -s scripts/rill
+          ./scripts/pjrt/pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
+          python tools/generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
+          python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN" --recipes dense moe
+          python "$REF/check_nvfp4.py" "$RUNNER_TEMP/pjrt"
+          python "$REF/verify.py" --through sweep --skip-build --steps 2 --pjrt-plugin "$PLUGIN" \
+            --control '{"compute":"fp32","model":{"hidden":24}}' \
+            --config '{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
+          python -m unittest discover -s benchmarks/ate
+          python benchmarks/ate/check_local.py "$RUNNER_TEMP/pjrt" --seeds 17
+
+  jax-parity:
+    name: JAX parity and FFI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
       JAX_NUM_CPU_DEVICES: "8"
@@ -48,50 +123,72 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build the reference workload
+          cache: pip
+          cache-dependency-path: integrations/levanter/requirements.txt
+      - name: Build workloads and install JAX
         run: |
+          ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt" &
+          pjrt_pid=$!
+          python -m pip install -r "$REF/requirements.txt" &
+          pip_pid=$!
           blood build hemax.main --release -o hemax
-          ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt"
-          echo "PLUGIN=$RUNNER_TEMP/pjrt/pjrt_cpu.so" >> "$GITHUB_ENV"
-      - name: Verify graph diagnostics and generated bindings
-        if: matrix.suite == 'NumPy and tools'
-        run: |
-          python -m unittest discover -s tools
-          python "$REF/verify.py" --through graph --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
-          ./scripts/pjrt/pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
-          python tools/generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
-      - name: Exercise the Python worker and Rill without JAX
-        if: matrix.suite == 'NumPy and tools'
-        run: |
           blood build rill.main --release -o rill/run
-          python -m pip install -r "$REF/pjrt-requirements.txt"
-          python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN"
-          python "$REF/check_nvfp4.py" "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch
-          python scripts/rill/check_observations.py "$RUNNER_TEMP/pjrt"
-          python scripts/rill/check_pipeline.py "$RUNNER_TEMP/pjrt"
-          python -m unittest discover -s benchmarks/ate
-          python benchmarks/ate/check_local.py "$RUNNER_TEMP/pjrt" --seeds 17
-          python "$REF/verify.py" --through sweep --pjrt-plugin "$PLUGIN" \
-            --control '{"compute":"fp32","model":{"hidden":24}}' \
-            --config '{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
-      - name: Compare training, scoring and optional custom kernels against jaxlib
-        if: matrix.suite == 'JAX comparisons'
+          wait "$pjrt_pid"
+          wait "$pip_pid"
+          mkdir -m 700 "$RUNNER_TEMP/pjrt-cache"
+          echo "PLUGIN=$RUNNER_TEMP/pjrt/pjrt_cpu.so" >> "$GITHUB_ENV"
+          echo "HEMAX_PJRT_CACHE_DIR=$RUNNER_TEMP/pjrt-cache" >> "$GITHUB_ENV"
+      - name: Compare training, scoring and custom FFI kernels against jaxlib
         run: |
-          python -m pip install -r "$REF/requirements.txt"
-          python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN" --compare-jax
-          python "$REF/check_native.py" --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN" --compare-jax >"$RUNNER_TEMP/direct.log" 2>&1 &
+          p_direct=$!
+          python "$REF/check_native.py" --pjrt-dir "$RUNNER_TEMP/pjrt" >"$RUNNER_TEMP/native.log" 2>&1 &
+          p_native=$!
           include=$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/ffi/ffi_gate.cc -o "$RUNNER_TEMP/libgate.so"
-          blood build rill.main --release -o rill/run
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o "$RUNNER_TEMP/embedding.so"
-          ./scripts/checks/check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
-          ./scripts/checks/check_linker.sh "$RUNNER_TEMP/pjrt" "$include"
+          ./scripts/checks/check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so" >"$RUNNER_TEMP/kernels.log" 2>&1 &
+          p_kernels=$!
+          ./scripts/checks/check_linker.sh "$RUNNER_TEMP/pjrt" "$include" >"$RUNNER_TEMP/linker.log" 2>&1 &
+          p_linker=$!
           env -i PATH=/nonexistent ./hemax native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
-      - name: Compare a decoder edit and run the reference suite
-        if: matrix.suite == 'JAX comparisons'
+          failed=0
+          for pair in "$p_direct:direct" "$p_native:native" "$p_kernels:kernels" "$p_linker:linker"; do
+            pid=${pair%%:*}
+            name=${pair#*:}
+            if ! wait "$pid"; then
+              echo "::group::$name (failed)"
+              cat "$RUNNER_TEMP/$name.log"
+              echo "::endgroup::"
+              failed=1
+            fi
+          done
+          if (( failed )); then exit 1; fi
+
+  jax-suite:
+    name: JAX reference suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      JAX_PLATFORMS: cpu
+      JAX_NUM_CPU_DEVICES: "8"
+      OPENBLAS_NUM_THREADS: "1"
+      REF: integrations/levanter
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: integrations/levanter/requirements.txt
+      - name: Build Hemax and install JAX
         run: |
-          python "$REF/verify.py" --through sweep --control '{"compute":"fp32"}' --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
-          python -m unittest discover -s "$REF"
+          python -m pip install -r "$REF/requirements.txt" &
+          pip_pid=$!
+          blood build hemax.main --release -o hemax
+          wait "$pip_pid"
+      - name: Run the reference test suite
+        run: python scripts/checks/run_unittest.py "$REF"

@@ -1,7 +1,10 @@
 """Exercise Rill's executable, checkpoint contract and NumPy interoperability."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -258,28 +261,24 @@ def check_finite(work, directory):
         training=dict(compute="fp32", donate=True, model=moe), trial=dict(steps=2)
     )
     args = [RILL, "train", directory]
-    unchecked = invoke(work, *args, json.dumps(recipe))
-    checked = invoke(work, *args, json.dumps(recipe | dict(check_finite=True)))
-    np.testing.assert_allclose(
-        losses(checked["runs"][0]), losses(unchecked["runs"][0]), rtol=2e-5, atol=2e-6
-    )
-
-    # Finite inputs that overflow at different points, including an optimizer
-    # update after a finite loss. A failed step must never replace a checkpoint.
-    for config, expected in [
+    overflow_cases = [
         (dict(qk_mult=3.4e38), "nonfinite validation: forward"),
         (
             dict(compute="fp32", optimizer=dict(lr=3.2e38, warmup=0, decay=100.0)),
             "nonfinite step 1: optimizer",
         ),
-    ]:
+    ]
+
+    def check_overflow(idx, config, expected):
+        case_dir = work / f"overflow-{idx}"
+        case_dir.mkdir()
         bad = dict(
             training=config | dict(model=shape),
             check_finite=True,
             checkpoint="unstable",
         )
         result = subprocess.run(
-            [*args, json.dumps(bad)], cwd=work, text=True, capture_output=True
+            [*args, json.dumps(bad)], cwd=case_dir, text=True, capture_output=True
         )
         if (
             result.returncode <= 0
@@ -287,8 +286,27 @@ def check_finite(work, directory):
             or "tensor<" not in result.stderr
         ):
             raise AssertionError(f"missing {expected} diagnostic: {result.stderr}")
-        if (work / "unstable").exists():
+        if (case_dir / "unstable").exists():
             raise AssertionError("saved a nonfinite step")
+
+    # Finite inputs that overflow at different points, including an optimizer
+    # update after a finite loss. A failed step must never replace a checkpoint.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_unchecked = pool.submit(invoke, work, *args, json.dumps(recipe))
+        f_checked = pool.submit(
+            invoke, work, *args, json.dumps(recipe | dict(check_finite=True))
+        )
+        f_overflows = [
+            pool.submit(check_overflow, idx, config, expected)
+            for idx, (config, expected) in enumerate(overflow_cases)
+        ]
+        unchecked = f_unchecked.result()
+        checked = f_checked.result()
+        for future in f_overflows:
+            future.result()
+    np.testing.assert_allclose(
+        losses(checked["runs"][0]), losses(unchecked["runs"][0]), rtol=2e-5, atol=2e-6
+    )
 
 
 if __name__ == "__main__":
@@ -298,18 +316,40 @@ if __name__ == "__main__":
     args = parser.parse_args()
     directory = args.pjrt_dir.resolve()
     command = "train-cuda" if args.cuda else "train"
-    with TemporaryDirectory() as tmp:
-        work = Path(tmp)
-
-        def train(recipe, reject=False):
-            return invoke(
-                work, RILL, command, directory, json.dumps(recipe), reject=reject
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(TemporaryDirectory()))
+        if not os.environ.get("HEMAX_PJRT_CACHE_DIR"):
+            os.environ["HEMAX_PJRT_CACHE_DIR"] = stack.enter_context(
+                TemporaryDirectory()
             )
 
-        if not args.cuda:
-            check_sharded(work, train)
-            check_finite(work, directory)
-        check_pairs(work, train, directory, args.cuda)
-        final = check_resume(work, train)
-        compared = check_scan(work, train, directory, args.cuda)
+        def make_train(subdir):
+            def train(recipe, reject=False):
+                return invoke(
+                    subdir, RILL, command, directory, json.dumps(recipe), reject=reject
+                )
+
+            return train
+
+        if args.cuda:
+            train = make_train(work)
+            check_pairs(work, train, directory, True)
+            final = check_resume(work, train)
+            compared = check_scan(work, train, directory, True)
+        else:
+            tasks = {}
+            with ThreadPoolExecutor(max_workers=min(5, os.cpu_count() or 1)) as pool:
+                for name, fn in (
+                    ("sharded", lambda d: check_sharded(d, make_train(d))),
+                    ("finite", lambda d: check_finite(d, directory)),
+                    ("pairs", lambda d: check_pairs(d, make_train(d), directory, False)),
+                    ("resume", lambda d: check_resume(d, make_train(d))),
+                    ("scan", lambda d: check_scan(d, make_train(d), directory, False)),
+                ):
+                    subdir = work / name
+                    subdir.mkdir()
+                    tasks[name] = pool.submit(fn, subdir)
+                results = {name: future.result() for name, future in tasks.items()}
+            final = results["resume"]
+            compared = results["scan"]
     print(json.dumps(dict(command=command, restart_loss=final, native_parity=compared)))

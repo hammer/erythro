@@ -13,9 +13,14 @@ from check_numerics import check_schedule, sample
 from host import Runtime, bytecode, emit, jit, load_module
 
 
+SMALL = dict(width=8, hidden=12, heads=2, kv_heads=1)
+
+
 class RuntimeTests(unittest.TestCase):
     def test_bytecode_loop_executes_the_same_update(self):
-        spec = json.loads(emit("train", '{"scan_layers":true}'))
+        spec = json.loads(
+            emit("train", json.dumps(dict(scan_layers=True, model=SMALL)))
+        )
         with mlir.make_ir_context():
             binary = bytecode(ir.Module.parse(spec["mlir"]))
         text = load_module(spec, Runtime())
@@ -29,8 +34,11 @@ class RuntimeTests(unittest.TestCase):
 
     def test_aliases_follow_names_across_reordered_outputs(self):
         runtime = Runtime(device_ids=(jax.local_devices()[-1].id,))
-        baseline = jit("train", "{}", strict=True, runtime=runtime)
-        donated = jit("train", '{"donate":true}', strict=True, runtime=runtime)
+        cfg = dict(model=SMALL | dict(layers=1))
+        baseline = jit("train", json.dumps(cfg), strict=True, runtime=runtime)
+        donated = jit(
+            "train", json.dumps(cfg | {"donate": True}), strict=True, runtime=runtime
+        )
         self.assertEqual(
             baseline.compiled.get_compiled_memory_stats().alias_size_in_bytes, 0
         )
@@ -72,7 +80,13 @@ class RuntimeTests(unittest.TestCase):
             dict(name=k, size=2 if k == "samples" else 1)
             for k in ("replica_dcn", "samples", "context", "expert", "model")
         ]
-        cfg = dict(axes=axes, batch_axis="samples", fsdp=True, compute="fp32")
+        cfg = dict(
+            axes=axes,
+            batch_axis="samples",
+            fsdp=True,
+            compute="fp32",
+            model=SMALL | dict(layers=1),
+        )
         self.check_steps(
             jit("train", json.dumps(cfg)),
             jit("train", json.dumps(cfg | {"donate": True})),
@@ -90,7 +104,7 @@ class RuntimeTests(unittest.TestCase):
         # With beta1 and clipping zero, the returned first moment is the raw gradient.
         for depth, count in [(1, 1), (3, 2)]:
             config = dict(
-                model=dict(layers=depth, batch=4),
+                model=SMALL | dict(layers=depth, batch=4),
                 microbatches=count,
                 compute="fp32",
                 runtime_scale=True,
@@ -135,7 +149,11 @@ class RuntimeTests(unittest.TestCase):
             )
 
     def test_accumulate_before_clipping(self):
-        cfg = dict(compute="fp32", optimizer=dict(clip=0.1))
+        cfg = dict(
+            compute="fp32",
+            optimizer=dict(clip=0.1),
+            model=SMALL | dict(layers=1),
+        )
         fused = jit("train", json.dumps(cfg))
         split = jit("train", json.dumps(cfg | {"microbatches": 2}))
         feed = sample(fused)

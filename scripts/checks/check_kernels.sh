@@ -33,26 +33,34 @@ if [[ $# == 2 ]]; then
     ffi='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./embedding.so","handler":"hemax_embedding_vjp"}}]}'
     reject --allow-ffi "$runner" compare "$plugin" "$(pair "$builtin" "$ffi")"
     reject 'requires cuda' "$runner" compare "$plugin" "$(pair "$builtin" "${ffi/cpu/cuda}")" --allow-ffi
-    native "$runner" compare "$plugin" "$(pair "$builtin" "$ffi")" --allow-ffi > handler
-    grep -q '"ties":1' handler
+    native "$runner" compare "$plugin" "$(pair "$builtin" "$ffi")" --allow-ffi > handler 2>handler.err &
+    p1=$!
     # Both arms use one PJRT client and register the same target.
-    native "$runner" compare "$plugin" "$(pair "$ffi" "$ffi")" --allow-ffi > repeated
+    native "$runner" compare "$plugin" "$(pair "$ffi" "$ffi")" --allow-ffi > repeated 2>repeated.err &
+    p2=$!
+    failed=0
+    if ! wait "$p1"; then cat handler.err >&2; failed=1; fi
+    if ! wait "$p2"; then cat repeated.err >&2; failed=1; fi
+    if (( failed )); then exit 1; fi
+    grep -q '"ties":1' handler
     grep -q '"ties":1' repeated
     echo "Kernel handler checks passed"
     exit 0
 fi
 
 cd "$root"
-native "$runner" compare "$plugin" rill/examples/kernels.json > "$work/pair"
-grep -q '"ties":2' "$work/pair"
 bf16='{"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding_bf16.mlir"}]}'
-native "$runner" compare "$plugin" "$(pair '{}' "$bf16")" > "$work/bfloat"
-grep -q '"ties":1' "$work/bfloat"
 # The caller owns the mesh. The BF16 private helper sees global input types.
 axes='"axes":[{"name":"data","size":2}]'
 helper='{"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding_helpers.mlir"}],'"$axes"'}'
-native "$runner" compare "$plugin" "$(pair "{$axes}" "$helper")" > "$work/helper"
-grep -q '"ties":1' "$work/helper"
+
+native "$runner" compare "$plugin" "$(pair '{}' "$bf16")" > "$work/bfloat" 2>"$work/bfloat.err" &
+bf16_pid=$!
+native "$runner" compare "$plugin" "$(pair "{$axes}" "$helper")" > "$work/helper" 2>"$work/helper.err" &
+helper_pid=$!
+
+native "$runner" compare "$plugin" rill/examples/kernels.json > "$work/pair"
+grep -q '"ties":2' "$work/pair"
 
 # Keep the path and JSON constant while changing just the implementation.
 cd "$work"
@@ -73,4 +81,11 @@ native "$runner" compare "$plugin" "$(pair "$builtin" "$linked")" > control
 grep -q '"ties":0' control
 sed 's/dense<0.0>/dense<0x7FC00000>/' "$root/examples/kernels/zero.mlir" > gradient.mlir
 reject 'kernel @embedding_vjp' "$runner" train "$plugin" "$(train '"check_finite":true')"
+
+failed=0
+if ! wait "$bf16_pid"; then cat "$work/bfloat.err" >&2; failed=1; fi
+if ! wait "$helper_pid"; then cat "$work/helper.err" >&2; failed=1; fi
+if (( failed )); then exit 1; fi
+grep -q '"ties":1' "$work/bfloat"
+grep -q '"ties":1' "$work/helper"
 echo "Kernel comparisons and checkpoint tests passed"

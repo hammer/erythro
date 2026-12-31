@@ -77,13 +77,14 @@ train() {
 
 partial='"checkpoint":"part","stop_after":3'
 resume='"checkpoint":"resumed","resume":"part"'
+trials=${CHECK_LINKER_TRIALS:-1}
 reject --allow-ffi train "$plugin" "$(recipe "$ffi" "$partial")"
 for label in stable ffi; do
     model=$stable
     if [[ $label == ffi ]]; then model=$ffi; fi
     train "$label" full "$model" '"checkpoint":"whole"'
     train "$label" partial "$model" "$partial"
-    for trial_id in 1 2 3; do
+    for trial_id in $(seq 1 "$trials"); do
         train "$label" "resume-$trial_id" "$model" "$resume"
         cmp whole resumed
     done

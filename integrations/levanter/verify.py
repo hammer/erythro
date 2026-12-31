@@ -105,8 +105,15 @@ def main():
     parser.add_argument(
         "--release-caches", type=Path, help="JSON cache paths for the paired Belay run"
     )
+    parser.add_argument(
+        "--skip-build",
+        action="store_true",
+        help="skip blood check, native tests and release build when hemax is already built",
+    )
     args = parser.parse_args()
     through = args.through
+    if args.skip_build and through in ("check", "properties"):
+        parser.error("--skip-build requires --through graph or later")
     if (args.steps is not None or args.files) and through not in (
         "cpu",
         "gpu",
@@ -139,13 +146,14 @@ def main():
         parser.error("--control requires --through sweep")
     recipe = args.config if args.config is not None else {"compute": "fp32"}
     spec = json.dumps(recipe)
-    stage("check", ["blood", "check"])
-    if through == "check":
-        return
-    stage("properties", ["blood", "test", "--engine", "native"])
-    if through == "properties":
-        return
-    stage("build", ["blood", "build", "hemax.main", "--release", "-o", "hemax"])
+    if not args.skip_build:
+        stage("check", ["blood", "check"])
+        if through == "check":
+            return
+        stage("properties", ["blood", "test", "--engine", "native"])
+        if through == "properties":
+            return
+        stage("build", ["blood", "build", "hemax.main", "--release", "-o", "hemax"])
     candidate = stage("graph", [PYTHON, QUERY, "--config", spec], show=True)
     if through == "graph":
         return

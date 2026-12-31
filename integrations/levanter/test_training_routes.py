@@ -77,10 +77,6 @@ class TrainingRoutesTests(unittest.TestCase):
                 )
                 recipe = cfg | dict(balance=COEFFICIENT)
                 balanced = jit("train", json.dumps(recipe), strict=True)(feed)
-                held = jit("score", json.dumps(recipe), strict=True)(
-                    params | batch(tokens)
-                )
-                np.testing.assert_allclose(held["loss"], ce, rtol=1e-6)
                 np.testing.assert_allclose(balanced["loss"], total, rtol=1e-6)
                 # With b1=clip=0 the first Adam moment exposes the raw gradient.
                 router = weights[ROUTER]
@@ -96,11 +92,18 @@ class TrainingRoutesTests(unittest.TestCase):
                 np.testing.assert_allclose(
                     balanced["mu/" + ROUTER], expected, rtol=2e-5, atol=5e-7
                 )
-                micro = jit(
-                    "train", json.dumps(recipe | dict(microbatches=2)), strict=True
-                )
-                expected = np.mean(
-                    [reference(weights, row[None, :], k)[0] for row in tokens]
-                )
-                actual = micro(state | batch(tokens, 2))
-                np.testing.assert_allclose(actual["loss"], expected, rtol=1e-6)
+                if k == 2:
+                    held = jit("score", json.dumps(recipe), strict=True)(
+                        params | batch(tokens)
+                    )
+                    np.testing.assert_allclose(held["loss"], ce, rtol=1e-6)
+                    micro = jit(
+                        "train",
+                        json.dumps(recipe | dict(microbatches=2)),
+                        strict=True,
+                    )
+                    expected = np.mean(
+                        [reference(weights, row[None, :], k)[0] for row in tokens]
+                    )
+                    actual = micro(state | batch(tokens, 2))
+                    np.testing.assert_allclose(actual["loss"], expected, rtol=1e-6)

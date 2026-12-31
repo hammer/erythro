@@ -1,6 +1,8 @@
 """Compare actual optimizer states across a stage boundary, device group and restart."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import partial
 import json
 import os
@@ -135,7 +137,8 @@ def check(args, root):
         )
         recipe = json.loads(bound)
     pipeline = partial(attempt, args, shard_head=args.shard_head)
-    for stages in args.stages:
+
+    def check_stages(stages):
         path = root / f"split-{stages}"
         full = pipeline(stages, 2, recipe | dict(checkpoint=str(path)), profile_step=2)
         measured = [step for step in full["steps"] if "profile" in step]
@@ -162,21 +165,24 @@ def check(args, root):
                 state[name], ref[name], rtol=2e-5, atol=2e-6, err_msg=name
             )
         check_restart(args, stages, recipe, path, shard_head=args.shard_head)
-        print(
-            json.dumps(
-                dict(
-                    stages=stages,
-                    tensors=len(state),
-                    held=mono["loss"],
-                    restart="exact",
-                    peak=full["peak_bytes"],
-                    max_abs=max(
-                        float(np.max(abs(state[k] - v))) for k, v in ref.items()
-                    ),
-                )
-            ),
-            flush=True,
+        return dict(
+            stages=stages,
+            tensors=len(state),
+            held=mono["loss"],
+            restart="exact",
+            peak=full["peak_bytes"],
+            max_abs=max(float(np.max(abs(state[k] - v))) for k, v in ref.items()),
         )
+
+    if not args.cuda and len(args.stages) > 1:
+        workers = min(len(args.stages), os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            summaries = list(pool.map(check_stages, args.stages))
+        for summary in summaries:
+            print(json.dumps(summary), flush=True)
+    else:
+        for stages in args.stages:
+            print(json.dumps(check_stages(stages)), flush=True)
 
 
 if __name__ == "__main__":
@@ -186,5 +192,10 @@ if __name__ == "__main__":
     parser.add_argument("--stages", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--link", type=Path)
     parser.add_argument("--shard-head", action="store_true")
-    with tempfile.TemporaryDirectory() as directory:
-        check(parser.parse_args(), Path(directory))
+    with ExitStack() as stack:
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        if not os.environ.get("HEMAX_PJRT_CACHE_DIR"):
+            os.environ["HEMAX_PJRT_CACHE_DIR"] = stack.enter_context(
+                tempfile.TemporaryDirectory()
+            )
+        check(parser.parse_args(), directory)

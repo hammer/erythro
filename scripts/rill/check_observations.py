@@ -1,6 +1,8 @@
 """Check the order and numerical effect of observations on real accumulated updates."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -54,15 +56,29 @@ if __name__ == "__main__":
     p.add_argument("--cuda", action="store_true")
     p.add_argument("--devices", type=int, nargs="+", default=[1, 2])
     args = p.parse_args()
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        if not os.environ.get("HEMAX_PJRT_CACHE_DIR"):
+            os.environ["HEMAX_PJRT_CACHE_DIR"] = stack.enter_context(
+                tempfile.TemporaryDirectory()
+            )
         rng = np.random.default_rng(71)
         for name in ("train.npy", "held.npy"):
             np.save(root / name, rng.integers(0, 64, 257, dtype=np.uint32))
-        _, reference = run(args, root, 1, 1, True)
+        jobs = [(1, 1, True)] + [
+            (n, 4, capture) for n in args.devices for capture in (False, True)
+        ]
+        if args.cuda:
+            outputs = {spec: run(args, root, *spec) for spec in jobs}
+        else:
+            workers = min(len(jobs), os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {spec: pool.submit(run, args, root, *spec) for spec in jobs}
+                outputs = {spec: future.result() for spec, future in futures.items()}
+        _, reference = outputs[(1, 1, True)]
         for n in args.devices:
-            before, _ = run(args, root, n, 4, False)
-            after, traces = run(args, root, n, 4, True)
+            before, _ = outputs[(n, 4, False)]
+            after, traces = outputs[(n, 4, True)]
             assert before.keys() == after.keys()
             for key in before:
                 np.testing.assert_array_equal(before[key], after[key], err_msg=key)

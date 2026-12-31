@@ -55,6 +55,10 @@ def check_gate(library: Path, runtime: Runtime):
 
 class ForeignCallTests(unittest.TestCase):
     def test_masked_gate_and_parameter_pullback(self):
+        prebuilt = os.environ.get("HEMAX_FFI_GATE_LIB")
+        if prebuilt and Path(prebuilt).is_file():
+            check_gate(Path(prebuilt), Runtime())
+            return
         with tempfile.TemporaryDirectory() as root:
             library = Path(root) / "libgate.so"
             subprocess.run(
