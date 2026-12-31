@@ -221,7 +221,7 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
     }
     let (loss, expert_counts) = e.evaluate(p, state, batches[0])?
     steps[steps.len() - 1].validation = .Some(loss)
-    if !r.export_hf.is_empty() { erythro.export_weights(r.export_hf, p, e.update, r.training, state)? }
+    if !r.export_hf.is_empty() { erythro.export_weights(r.export_hf, p, e.update.inputs, r.training, state)? }
     p.keep(Map.new())?
     Run { seed, start, initial_loss, loss, steps, expert_counts }
 }

@@ -291,12 +291,12 @@ priv fn weight_header(inputs: Vec<Port>) -> Vec<u8> {
     out
 }
 
-priv fn write_parameters(path: str, p: Pjrt, train: PjrtProgram, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
+priv fn write_parameters(path: str, p: Pjrt, inputs: Vec<Port>, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, weight_header(train.inputs))?
+    std.sys.Fs.write_all(fd, weight_header(inputs))?
     let bytes = Vec.with_capacity<u8>(4194304)
-    for port in train.inputs {
+    for port in inputs {
         if !is_parameter(port.name) { continue }
         let values = p.read_f32(get_buffer(state, port.name)?, port.shape)?
         for x in values {
@@ -314,11 +314,11 @@ priv fn write_parameters(path: str, p: Pjrt, train: PjrtProgram, state: Map<str,
 
 /// Write a fresh HF model directory. The final file appears only after all
 /// parameter data have reached disk. Keep optimizer state in a Rill checkpoint.
-pub fn export_weights(dir: str, p: Pjrt, train: PjrtProgram, c: Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
+pub fn export_weights(dir: str, p: Pjrt, inputs: Vec<Port>, c: Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
     let config = std.json.encode(hf_config(c)?)
     std.sys.Fs.create_dir_mode(dir, 448)?
     let temporary = "$dir/model.safetensors.partial"
-    write_parameters(temporary, p, train, state)?
+    write_parameters(temporary, p, inputs, state)?
     let bytes: Vec<u8> = []
     bytes.push_str(config)
     std.sys.Fs.write("$dir/config.json", bytes)?

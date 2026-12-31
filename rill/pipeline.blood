@@ -15,7 +15,7 @@ priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.s
     check_recipe(r)?
     erythro.require_ffi_opt_in(c.kernels, allow_ffi)?
     if job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
-        c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch || !r.export_hf.is_empty() {
+        c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch {
         std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam and unmodified cross-entropy")
         fail erythro.PjrtError.InvalidTrial
     }
@@ -259,6 +259,15 @@ priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.s
             }
         }
         stats.steps.push(move item)
+    }
+    if !r.export_hf.is_empty() {
+        let all: Map<str, u64> = Map.new()
+        for i in 0..job.stages {
+            for port in erythro.stage_weights(blocks[i].backward.inputs) {
+                all.insert(port.name.clone(), erythro.get_buffer(states[i], port.name)?)
+            }
+        }
+        erythro.export_weights(r.export_hf, p, weights, c, all)?
     }
     if r.profile_memory { stats.peak_bytes = p.peak_bytes(job.stages * job.owners)? }
     stats
