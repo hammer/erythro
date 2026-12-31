@@ -1,0 +1,83 @@
+namespace erythro
+
+/// One reproducible graph family. The Python oracle supplies independent values for each mapped lane.
+@derive(Copy, std.Json)
+pub struct PropertyCase {
+    rows: u64 = 4
+    width: u64 = 5
+    channels: u64 = 3
+    batch: u64 = 2
+    offset: u64 = 0
+    bf16: bool = false
+}
+
+@derive(std.Json)
+pub struct PropertyProbe {
+    artifact: Artifact
+    tags: Vec<u64>
+    names: Vec<str>
+}
+
+/// Give each selected element multiple paths back to a source row. Some paths end in padding.
+priv fn layout_outputs(c: PropertyCase) -> Vec<Output> needs { Trace } {
+    let dt = if c.bf16 { DType.BF16 } else { DType.F32 }
+    let x = input("data", [c.rows, c.width], dt)
+    let ids = input("rows", [c.rows], .I32)
+    let indices = input("indices", [c.rows, c.width], .I32)
+    let joined = x.rows(ids).concat(x.flip(1), 1)
+    let selected = joined.slice(1, c.offset, 2 * c.width, 2).pad(1, 1, 1, 1)
+    let y = selected.take_along_axis(indices, 1)
+    let cot = input("cot", y.shape(), dt)
+    let dx = vjp(y, cot, [x])[0]
+    let dy = jvp(y, x, input("tangent", x.shape(), dt))
+    [y.named("layout"), dx.named("transpose"), dy.named("tangent_out")]
+}
+
+/// Exercise nonlinear derivatives, shared operands and recomputation in the same program.
+priv fn projection_outputs(c: PropertyCase) -> Vec<Output> needs { Trace } {
+    let x = input("x", [c.rows, c.width], .F32)
+    let w = input("w", [c.width * c.channels], .F32)
+    let labels = input("labels", [c.rows], .I32)
+    let seed = input("seed", [c.rows], .F32)
+    let mark = checkpoint()
+    let scores = x.dot(w.reshape([c.width, c.channels]))
+    let mask = iota(scores.shape(), 1).le(iota(scores.shape(), 0))
+    let probs = mask.choose(scores.silu(), scores.neg()).softmax()
+    let y = probs.pick(labels)
+    let replay = mark.finish(y, [])
+    let normal = vjp(y, seed, [x, w])
+    let remat = vjp(replay, seed, [x, w])
+    [
+        y.named("probability"), normal[0].named("dx"), normal[1].named("dw"),
+        remat[0].named("recomputed_dx"), remat[1].named("recomputed_dw"),
+    ]
+}
+
+pub fn PropertyCase.probe(c: PropertyCase) -> PropertyProbe needs { Trace } fails { MapError } {
+    assert c.offset < 2
+    let outputs = layout_outputs(c)
+    for out in move projection_outputs(c) { outputs.push(move out) }
+    let p = freeze(outputs).vmap(c.batch)?
+    let tags: Set<u64> = Set.new()
+    for eq in p.equations { let _ = tags.insert(std.EnumTag.tag(eq.op)) }
+    PropertyProbe { artifact: p.lower(), names: Primitive.names(), tags: tags.items_view().to_vec() }
+}
+
+/// Give the test executable its own map from declaration order to names.
+@deriver(derive_tag_names)
+pub trait TagNames {
+    fn names() -> Vec<str>
+}
+
+pub fn derive_tag_names(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Enum { variants, .. } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "expected an enum" }
+    }
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.ListItem> = []
+    for v in variants {
+        items.push(.Value { expr: std.meta.str_lit(mut b, v.name) })
+    }
+    let body = std.meta.push_expr(mut b, .List { items, clause: .None })
+    std.meta.emit_one(b, "names", .Default, body)
+}

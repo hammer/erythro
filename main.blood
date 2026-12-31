@@ -53,6 +53,11 @@ priv fn checked_training() -> Training needs { std.sys.Env, std.sys.Stdio } fail
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, MapError, std.json.Bad } {
     let name = std.sys.Env.arg(0) ?? "llama"
     provide { Trace.Local } {
+        if name == "properties" {
+            let config = std.json.decode<PropertyCase>(std.sys.Env.arg(1) ?? "{}")?
+            std.sys.Stdio.write_out(std.json.encode(config.probe()?))?
+            return
+        }
         if name == "config" {
             let config = checked_training()?
             std.sys.Stdio.write_out(std.json.encode(config))?

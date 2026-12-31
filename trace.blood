@@ -12,6 +12,7 @@ pub enum Unary { Neg, Exp, Log, Sqrt, Rsqrt, Sin, Cos, Stop, Convert }
 @derive(Copy)
 pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 
+@derive(std.EnumTag, TagNames)
 pub enum Primitive {
     Input(str)
     LoopValue

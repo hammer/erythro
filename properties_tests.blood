@@ -1,0 +1,21 @@
+namespace erythro
+
+test "batched derivative shapes survive indexing, contraction and recomputation" (seed: u64, mut random: std.Tape) {
+    provide { Trace.Local } {
+        let c = PropertyCase {
+            rows: 1 + random.pick(8), width: 1 + random.pick(12), channels: 1 + random.pick(9),
+            batch: 1 + random.pick(4), offset: random.pick(2), bf16: random.pick(2) == 1,
+        }
+        let artifact = c.probe()?.artifact
+        for out in artifact.outputs {
+            let shape: Vec<u64> = match out.name {
+                "probability" => [c.batch, c.rows]
+                "dw" | "recomputed_dw" => [c.batch, c.width * c.channels]
+                _ => [c.batch, c.rows, c.width]
+            }
+            let layout = out.name is "layout" | "transpose" | "tangent_out"
+            assert out.shape == shape
+            assert out.dtype == if layout && c.bf16 { "bf16" } else { "f32" }
+        }
+    }
+}
