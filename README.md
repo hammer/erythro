@@ -2,9 +2,9 @@
 
 **Can a faster graph compiler shorten the time between a model edit and its first useful result?**
 
-Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It builds a model, differentiates it, and sends a [StableHLO](https://openxla.org/stablehlo/spec) program to XLA. On CPU it trains a two-layer decoder ported from [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter). On eight H100s it runs the dense [Marin Belay vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69) training step. [blax](https://github.com/esshka/blax) inspired the project. Erythro was written from scratch.
+Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It builds a model, differentiates it, and sends a [StableHLO](https://openxla.org/stablehlo/spec) program to XLA. On CPU you can define a dense model in Blood, train it and score held-out examples without installing Marin or Grug. The two-layer decoder comes from [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter). On eight H100s it runs the dense [Marin Belay vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69) training step. [blax](https://github.com/esshka/blax) inspired the project. Erythro was written from scratch.
 
-[Run a first example](#try-it-on-cpu) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
+[Run a first example](#try-it-on-cpu) · [Validate an edit](VALIDATION.md) · [Measure agent effort](AGENTBENCH.md) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
 
 ## Can it pick the right architecture sooner?
 
@@ -37,6 +37,7 @@ For a smaller footprint, a follow-up with the layer loop and a 4,096-column tile
 
 | What changes? | What to try |
 | --- | --- |
+| New Blood-only idea | [Check the graph, train and score on CPU](VALIDATION.md). Try the per-channel residual scale. |
 | Architecture or optimizer | [Run a candidate sweep](SEARCH.md). Try [attention variants, packed convolution and grouped MuonH](VARIANTS.md). |
 | Query scaling | `--runtime-scale --edit 1.125 --edit 0.875`. Both trainers [reuse compiled executables](https://github.com/hammer/erythro/issues/2#issuecomment-8238976977). |
 | Layer stack | `--scan-layers` shrinks a uniform graph. On [eight warm static edits](https://github.com/hammer/erythro/issues/2#issuecomment-8239140287) at fixed shape, Erythro reached two updates in 2.08 s versus 2.44 s for Grug. |
@@ -57,10 +58,12 @@ blood test && blood test --engine native
 blood build --release
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python -m unittest test_core test_runtime
+source .venv/bin/activate
+python verify.py --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 python -m unittest discover
 ```
 
-The eight logical CPU devices exercise partitioning. They share one machine. To try [the differentiation example](workloads.blood), run the following from the checkout.
+The [validation command](VALIDATION.md) reports each stage as JSON. Look for the initial and final held-out loss in the last record. The test suite uses eight logical CPU devices to exercise partitioning. They share one machine. To try [the differentiation example](workloads.blood), run the following from the checkout.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python - <<'PY'
@@ -102,7 +105,7 @@ flowchart TD
 | [Batching](program.blood), [layer scan](layer_scan.blood) and [update loop](scan.blood) | Map the same leading axis over operands, differentiate a uniform layer stack, or repeat an already differentiated optimizer step over batches. |
 | [Decoder](llama.blood) and [training](training.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
 | [Lowering](stablehlo.blood), [sharding](sharding.blood) and [runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to jaxlib. Donated state buffers must be replaced with returned buffers. |
-| [Kernel calls](packed.blood), [linker](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
+| [Kernel calls](packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 
 For smaller workloads, see [Snowball expert routing](snowball.blood), [Mochi policy loss and Muon](workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).
 
