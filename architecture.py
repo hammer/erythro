@@ -90,7 +90,7 @@ def state_projection(params, scan):
     )
 
 
-def run_candidate(engine, options, mesh, data, *, overlap=False):
+def run_candidate(engine, options, mesh, data, *, overlap=False, strict_training=False):
     """Run an independent donated trainer with identical initialization and scoring."""
     if (
         options.runtime_scale
@@ -137,10 +137,21 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         if engine == "jax":
             leaves, tree = jax.tree.flatten(state)
             return belay.compile_grug(
-                opt, mp, options.microbatches, tree, leaves, first, False
+                opt,
+                mp,
+                options.microbatches,
+                tree,
+                leaves,
+                first,
+                False,
+                strict=strict_training,
             )[0]
         return belay.compile_erythro(
-            config, Runtime(backend=jax.default_backend()), mesh, options.attention
+            config,
+            Runtime(backend=jax.default_backend()),
+            mesh,
+            options.attention,
+            strict=strict_training,
         )[0]
 
     def init_model():
@@ -220,6 +231,8 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         validation_losses=losses,
         recipe=dict(
             config=config,
+            strict_training=strict_training,
+            jax_version=jax.__version__,
             attention=options.attention,
             reference_window_bounds=options.reference_window_bounds,
             device=jax.devices()[0].device_kind,
@@ -247,6 +260,11 @@ def main():
         type=int,
         default=1,
         help="score this many nonoverlapping validation batches with equal weight",
+    )
+    p.add_argument(
+        "--strict-training",
+        action="store_true",
+        help="disable XLA excess precision in the trainer only",
     )
     p.add_argument("--engine", choices=("jax", "erythro"), required=True)
     p.add_argument(
@@ -300,7 +318,14 @@ def main():
                 raise ValueError(
                     "all candidates must use the same data, precision and kernel policy"
                 )
-            row = run_candidate(args.engine, options, mesh, data, overlap=args.overlap)
+            row = run_candidate(
+                args.engine,
+                options,
+                mesh,
+                data,
+                overlap=args.overlap,
+                strict_training=args.strict_training,
+            )
             print(
                 json.dumps(
                     dict(candidate=name, data_hash=fingerprint.hexdigest(), **row)
