@@ -18,6 +18,7 @@ from run import (
     EFFORT,
     MODEL,
     PITH,
+    check_hemax_revision,
     citations,
     git,
     unpack,
@@ -59,7 +60,7 @@ TASKS = {
     "F3": (FEATURE, "dynamic-mixture-of-experts"),
     "F4": (FEATURE, "mixture-of-block-attention"),
 }
-ARMS = ("pinned", "current", "rill")
+ARMS = ("pinned", "current", "hemax")
 CACHE = (
     "XDG_CACHE_HOME",
     "BLOOD_CACHE_DIR",
@@ -137,13 +138,13 @@ def freeze(args):
     versions = dict(
         pinned=revision(args.pith, PITH),
         current=revision(args.pith, args.current),
-        rill=revision(ROOT, args.rill_rev),
+        hemax=revision(ROOT, args.hemax_rev),
     )
     if versions["pinned"] == versions["current"]:
         raise ValueError("two distinct PithTrain revisions are required")
-    git(ROOT, "cat-file", "-e", versions["rill"] + ":rill")
+    check_hemax_revision(ROOT, versions["hemax"])
     for text in prompts.values():
-        text.format(framework="rill")
+        text.format(framework="hemax")
     protocol = dict(
         ate=ATE,
         citation_protocol=CITATION_PROTOCOL,
@@ -203,7 +204,7 @@ def stage(args, plan, entry, workspace, source, env):
         raise ValueError("executable tasks require --prepare")
     key = plan["tasks"][task]
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=source, check=True)
-    if arm != "rill" and key["path"]:
+    if arm != "hemax" and key["path"]:
         apply_pith(args.ate, args.pith, key, source)
     with (source / ".git/info/exclude").open("a") as excluded:
         excluded.write("\n/.venv/\n/checkpoints/\n/datasets/\n/artifacts/\n")
@@ -267,7 +268,7 @@ def attempt(args, plan, entry, prompts):
     group = plan["tasks"][entry["task"]]["group"]
     readonly = group == QA
     workspace = folder / "workspace"
-    source = workspace / ("rill" if entry["arm"] == "rill" else "pith-train")
+    source = workspace / ("hemax" if entry["arm"] == "hemax" else "pith-train")
     prompt = prompts[entry["task"]].format(framework=source.name)
     guided = readonly and entry["agent"] == "agy"
     if guided:
@@ -278,7 +279,7 @@ def attempt(args, plan, entry, prompts):
     try:
         env = environment(folder, readonly)
         unpack(
-            ROOT if entry["arm"] == "rill" else args.pith,
+            ROOT if entry["arm"] == "hemax" else args.pith,
             plan["versions"][entry["arm"]],
             source,
         )
@@ -397,7 +398,7 @@ def main():
     parser.add_argument("--ate", type=Path, required=True)
     parser.add_argument("--pith", type=Path, required=True)
     parser.add_argument("--current", default=CURRENT)
-    parser.add_argument("--rill-rev", required=True)
+    parser.add_argument("--hemax-rev", required=True)
     parser.add_argument("--agent", choices=["codex", "agy", "claude"], action="append")
     parser.add_argument("--codex-model", default=MODEL)
     parser.add_argument("--codex-effort", default=EFFORT)

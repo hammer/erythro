@@ -100,7 +100,7 @@ def read_attempt(root, plan, row, ate, pith, archives):
         raise ValueError("expected a completed Q&A attempt at the pinned ATE revision")
     arm = row["arm"]
     folder = root / row["id"]
-    name = "rill" if arm == "rill" else "pith-train"
+    name = "hemax" if arm == "hemax" else "pith-train"
     prompt = (folder / "prompt.txt").read_text()
     if digest(prompt.encode()) != row["prompt_hash"]:
         raise ValueError("attempt prompt changed")
@@ -116,7 +116,7 @@ def read_attempt(root, plan, row, ate, pith, archives):
             raise ValueError("attempt differs from frozen ATE question")
     version = plan["versions"][arm]
     if version not in archives:
-        archives[version] = source_files(ROOT if arm == "rill" else pith, version)
+        archives[version] = source_files(ROOT if arm == "hemax" else pith, version)
     answer = (
         (folder / "answer.txt").read_text().replace(str(folder / "workspace") + "/", "")
     )

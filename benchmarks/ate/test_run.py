@@ -50,18 +50,18 @@ class Metrics(unittest.TestCase):
     def test_inspect_referenced_lines_only_inside_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            source = root / "rill"
+            source = root / "hemax"
             source.mkdir()
             (source / "core.blood").write_text("namespace app\n// layer\n")
             (root / "private.py").write_text("secret\n")
-            good = "<final_answer>See rill/core.blood:1-2</final_answer>"
+            good = "<final_answer>See hemax/core.blood:1-2</final_answer>"
             self.assertEqual(
                 run.citations(good, source),
                 dict(tagged=True, citations=1, unresolved=0),
             )
-            (source / "rill").mkdir()
-            (source / "rill" / "model.blood").write_text("namespace app\n")
-            cites = "rill/model.blood:1 rill/rill/model.blood:1"
+            (source / "hemax").mkdir()
+            (source / "hemax" / "model.blood").write_text("namespace app\n")
+            cites = "hemax/model.blood:1 hemax/hemax/model.blood:1"
             self.assertEqual(run.citations(cites, source)["unresolved"], 0)
             bad = "../private.py:1 [a](core.blood#L3) core.blood:2-9"
             self.assertEqual(
@@ -153,8 +153,8 @@ class Metrics(unittest.TestCase):
 
     def test_measure_the_median_of_task_reductions_without_pooling_calls(self):
         rows = []
-        for task, pith, rill in (("A", 2, 1), ("B", 10, 7), ("C", 60, 90)):
-            for arm, n in (("pith-train", pith), ("rill", rill)):
+        for task, pith, hemax in (("A", 2, 1), ("B", 10, 7), ("C", 60, 90)):
+            for arm, n in (("pith-train", pith), ("hemax", hemax)):
                 rows.append(
                     dict(
                         task=task,
@@ -173,13 +173,38 @@ class Metrics(unittest.TestCase):
         self.assertIsNone(run.paired_effort(rows, ["A", "B", "C"], 1))
 
     def test_timeout_is_counted_and_prevents_a_favorable_median(self):
-        base = dict(task="Q7", framework="rill", status="finished", mechanical=True)
+        base = dict(task="Q7", framework="hemax", status="finished", mechanical=True)
         rows = [base | dict.fromkeys(run.METRICS, n) for n in (9, 1, 4)]
-        self.assertEqual(run.summarize(rows)["Q7"]["rill"]["median"]["calls"], 4)
+        self.assertEqual(run.summarize(rows)["Q7"]["hemax"]["median"]["calls"], 4)
         rows[1].update(status="timeout", mechanical=False)
         self.assertEqual(
-            run.summarize(rows)["Q7"]["rill"], dict(attempts=3, mechanical=2)
+            run.summarize(rows)["Q7"]["hemax"], dict(attempts=3, mechanical=2)
         )
+
+    def test_check_hemax_revision_accepts_train_and_legacy_rill_trees(self):
+        repo = Path(__file__).resolve().parents[2]
+        run.check_hemax_revision(repo, "HEAD")
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            run.git(tmp, "init", "-q")
+            for tree in ("rill", "train"):
+                (tmp / tree).mkdir()
+                (tmp / tree / "package.blood").write_text("Package {}\n")
+                run.git(tmp, "add", ".")
+                run.git(
+                    tmp,
+                    "-c",
+                    "user.email=test@local",
+                    "-c",
+                    "user.name=test",
+                    "commit",
+                    "-qm",
+                    tree,
+                )
+                rev = run.git(tmp, "rev-parse", "HEAD").decode().strip()
+                run.check_hemax_revision(tmp, rev)
+            with self.assertRaises(ValueError):
+                run.check_hemax_revision(tmp, "0000000000000000000000000000000000000000")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,21 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args])
 
 
+def check_hemax_revision(repo, rev):
+    """Accept both unified train/ revisions and pre-unification rill/ revisions."""
+    for tree in ("train", "rill"):
+        if (
+            subprocess.run(
+                ["git", "-C", repo, "cat-file", "-e", f"{rev}:{tree}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+            return
+    raise ValueError(f"revision {rev} has neither train/ nor rill/")
+
+
 def unpack(repo, rev, target):
     archive = git(repo, "archive", rev, "--", ".", ":(exclude)benchmarks/ate")
     with tarfile.open(fileobj=BytesIO(archive)) as contents:
@@ -292,7 +307,7 @@ def summarize(records):
     summary = {}
     for task in sorted({r["task"] for r in records}):
         summary[task] = {}
-        for framework in ("pith-train", "rill"):
+        for framework in ("pith-train", "hemax"):
             rows = [
                 r for r in records if r["task"] == task and r["framework"] == framework
             ]
@@ -313,7 +328,7 @@ def paired_effort(records, tasks, rounds):
         (task, i, framework)
         for task in tasks
         for i in range(1, rounds + 1)
-        for framework in ("pith-train", "rill")
+        for framework in ("pith-train", "hemax")
     }
     keys = {(row["task"], row["round"], row["framework"]) for row in records}
     if keys != expected or len(keys) != len(records):
@@ -326,7 +341,7 @@ def paired_effort(records, tasks, rounds):
         changes = {}
         for task, arms in summary.items():
             baseline = arms["pith-train"]["median"][metric]
-            candidate = arms["rill"]["median"][metric]
+            candidate = arms["hemax"]["median"][metric]
             if baseline <= 0:
                 raise ValueError(f"invalid {metric} baseline")
             changes[task] = 100 * (1 - candidate / baseline)
@@ -344,7 +359,7 @@ def main():
     parser.add_argument(
         "--pith", type=Path, required=True, help="local mlc-ai/pith-train checkout"
     )
-    parser.add_argument("--rill-rev", required=True)
+    parser.add_argument("--hemax-rev", required=True)
     parser.add_argument(
         "--root",
         type=Path,
@@ -361,19 +376,19 @@ def main():
         set(tasks)
     ):
         parser.error("use positive rounds, workers and timeout and distinct tasks")
-    rill = Path(__file__).resolve().parents[2]
+    hemax = Path(__file__).resolve().parents[2]
     revision = (
         git(
-            rill,
+            hemax,
             "rev-parse",
             "--verify",
             "--end-of-options",
-            args.rill_rev + "^{commit}",
+            args.hemax_rev + "^{commit}",
         )
         .decode()
         .strip()
     )
-    git(rill, "cat-file", "-e", revision + ":rill")
+    check_hemax_revision(hemax, revision)
     git(args.pith, "cat-file", "-e", PITH + "^{commit}")
     prompts = {
         q: git(
@@ -396,7 +411,7 @@ def main():
         ate=ATE,
         citation_protocol=CITATION_PROTOCOL,
         pith=PITH,
-        rill=revision,
+        hemax=revision,
         model=MODEL,
         effort=EFFORT,
         cli=subprocess.check_output(["codex", "--version"], text=True).strip(),
@@ -416,7 +431,7 @@ def main():
 
     def pair(part):
         task, repeat = part
-        order = [("pith-train", args.pith, PITH), ("rill", rill, revision)]
+        order = [("pith-train", args.pith, PITH), ("hemax", hemax, revision)]
         if (tasks.index(task) + repeat - 1) % 2:
             order.reverse()
         rows = []

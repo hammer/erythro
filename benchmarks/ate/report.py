@@ -105,7 +105,7 @@ def compare(group, tasks, baseline, rounds):
     problems = []
     changes = {}
     for name, arms in tasks.items():
-        base, edit = arms[baseline], arms["rill"]
+        base, edit = arms[baseline], arms["hemax"]
         if base["pending"] or edit["pending"]:
             problems.append(f"{name} incomplete or unreviewed")
             continue

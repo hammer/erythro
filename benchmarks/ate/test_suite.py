@@ -98,7 +98,7 @@ class ThreeArmTrial(unittest.TestCase):
         self.assertNotIn("seconds", arm["median"])
         self.assertEqual(report.summarize(results, suite.QA, True)["accepted"], 2)
         result = report.compare(
-            suite.QA, {"Q1": {"rill": arm, "current": base}}, "current", 3
+            suite.QA, {"Q1": {"hemax": arm, "current": base}}, "current", 3
         )
         self.assertIn("Q1 lower success rate", result["holds"])
 
@@ -117,7 +117,7 @@ class ThreeArmTrial(unittest.TestCase):
             [row | dict(calls=16, seconds=36, gpu_seconds=10)], suite.OPS, False
         )
         result = report.compare(
-            suite.OPS, {"O1": {"rill": edit, "pinned": base}}, "pinned", 3
+            suite.OPS, {"O1": {"hemax": edit, "pinned": base}}, "pinned", 3
         )
         self.assertEqual(result["by_task"]["O1"]["gpu_seconds"], dict(difference=10))
         self.assertIn("O1 investigate seconds regression", result["holds"])
