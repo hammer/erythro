@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Grug's three optimizer groups for dense Belay candidates.
 @derive(std.Json)
@@ -101,7 +101,7 @@ pub fn orthogonalize(matrix: Tensor, eps: f32) -> Tensor needs { Trace } {
     x.cast(.F32)
 }
 
-/// Erythro stores the transpose of each Grug weight. Transpose back before
+/// Hemax stores the transpose of each Grug weight. Transpose back before
 /// Newton-Schulz so even square matrices use the same Gram orientation.
 pub fn muon_direction(g: Tensor, buffer: Tensor, h: Hyperball) -> Tensor needs { Trace } {
     let stack = buffer.scale(h.momentum).add(g).t()

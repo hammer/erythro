@@ -2,10 +2,10 @@ namespace rill
 
 /// A compiled update and held-out scorer for one exclusive PJRT session.
 pub struct Engine {
-    training: erythro.Training
+    training: hemax.Training
     plan: Plan
-    update: erythro.PjrtProgram
-    scorer: erythro.PjrtProgram
+    update: hemax.PjrtProgram
+    scorer: hemax.PjrtProgram
     link_ns: u64
     prepare_ns: u64
     priv update_sites: Vec<str>
@@ -45,34 +45,34 @@ pub struct Report {
     total_ns: u64
 }
 
-pub fn check_recipe(r: Recipe) needs { std.sys.Stdio } fails { erythro.PjrtError } {
+pub fn check_recipe(r: Recipe) needs { std.sys.Stdio } fails { hemax.PjrtError } {
     if r.validation_error() is .Some(reason) {
         std.sys.Stdio.eprintln(reason)
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
 }
 
-priv fn update_graph(r: Recipe) -> (erythro.Artifact, Vec<str>) needs { erythro.Trace } {
+priv fn update_graph(r: Recipe) -> (hemax.Artifact, Vec<str>) needs { hemax.Trace } {
     if r.check_finite { return r.training.checked_update() }
     (r.training.compile(), [])
 }
 
-priv fn linked_update(r: Recipe) -> (erythro.LinkedProgram, Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
-    let (a, sites) = provide { erythro.Trace.Local } { update_graph(r) }
-    (erythro.link_files(move a, r.training.kernels)?, move sites)
+priv fn linked_update(r: Recipe) -> (hemax.LinkedProgram, Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
+    let (a, sites) = provide { hemax.Trace.Local } { update_graph(r) }
+    (hemax.link_files(move a, r.training.kernels)?, move sites)
 }
 
-pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
+pub fn prepare(p: hemax.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
     check_recipe(r)?
-    let (graph, update_sites) = provide { erythro.Trace.Local } { update_graph(r) }
+    let (graph, update_sites) = provide { hemax.Trace.Local } { update_graph(r) }
     let link_start = std.sys.Clock.now()
-    let linked = erythro.link_files(move graph, r.training.kernels)?
+    let linked = hemax.link_files(move graph, r.training.kernels)?
     let link_ns = std.sys.Clock.now() - link_start
     let plan = inspect(r.training, r.trial.steps, linked.graph)
     let start = std.sys.Clock.now()
     let update = p.prepare_linked(linked)?
     let update_ns = std.sys.Clock.now() - start
-    let (evaluation, score_sites) = provide { erythro.Trace.Local } {
+    let (evaluation, score_sites) = provide { hemax.Trace.Local } {
         r.training.native_score(r.check_finite)
     }
     let score_start = std.sys.Clock.now()
@@ -81,11 +81,11 @@ pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.
     Engine { training: r.training.clone(), plan, update, scorer, update_sites, score_sites, link_ns, prepare_ns }
 }
 
-priv fn scalar(p: erythro.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
-    let value = p.read_f32(erythro.get_buffer(result, name)?, [])?[0]
+priv fn scalar(p: hemax.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let value = p.read_f32(hemax.get_buffer(result, name)?, [])?[0]
     if !std.f32.is_finite(value) {
         std.sys.Stdio.eprintln("nonfinite $name")
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
     value
 }
@@ -97,7 +97,7 @@ priv fn trace_path(directory: str, step: u64) -> str {
 }
 
 // Read the graph's actual pre-update assignments. A dense prefix has no routes.
-priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, count: u64, result: Map<str, u64>, path: str) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
+priv fn dump_routes(p: hemax.Pjrt, m: hemax.Llama, count: u64, result: Map<str, u64>, path: str) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let k = m.variants.moe_top_k
     let first = m.variants.moe_dense_layers
     let shape: Vec<u64> = [m.batch, m.length, k]
@@ -106,8 +106,8 @@ priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, count: u64, result: Map<s
     let gates: Vec<f32> = []
     for i in first..m.layers {
         let layer = "model.layers.$i.mlp"
-        let experts = p.read_i32(erythro.get_buffer(result, "$layer.routes")?, shape)?
-        let weights = p.read_f32(erythro.get_buffer(result, "$layer.gates")?, shape)?
+        let experts = p.read_i32(hemax.get_buffer(result, "$layer.routes")?, shape)?
+        let weights = p.read_f32(hemax.get_buffer(result, "$layer.gates")?, shape)?
         for id in experts {
             if id < 0 || id.to_u64() >= m.variants.moe_experts { fail StorageError.InvalidRoutes }
             ids.push(id)
@@ -119,27 +119,27 @@ priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, count: u64, result: Map<s
 
 /// Run a synchronous update. Consume the returned state on the next call.
 /// Timing covers batch transfer, execution, and metric reads, excluding file I/O.
-pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str) -> Step needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
+pub fn Engine.advance(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let staged: Map<str, u64> = Map.new()
     e.advance_staged(p, mut state, tokens, step, routes, mut staged, [])?
 }
 
 // At most one update is in flight. The next batch may upload while it runs,
 // but no donated state can be inspected until the completion event is ready.
-priv fn Engine.advance_staged(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str, mut staged: Map<str, u64>, following: [i32]) -> Step needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
+priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str, mut staged: Map<str, u64>, following: [i32]) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let m = e.training.model
     if tokens.len() != m.batch * m.input_length() || e.training.trace_routes != !routes.is_empty() {
-        fail erythro.PjrtError.InvalidFeed
+        fail hemax.PjrtError.InvalidFeed
     }
     for token in tokens {
-        if token < 0 || token.to_u64() >= m.vocab { fail erythro.PjrtError.InvalidFeed }
+        if token < 0 || token.to_u64() >= m.vocab { fail hemax.PjrtError.InvalidFeed }
     }
     let begin = std.sys.Clock.now()
     let feed = state.clone()
     if staged.is_empty() {
         add_training_batch(p, mut feed, e.training, tokens)?
     } else {
-        for key in staged.keys_view() { feed.insert(key.clone(), erythro.get_buffer(staged, key)?) }
+        for key in staged.keys_view() { feed.insert(key.clone(), hemax.get_buffer(staged, key)?) }
         staged = Map.new()
     }
     let pending = p.submit(e.update, feed)?
@@ -152,7 +152,7 @@ priv fn Engine.advance_staged(e: Engine, p: erythro.Pjrt, mut state: Map<str, u6
         }
     }
     let result = p.finish(move pending)?
-    if !e.update_sites.is_empty() { erythro.check_numerics(p, result, e.update_sites, "step $step")? }
+    if !e.update_sites.is_empty() { hemax.check_numerics(p, result, e.update_sites, "step $step")? }
     let train_loss = checked_loss(p, result)?
     if scalar(p, result, "step")? != step.to_f32() { fail StorageError.InvalidState }
     let learning_rate = scalar(p, result, "lr")?
@@ -169,16 +169,16 @@ priv fn Engine.advance_staged(e: Engine, p: erythro.Pjrt, mut state: Map<str, u6
     Step { step, train_loss, learning_rate, gradient_norm, clip_scale, update_ns }
 }
 
-pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+pub fn Engine.evaluate(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
-priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64, mut first: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, StorageError, std.sys.IoError } {
+priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, StorageError, std.sys.IoError } {
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, batches, seed) }
-    let weights: Option<erythro.SafeWeights> = if r.trial.initial_weights.is_empty() {
+    let weights: Option<hemax.SafeWeights> = if r.trial.initial_weights.is_empty() {
         .None
     } else {
-        .Some(erythro.open_weights(r.trial.initial_weights, e.update.inputs)?)
+        .Some(hemax.open_weights(r.trial.initial_weights, e.update.inputs)?)
     }
     if weights is .Some(w) && !key.is_empty() { key = "$key/hf/${w.fingerprint(e.update.inputs)?}" }
     let (start, state) = if r.resume.is_empty() {
@@ -227,14 +227,14 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
 }
 
 /// Train one recipe across paired seeds, reusing both executables and all batches.
-pub fn train(p: erythro.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, std.Malformed, StorageError, std.sys.IoError } {
+pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, std.Malformed, StorageError, std.sys.IoError } {
     check_recipe(r)?
     if !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
         std.sys.Stdio.eprintln("export_hf requires a fresh directory")
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
     let begin = std.sys.Clock.now()
-    let batches = erythro.native_batches(r.training.model, r.trial)?
+    let batches = hemax.native_batches(r.training.model, r.trial)?
     if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
     let compile_begin = std.sys.Clock.now()
     let engine = prepare(p, r)?

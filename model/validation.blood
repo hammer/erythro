@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A held-out DeepSeek pass uses the local training microbatch. Validation
 /// runs without gradients, optimizer slots, data axes or routing traces.

@@ -45,12 +45,12 @@ static ffi::Error gate_vjp(Matrix x, Vector w, Mask mask, Matrix cot, Output dx,
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_gate, gate,
+    hemax_gate, gate,
     ffi::Ffi::Bind().Arg<Matrix>().Arg<Vector>().Arg<Mask>().Ret<Matrix>()
         .Attr<float>("scale").Attr<int64_t>("enabled"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_gate_vjp, gate_vjp,
+    hemax_gate_vjp, gate_vjp,
     ffi::Ffi::Bind().Arg<Matrix>().Arg<Vector>().Arg<Mask>().Arg<Matrix>()
         .Ret<Matrix>().Ret<Vector>().Attr<float>("scale").Attr<int64_t>("enabled"));
 
@@ -74,9 +74,9 @@ static ffi::Error norm2_vjp(Matrix x, Scalar cot, Output dx) {
   return ffi::Error::Success();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(erythro_norm2, norm2,
+XLA_FFI_DEFINE_HANDLER_SYMBOL(hemax_norm2, norm2,
                               ffi::Ffi::Bind().Arg<Matrix>().Ret<Scalar>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_norm2_vjp, norm2_vjp,
+    hemax_norm2_vjp, norm2_vjp,
     ffi::Ffi::Bind().Arg<Matrix>().Arg<Scalar>().Ret<Matrix>());

@@ -52,7 +52,7 @@ for dir in "$work/first" "$work/second"; do
     cmp "$PJRT_FIXTURE/$archive" "$dir/$archive"
     cmp "$PJRT_FIXTURE/pjrt_cpu.so" "$dir/pjrt_cpu.so"
     test ! -e "$dir/pjrt_c_api.h"
-    test ! -e "$dir/liberythro_pjrt.so"
+    test ! -e "$dir/libhemax_pjrt.so"
 done
 
 # No more downloads available. Modifying one checkout must leave the cache intact.
@@ -65,7 +65,7 @@ grep -q SHA256 "$work/error"
 export PJRT_FIXTURE="$work/missing"
 plugin=$("$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/third")
 cmp "$plugin" "$work/second/pjrt_cpu.so"
-cached=("$XDG_CACHE_HOME"/erythro/pjrt/*/"$archive")
+cached=("$XDG_CACHE_HOME"/hemax/pjrt/*/"$archive")
 echo damaged > "${cached[0]}"
 if "$root/scripts/pjrt/pjrt_artifacts.sh" --cpu "$work/rejected" 2>"$work/error"; then
     echo "Accepted damaged shared archive" >&2

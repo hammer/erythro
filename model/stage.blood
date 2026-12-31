@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// One independently compiled range of the DeepSeek stack, [first, last).
 /// The first stage owns the embedding. The last owns the norm and output head.

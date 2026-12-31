@@ -28,7 +28,7 @@ def check(plugin):
     with TemporaryDirectory() as root:
         work = Path(root)
         cache = work / "compiled"
-        env = dict(os.environ, ERYTHRO_PJRT_CACHE_DIR=str(cache))
+        env = dict(os.environ, HEMAX_PJRT_CACHE_DIR=str(cache))
         env["PATH"] = "/nonexistent"
 
         def trial(**options):

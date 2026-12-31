@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub fn Tensor.sigmoid(x: Tensor) -> Tensor needs { Trace } {
     assert x.is_float()

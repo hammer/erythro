@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)

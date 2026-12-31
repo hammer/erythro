@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// One reproducible graph family. The Python oracle supplies independent values for each mapped lane.
 @derive(Copy, std.Json)

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Compare against explicit FP32 grouped attention with a materialized causal
 // mask. Both paths see identical BF16-rounded input data and cotangents.

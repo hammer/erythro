@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Parse a static dimension from a compiler-generated tensor type.
 priv fn embedding_dim(text: str) -> u64 {

@@ -10,7 +10,7 @@ import numpy as np
 
 from bindings import bindings
 
-BINARY = Path(__file__).resolve().parents[2] / "erythro"
+BINARY = Path(__file__).resolve().parents[2] / "hemax"
 # Reserve eight experts on each owner. The sixteenth receives the remainder.
 BOUNDARY_COUNTS = (0, 1, 31, 32, 33, 63, 64, 65, 0, 127, 128, 129, 191, 192, 193)
 

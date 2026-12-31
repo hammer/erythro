@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// The trailing dimension of Q and K can differ from that of V and O.
 /// The extra pair covers DeepSeek MLA on the Hopper cuDNN backend.

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub fn expert_kernel(name: str) -> bool {
     name is "expert_expand" | "expert_contract" | "expert_expand_vjp" | "expert_contract_vjp"

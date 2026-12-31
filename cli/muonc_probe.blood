@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A single S7N warmup update with Grug's [expert, input, output] layout.
 /// The matrix and Adam schedules use different FP32 evaluation orders.

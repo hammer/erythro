@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Stable top K with the best remaining score for finite logits. Ties favor the lowest id.
 priv fn select_routes(x: Tensor, bias: Tensor, k: u64) -> (Tensor, Tensor, Tensor) needs { Trace } {

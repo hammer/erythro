@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "StableHLO kernel import preserves nested regions and ignores delimiters in comments" {
     let body = r#"{
@@ -64,8 +64,8 @@ test "private kernel calls allow forward references without rewriting comments o
       }
     }"#
     let .Ok(text) = import_kernel("activation", t, t, source) else { assert false; return }
-    assert text.contains("func.call @erythro.activation.helper(%x)")
-    assert text.contains("call @erythro.activation.helper_extra(%x)")
+    assert text.contains("func.call @hemax.activation.helper(%x)")
+    assert text.contains("call @hemax.activation.helper_extra(%x)")
     assert text.contains("// func.call @helper_extra must stay unchanged.")
     assert text.contains("loc(\"@helper\")")
 }

@@ -27,7 +27,7 @@ stage_pjrt_download() (
     local cache="$stage" base=${XDG_CACHE_HOME:-}
     if [[ $base != /* ]]; then base=${HOME:+$HOME/.cache}; fi
     if [[ -n "$base" ]]; then
-        cache="$base/erythro/pjrt/$checksum"
+        cache="$base/hemax/pjrt/$checksum"
         mkdir -p -- "$cache"
         exec 8>>"$cache/.lock"
         flock 8

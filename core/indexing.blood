@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A nonempty, static, positive-stride slice with an exclusive upper bound.
 pub fn Tensor.slice(x: Tensor, axis: u64, start: u64, limit: u64, stride: u64) -> Tensor needs { Trace } {

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Depthwise causal taps in lag order. Use distinct segment IDs for packed documents.
 pub fn Tensor.short_conv(x: Tensor, weight: Tensor, segments: Tensor) -> Tensor needs { Trace } {

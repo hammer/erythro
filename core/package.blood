@@ -1,4 +1,4 @@
 Package {
-    name: "erythro_core"
+    name: "hemax_core"
     version: "0.1.0"
 }

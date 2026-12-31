@@ -3,7 +3,7 @@ namespace rill
 test "dry run counts the training graph and excludes the dense prefix from traces" {
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"layers":3,"variants":{"moe_experts":4,"moe_top_k":2,"moe_dense_layers":1}},"trace_routes":true},"routes":"trace"}"#)?
     assert r.validation_error() is .None
-    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let a = provide { hemax.Trace.Local } { r.training.compile() }
     let plan = inspect(r.training, r.trial.steps, a)
     assert plan.expert_parameters == 2 * 4 * 3 * 24 * 16
     assert plan.route_bytes_per_update == 2 * 2 * 8 * 2 * 8
@@ -24,7 +24,7 @@ test "resume key follows examples and schedule but ignores early stop and output
 }
 
 test "a paired sweep cannot overwrite previous seeds' artifacts" {
-    let r = Recipe { trial: erythro.NativeTrial { seeds: [17, 31] } }
+    let r = Recipe { trial: hemax.NativeTrial { seeds: [17, 31] } }
     assert r.validation_error() is .None
     r.checkpoint = "state"
     assert r.validation_error() is .Some(_)
@@ -34,7 +34,7 @@ test "a paired sweep cannot overwrite previous seeds' artifacts" {
 test "paired runs permit architecture changes on the same stream and reject a different vocabulary" {
     let c = std.json.decode<Comparison>(r#"{"baseline":{},"candidate":{"model":{"hidden":32,"variants":{"moe_experts":4,"moe_top_k":2}}},"trial":{"seeds":[15,17]}}"#)?
     assert c.validation_error() is .None
-    c.candidate.axes = [erythro.Axis { name: "data", size: 2 }]
+    c.candidate.axes = [hemax.Axis { name: "data", size: 2 }]
     assert c.validation_error() is .Some(_)
     c.baseline.axes = c.candidate.axes.clone()
     assert c.validation_error() is .None
@@ -47,10 +47,10 @@ test "paired runs permit architecture changes on the same stream and reject a di
 }
 
 test "finite checks add one scalar after the normal outputs and leave ordinary graphs alone" {
-    let r = Recipe { training: erythro.Training { donate: true, model: erythro.Llama { layers: 1 } } }
-    let (plain, _) = provide { erythro.Trace.Local } { update_graph(r) }
+    let r = Recipe { training: hemax.Training { donate: true, model: hemax.Llama { layers: 1 } } }
+    let (plain, _) = provide { hemax.Trace.Local } { update_graph(r) }
     r.check_finite = true
-    let (checked, sites) = provide { erythro.Trace.Local } { update_graph(r) }
+    let (checked, sites) = provide { hemax.Trace.Local } { update_graph(r) }
     assert !plain.mlir.contains("stablehlo.is_finite")
     assert checked.mlir.contains("stablehlo.is_finite")
     assert checked.outputs.len() == plain.outputs.len() + 1
@@ -70,7 +70,7 @@ test "finite checks add one scalar after the normal outputs and leave ordinary g
 
 test "explanation reports partitioned batches and replicated donated optimizer state" {
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"batch":16},"donate":true,"axes":[{"name":"data","size":8}],"microbatches":2}}"#)?
-    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let a = provide { hemax.Trace.Local } { r.training.compile() }
     let inputs = describe_ports(a.inputs, a.mesh, r.training.donate)
     let seen = 0u64
     for input in inputs {
@@ -90,15 +90,15 @@ test "explanation reports partitioned batches and replicated donated optimizer s
 
 test "active expert branch changes at the microbatch assignment threshold" {
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"batch":16,"length":64,"hidden":16,"width":32,"variants":{"moe_experts":8,"moe_top_k":2}}}}"#)?
-    assert branches(r).lookup("experts") == .Some("erythro.tiled_swiglu")
+    assert branches(r).lookup("experts") == .Some("hemax.tiled_swiglu")
     r.training.microbatches = 2
-    assert branches(r).lookup("experts") == .Some("erythro.gathered_swiglu")
+    assert branches(r).lookup("experts") == .Some("hemax.gathered_swiglu")
 }
 
 test "sampling preserves update slots, exposes raw gradients and confines probes to diagnostics" {
-    let c = erythro.Training { donate: true, model: erythro.Llama { layers: 1 } }
-    let normal = provide { erythro.Trace.Local } { c.compile() }
-    let observed = provide { erythro.Trace.Local } { c.sample_update() }
+    let c = hemax.Training { donate: true, model: hemax.Llama { layers: 1 } }
+    let normal = provide { hemax.Trace.Local } { c.compile() }
+    let observed = provide { hemax.Trace.Local } { c.sample_update() }
     let shapes: Map<str, Vec<u64>> = Map.new()
     for port in observed.outputs { shapes.insert(port.name.clone(), port.shape.clone()) }
     assert shapes.lookup("causal_mask") == .Some([2, 8, 8])

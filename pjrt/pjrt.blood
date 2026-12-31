@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 @derive(Copy, Show)
 pub enum PjrtError { Loader, Runtime, InvalidFeed, InvalidTrial }
@@ -74,9 +74,9 @@ priv fn open_plugin(dir: str, backend: str, partitions: u64) -> Pjrt needs { Pjr
 // Training additionally checks the requested backend and visible topology.
 priv fn open_plugin_path(plugin: str, expected: Option<str>, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
     if plugin.is_empty() || partitions == 0 || partitions > 1024 { fail PjrtError.Loader }
-    let mode = if PjrtLib.env(c"ERYTHRO_PJRT_TRANSFER") is .Some(value) { value.to_str()? } else { "copy" }
+    let mode = if PjrtLib.env(c"HEMAX_PJRT_TRANSFER") is .Some(value) { value.to_str()? } else { "copy" }
     if !(mode is "pinned" | "copy" | "") {
-        std.sys.Stdio.eprintln("ERYTHRO_PJRT_TRANSFER must be pinned or copy")
+        std.sys.Stdio.eprintln("HEMAX_PJRT_TRANSFER must be pinned or copy")
         fail PjrtError.InvalidTrial
     }
     let logical = if expected is .Some("cpu") { partitions } else { 1u64 }

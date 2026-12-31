@@ -12,7 +12,7 @@ import sys
 from blood_source import calls, sources
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "erythro"
+BINARY = ROOT / "hemax"
 
 
 def read(*command):

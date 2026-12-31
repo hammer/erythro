@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Operands and result type witnesses for one call. Explicit expert calls
 /// also use the result tensors as the destinations of the returned values.

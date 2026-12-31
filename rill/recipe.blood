@@ -5,8 +5,8 @@ namespace rill
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Recipe {
-    training: erythro.Training = erythro.Training {}
-    trial: erythro.NativeTrial = erythro.NativeTrial {}
+    training: hemax.Training = hemax.Training {}
+    trial: hemax.NativeTrial = hemax.NativeTrial {}
     checkpoint: str = ""
     export_hf: str = ""
     resume: str = ""
@@ -24,7 +24,7 @@ pub fn Recipe.end(r: Recipe) -> u64 {
 }
 
 pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
-    if erythro.trial_error(r.training, r.trial) is .Some(msg) { return .Some(msg.clone()) }
+    if hemax.trial_error(r.training, r.trial) is .Some(msg) { return .Some(msg.clone()) }
     if r.check_finite && (r.training.scan_layers || r.training.microbatches != 1 || !r.training.axes.is_empty()) {
         return .Some("check_finite requires one device, scan_layers off and microbatches = 1")
     }
@@ -69,7 +69,7 @@ pub struct Plan {
 }
 
 /// Count the actual graph inputs, including any optimizer-specific slots.
-pub fn inspect(t: erythro.Training, steps: u64, a: erythro.Artifact) -> Plan {
+pub fn inspect(t: hemax.Training, steps: u64, a: hemax.Artifact) -> Plan {
     let parameters = 0u64
     let expert_parameters = 0u64
     let resident_state_bytes = 0u64

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Each stacked layer uses the name of its unrolled counterpart when seeding.
 pub fn native_layer_key(name: str, index: u64) -> str {

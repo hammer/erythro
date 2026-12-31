@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Axes of one operand in a generalized dot product. The remaining axes
 /// survive in input order, after the paired batch axes.

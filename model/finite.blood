@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Instrument the unrolled, single-device training update, including its gradients.
 pub fn Training.checked_update(c: Training) -> (Artifact, Vec<str>) needs { Trace } {

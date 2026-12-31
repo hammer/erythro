@@ -9,7 +9,7 @@ import ml_dtypes
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = ROOT / "erythro"
+BINARY = ROOT / "hemax"
 DTYPES = {
     "i1": np.bool_,
     "i32": np.int32,

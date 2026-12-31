@@ -89,7 +89,7 @@ def diagnose(plugin, work, seed, case, timing):
         record,
     ]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
-    env.pop("ERYTHRO_PJRT_CACHE_DIR", None)
+    env.pop("HEMAX_PJRT_CACHE_DIR", None)
     start = monotonic()
     run = subprocess.run(cmd, env=env, stdout=subprocess.PIPE)
     wall = monotonic() - start

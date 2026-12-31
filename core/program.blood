@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub struct Output { name: str, value: Tensor }
 

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Independent fixtures encoded by google.protobuf from the OpenXLA fields
 // in pjrt_options.blood. Verified with jaxlib CompileOptions.ParseFromString

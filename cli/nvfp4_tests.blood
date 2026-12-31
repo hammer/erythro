@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "NVFP4 midpoints choose an even code and preserve the sign of zero" {
     assert e2_code(0.25) == 0 && e2_code(-0.25) == 8

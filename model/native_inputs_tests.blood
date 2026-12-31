@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "native expert banks preserve named streams across scanned and unrolled layers" {
     let name = "model.layers.mlp.experts.up_proj.weight"

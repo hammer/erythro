@@ -13,7 +13,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "rill"
 RILL = HERE / "run"
-ERYTHRO = ROOT / "erythro"
+HEMAX = ROOT / "hemax"
 
 
 def invoke(work, *args, reject=False):
@@ -154,10 +154,10 @@ def check_scan(work, train, directory, cuda):
     trial = dict(steps=3, seeds=[31, 17], data_seed=7)
     runs = train(dict(training=cfg, trial=trial))["runs"]
     np.testing.assert_equal([x["seed"] for x in runs], trial["seeds"])
-    compare = not cuda and ERYTHRO.is_file()
+    compare = not cuda and HEMAX.is_file()
     if compare:
         native = invoke(
-            work, ERYTHRO, "native", directory, json.dumps(cfg), json.dumps(trial)
+            work, HEMAX, "native", directory, json.dumps(cfg), json.dumps(trial)
         )
         for run, ref in zip(runs, native["trials"], strict=True):
             np.testing.assert_equal(run["expert_counts"], ref["expert_counts"])

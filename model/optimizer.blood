@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// AdamW uses the incoming update index for the schedule and the incremented
 /// index for bias correction. The defaults are for Belay vanilla-d512.

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn api_slot(ptr: u64, offset: u64) -> u64 needs { std.Unsafe } fails { PjrtError } {
     let fp = std.ffi.Ptr.from_raw<u64>(ptr + offset).read()

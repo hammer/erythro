@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Check a candidate before tracing it. A valid recipe still needs numerical
 /// checks and enough physical devices for the requested mesh.

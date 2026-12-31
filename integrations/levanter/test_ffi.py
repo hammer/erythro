@@ -20,7 +20,7 @@ from host import Runtime, jit, register_ffi_target
 def check_gate(library: Path, runtime: Runtime):
     """Compare both Blood programs against an independent JAX VJP."""
     platform = {"cpu": "cpu", "gpu": "CUDA"}[runtime.backend]
-    for target in ("erythro_gate", "erythro_norm2"):
+    for target in ("hemax_gate", "hemax_norm2"):
         register_ffi_target(library, target, platform=platform)
         register_ffi_target(library, f"{target}_vjp", platform=platform)
 

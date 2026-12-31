@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Static configuration for an untied, bias-free decoder.
 @derive(std.Json)

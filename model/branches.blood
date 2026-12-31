@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Key model decisions for a validated training graph. Keep symbols resolvable
 /// by the Blood language server so callers need no hardcoded source locations.

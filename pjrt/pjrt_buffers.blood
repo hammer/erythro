@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn save_device_buffer(p: Pjrt, move shards: Vec<u64>, axis: i64) -> u64 {
     let id = std.hot.box_new(DeviceBuffer { owner: p.session, axis, shards })

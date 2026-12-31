@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 @derive(Copy, Show)
 pub enum DataError { InvalidData }

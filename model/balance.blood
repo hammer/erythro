@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// PithTrain microbatch objective for FP32 probabilities [tokens, experts]
 /// and selected IDs [tokens, k]. Only the probabilities carry gradients.

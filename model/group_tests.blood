@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "a DeepSeek-sized projection never expands an expert weight per assignment" {
     provide { Trace.Local } {

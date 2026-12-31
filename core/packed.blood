@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Declare forward and pullback functions for the selected attention window.
 pub fn packed_attention(q: Tensor, k: Tensor, v: Tensor, segments: Tensor, window: u64) -> Tensor needs { Trace } {

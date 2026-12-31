@@ -63,7 +63,7 @@ ARMS = ("pinned", "current", "rill")
 CACHE = (
     "XDG_CACHE_HOME",
     "BLOOD_CACHE_DIR",
-    "ERYTHRO_PJRT_CACHE_DIR",
+    "HEMAX_PJRT_CACHE_DIR",
     "UV_CACHE_DIR",
     "PIP_CACHE_DIR",
     "TRITON_CACHE_DIR",

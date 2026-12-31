@@ -17,7 +17,7 @@ HERE = ROOT / "rill"
 
 def run(recipe, directory, plugin, count, cuda, mode):
     env = os.environ.copy()
-    env["ERYTHRO_PJRT_TRANSFER"] = mode
+    env["HEMAX_PJRT_TRANSFER"] = mode
     if cuda:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(count)))
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

@@ -31,5 +31,5 @@ static ffi::Error embedding_vjp(Tokens ids, Cotangent cot, ffi::Result<Table> dw
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_embedding_vjp, embedding_vjp,
+    hemax_embedding_vjp, embedding_vjp,
     ffi::Ffi::Bind().Arg<Tokens>().Arg<Cotangent>().Ret<Table>());

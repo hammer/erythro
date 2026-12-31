@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "cuDNN backward consumes the forward statistics, output and cotangent in XLA order" {
     provide { Trace.Local } {

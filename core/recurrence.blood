@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A pure, first-order recurrence. The first input is carry; each other
 /// argument acquires a time dimension whenever a scan wraps this step.

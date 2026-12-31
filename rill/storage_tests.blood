@@ -1,9 +1,9 @@
 namespace rill
 
-priv fn sample_state() -> (Vec<erythro.Port>, Vec<u8>) fails { StorageError } {
-    let ports: Vec<erythro.Port> = [
-        erythro.Port { name: "step", dtype: "f32", shape: [] },
-        erythro.Port { name: "mu/gate", dtype: "f32", shape: [1, 2] }
+priv fn sample_state() -> (Vec<hemax.Port>, Vec<u8>) fails { StorageError } {
+    let ports: Vec<hemax.Port> = [
+        hemax.Port { name: "step", dtype: "f32", shape: [] },
+        hemax.Port { name: "mu/gate", dtype: "f32", shape: [1, 2] }
     ]
     let data = state_header("model-A", 17, ports)?
     add_slot(mut data, ports[0], 17, [17.0])?

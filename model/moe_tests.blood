@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "a dense prefix must leave a routed layer and cannot share a uniform scan" {
     let c = Training { model: Llama { layers: 3, variants: Variants {

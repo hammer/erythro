@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A private function declared by the lowering pass, before kernel selection.
 /// Tensor types come from the actual equations, including microbatch shapes.

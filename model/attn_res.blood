@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Completed residual sums remain fixed. Only the within-block partial changes.
 pub struct ResidualHistory {

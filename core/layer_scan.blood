@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// A stack of equal layers. Only the incoming activation of each layer
 /// survives the forward loop. The reverse loop rematerializes one layer.

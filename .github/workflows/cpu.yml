@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   native:
-    name: Erythro and Rill · Blood only
+    name: Hemax and Rill · Blood only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -50,7 +50,7 @@ jobs:
           python-version: "3.12"
       - name: Build the reference workload
         run: |
-          blood build erythro.main --release -o erythro
+          blood build hemax.main --release -o hemax
           ./scripts/pjrt/build_native.sh "$RUNNER_TEMP/pjrt"
           echo "PLUGIN=$RUNNER_TEMP/pjrt/pjrt_cpu.so" >> "$GITHUB_ENV"
       - name: Verify graph diagnostics and generated bindings
@@ -89,7 +89,7 @@ jobs:
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o "$RUNNER_TEMP/embedding.so"
           ./scripts/checks/check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
           ./scripts/checks/check_linker.sh "$RUNNER_TEMP/pjrt" "$include"
-          env -i PATH=/nonexistent ./erythro native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
+          env -i PATH=/nonexistent ./hemax native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
       - name: Compare a decoder edit and run the reference suite
         if: matrix.suite == 'JAX comparisons'
         run: |

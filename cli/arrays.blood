@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Local binary stream for NumPy checks. Each process compiles one trusted
 // module and can run it repeatedly. The artifact fixes every array's size.

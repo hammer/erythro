@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Mark the beginning of a pure tensor region, then wrap its result with finish.
 @derive(Copy)

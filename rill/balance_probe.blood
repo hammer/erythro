@@ -26,39 +26,39 @@ priv struct ProbeTimes {
     samples_ns: Vec<u64>
 }
 
-priv fn balance_graph(q: BalanceRequest) -> erythro.Artifact needs { erythro.Trace } {
-    let x = erythro.input("x", [q.tokens, q.experts], .F32)
-    let ids = erythro.input("ids", [q.tokens, q.k], .I32)
+priv fn balance_graph(q: BalanceRequest) -> hemax.Artifact needs { hemax.Trace } {
+    let x = hemax.input("x", [q.tokens, q.experts], .F32)
+    let ids = hemax.input("ids", [q.tokens, q.k], .I32)
     let probabilities = if q.logits { x.softmax() } else { x }
-    let loss = erythro.balance_objective(probabilities, ids)
-    let dx = erythro.grad(loss, [x])[0]
-    erythro.freeze([loss.named("loss"), dx.named("gradient")]).lower()
+    let loss = hemax.balance_objective(probabilities, ids)
+    let dx = hemax.grad(loss, [x])[0]
+    hemax.freeze([loss.named("loss"), dx.named("gradient")]).lower()
 }
 
 /// Measure a single synchronous PJRT program with a resident input batch.
 /// The driver verifies all gradients after the timed region.
-pub fn balance_probe(p: erythro.Pjrt, path: str) -> str needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, std.sys.IoError, std.json.Bad } {
+pub fn balance_probe(p: hemax.Pjrt, path: str) -> str needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, std.Malformed, std.sys.IoError, std.json.Bad } {
     let q = std.json.decode<BalanceRequest>(std.sys.Fs.read_text(path)?)?
     if q.tokens == 0 || q.tokens > 2147483647 || q.experts > 2147483647 || q.k == 0 || q.k > q.experts || q.calls == 0 || q.samples == 0 {
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
     let bytes = std.sys.Fs.read(q.input)?
-    if bytes.len() % 4 != 0 || bytes.len() / 4 != q.tokens * (q.experts + q.k) { fail erythro.PjrtError.InvalidTrial }
+    if bytes.len() % 4 != 0 || bytes.len() / 4 != q.tokens * (q.experts + q.k) { fail hemax.PjrtError.InvalidTrial }
     let r = std.bytes.Reader.new(bytes)
     let shape: Vec<u64> = [q.tokens, q.experts]
     let values = Vec.with_capacity<f32>(q.tokens * q.experts)
     for _ in 0..(q.tokens * q.experts) {
-        let .Some(bits) = r.u32_le() else { fail erythro.PjrtError.InvalidTrial }
+        let .Some(bits) = r.u32_le() else { fail hemax.PjrtError.InvalidTrial }
         values.push(std.f32.from_bits(bits))
     }
     let ids = Vec.with_capacity<i32>(q.tokens * q.k)
     for _ in 0..(q.tokens * q.k) {
-        let .Some(id) = r.i32_le() else { fail erythro.PjrtError.InvalidTrial }
-        if id < 0 || id >= q.experts.to_i32() { fail erythro.PjrtError.InvalidTrial }
+        let .Some(id) = r.i32_le() else { fail hemax.PjrtError.InvalidTrial }
+        if id < 0 || id >= q.experts.to_i32() { fail hemax.PjrtError.InvalidTrial }
         ids.push(id)
     }
     let trace = std.sys.Clock.now()
-    let graph = provide { erythro.Trace.Local } { balance_graph(q) }
+    let graph = provide { hemax.Trace.Local } { balance_graph(q) }
     let compile = std.sys.Clock.now()
     let program = p.prepare(graph)?
     let upload = std.sys.Clock.now()
@@ -68,8 +68,8 @@ pub fn balance_probe(p: erythro.Pjrt, path: str) -> str needs { std.Unsafe, std.
     let first = std.sys.Clock.now()
     let result = p.execute(program, feed)?
     let download = std.sys.Clock.now()
-    let .Some(loss) = result.lookup("loss") else { fail erythro.PjrtError.InvalidFeed }
-    let .Some(dx) = result.lookup("gradient") else { fail erythro.PjrtError.InvalidFeed }
+    let .Some(loss) = result.lookup("loss") else { fail hemax.PjrtError.InvalidFeed }
+    let .Some(dx) = result.lookup("gradient") else { fail hemax.PjrtError.InvalidFeed }
     let objective = p.read_f32(loss, [])?[0]
     let gradient = p.read_f32(dx, shape)?
     let download_ns = std.sys.Clock.now() - download

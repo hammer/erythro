@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Differentiate the FP32 state pass over Grug's prepared KDA chunks.
 /// The last row accumulates the contraction of readouts with a supplied seed.

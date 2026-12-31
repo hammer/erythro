@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Typed XLA FFI dictionary attributes shared by both handlers.
 @derive(std.Json)

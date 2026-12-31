@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Dispatch token-sharded rows to every owner. The transpose sums per-owner
 /// partials and scatters back to the original token shards.

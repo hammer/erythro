@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "rill.main"
     deps: [
-        Dep { name: "erythro_core" },
-        Dep { name: "erythro_pjrt", allow_ffi: true },
-        Dep { name: "erythro_model" },
+        Dep { name: "hemax_core" },
+        Dep { name: "hemax_pjrt", allow_ffi: true },
+        Dep { name: "hemax_model" },
     ]
     ffi: Ffi { symbols: ["@indirect"] }
 }

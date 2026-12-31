@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Linux open(2) flags for the x86-64 ABI checked by generate_pjrt.py.
 priv const CACHE_CLOEXEC: i32 = 0x80000
@@ -78,7 +78,7 @@ priv fn cache_cpu_fields(mut target: str) needs { PjrtLib, std.Unsafe } fails { 
 
 // Keep the v1 key and payload format shared with existing PJRT installations.
 priv fn cache_key(api: RawApi, args: RawClientCompile, devices: Vec<u64>, plugin: str, sha: u64) -> str needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let target = "erythro-pjrt-v1"
+    let target = "hemax-pjrt-v1"
     cache_field(mut target, plugin_identity(plugin)?)
     let version = RawClientPlatformVersion { client: args.client }
     check_api_error(api, PjrtLib.api_client_platform_version(api.api_client_platform_version, mut version))?
@@ -104,7 +104,7 @@ priv fn cache_key(api: RawApi, args: RawClientCompile, devices: Vec<u64>, plugin
 // comes from using a private, owner-only directory and rejecting symlinks.
 priv fn cache_lock(dir: std.ffi.CStr, lock: std.ffi.CStr) -> i32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if PjrtLib.mkdir(dir, 448) != 0 && cache_errno() != CACHE_EEXIST {
-        std.sys.Stdio.eprintln("could not create ERYTHRO_PJRT_CACHE_DIR")
+        std.sys.Stdio.eprintln("could not create HEMAX_PJRT_CACHE_DIR")
         fail PjrtError.Runtime
     }
     let st = raw_zeros(STAT_ALLOCATION)?
@@ -113,7 +113,7 @@ priv fn cache_lock(dir: std.ffi.CStr, lock: std.ffi.CStr) -> i32 needs { PjrtLib
     let mode = std.ffi.Ptr.from_raw<u32>(st + STAT_MODE).read()
     let owner = std.ffi.Ptr.from_raw<u32>(st + STAT_UID).read()
     if (mode & 0xf000) != 0x4000 || owner != PjrtLib.geteuid() || (mode & 63) != 0 {
-        std.sys.Stdio.eprintln("ERYTHRO_PJRT_CACHE_DIR must be a trusted private directory (chmod 700)")
+        std.sys.Stdio.eprintln("HEMAX_PJRT_CACHE_DIR must be a trusted private directory (chmod 700)")
         fail PjrtError.Runtime
     }
     let fd = PjrtLib.file_open(lock, CACHE_CLOEXEC | CACHE_NOFOLLOW | CACHE_CREATE | 2, 384)
@@ -218,7 +218,7 @@ priv fn compile_fresh(api: RawApi, mut args: RawClientCompile) -> u64 needs { Pj
 priv fn compile_cached(api: RawApi, mut args: RawClientCompile, devices: Vec<u64>, plugin: str, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     // A registered handler may change independently of the plugin and graph.
     if custom { return compile_fresh(api, mut args)? }
-    let .Some(dir) = PjrtLib.env(c"ERYTHRO_PJRT_CACHE_DIR") else { return compile_fresh(api, mut args)? }
+    let .Some(dir) = PjrtLib.env(c"HEMAX_PJRT_CACHE_DIR") else { return compile_fresh(api, mut args)? }
     if dir.len() == 0 { return compile_fresh(api, mut args)? }
     let lib = PjrtLib.load(c"libcrypto.so.3", 2)
     if lib == 0 {

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Bound elements before allocating the typed f32/i32 buffers. Reject invalid
 // shapes before pointer arithmetic. A scalar has no dimensions and one value.

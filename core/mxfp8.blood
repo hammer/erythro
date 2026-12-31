@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// One E8M0 scale per 32 E4M3 values along the chosen axis.
 @derive(Copy)

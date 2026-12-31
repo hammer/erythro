@@ -68,7 +68,7 @@ def binding(cfg, arm, work, args):
     fmt = "bf16" if bf else "f32"
     check = json.loads(
         subprocess.check_output(
-            [ROOT / "erythro", "kernels", json.dumps(cfg | dict(linked_embedding=True))]
+            [ROOT / "hemax", "kernels", json.dumps(cfg | dict(linked_embedding=True))]
         )
     )
     spec = dict(symbol="embedding_vjp")
@@ -94,13 +94,13 @@ def binding(cfg, arm, work, args):
         spec["ffi"] = dict(
             library=str(args.ffi),
             platform="cuda" if args.cuda else "cpu",
-            handler="erythro_embedding_bf16_vjp" if bf else "erythro_embedding_vjp",
+            handler="hemax_embedding_bf16_vjp" if bf else "hemax_embedding_vjp",
         )
     return cfg | dict(linked_embedding=True, kernels=[spec])
 
 
 def invoke(args, work, n, recipe, cache, arm, dump=None):
-    env = dict(os.environ, ERYTHRO_PJRT_CACHE_DIR=str(cache))
+    env = dict(os.environ, HEMAX_PJRT_CACHE_DIR=str(cache))
     if dump:
         dump.mkdir(parents=True)
         env["XLA_FLAGS"] = (

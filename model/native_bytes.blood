@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Read exactly the requested prefix of a local byte corpus.
 pub fn native_read(path: str, count: u64) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError } {

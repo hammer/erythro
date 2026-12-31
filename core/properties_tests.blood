@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "batched derivative shapes survive indexing, contraction and recomputation" (seed: u64, mut random: std.Tape) {
     provide { Trace.Local } {

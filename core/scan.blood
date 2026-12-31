@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn port_type(port: Port) -> str {
     let ty = "tensor<"

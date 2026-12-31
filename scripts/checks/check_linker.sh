@@ -19,9 +19,9 @@ compile=(g++ -std=c++17 -shared -fPIC -isystem "$include" -Wl,-z,defs)
 cp libtable.so original.so
 "${compile[@]}" -x c++ - -L. -ltable -Wl,-rpath,'$ORIGIN' -o wrapper.so <<'CPP'
 #include "xla/ffi/api/c_api.h"
-extern "C" XLA_FFI_Error* erythro_embedding_vjp(XLA_FFI_CallFrame*);
+extern "C" XLA_FFI_Error* hemax_embedding_vjp(XLA_FFI_CallFrame*);
 extern "C" XLA_FFI_Error* dispatch(XLA_FFI_CallFrame* frame) {
-  return erythro_embedding_vjp(frame);
+  return hemax_embedding_vjp(frame);
 }
 CPP
 
@@ -32,7 +32,7 @@ ffi='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol
 cp "$root/examples/kernels/embedding.mlir" .
 stable='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"embedding.mlir"}]}'
 native() {
-    env -i PATH=/nonexistent ERYTHRO_PJRT_CACHE_DIR="$work/cache" "$runner" "$@"
+    env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$work/cache" "$runner" "$@"
 }
 recipe() {
     printf '{"training":%s,"trial":%s,%s}' "$1" "$trial" "$2"

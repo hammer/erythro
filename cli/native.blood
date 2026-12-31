@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     check_linked_product(p)?

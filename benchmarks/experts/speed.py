@@ -8,7 +8,7 @@ import subprocess
 
 from bindings import bindings
 
-BINARY = Path(__file__).resolve().parents[2] / "erythro"
+BINARY = Path(__file__).resolve().parents[2] / "hemax"
 
 
 def main():

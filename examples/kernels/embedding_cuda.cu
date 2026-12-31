@@ -42,10 +42,10 @@ static ffi::Error embedding(cudaStream_t stream, Tokens ids,
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_embedding_vjp, (embedding<ffi::F32, float>),
+    hemax_embedding_vjp, (embedding<ffi::F32, float>),
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<Tokens>().Arg<ffi::BufferR3<ffi::F32>>().Ret<ffi::BufferR2<ffi::F32>>());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_embedding_bf16_vjp, (embedding<ffi::BF16, __nv_bfloat16>),
+    hemax_embedding_bf16_vjp, (embedding<ffi::BF16, __nv_bfloat16>),
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<Tokens>().Arg<ffi::BufferR3<ffi::BF16>>().Ret<ffi::BufferR2<ffi::BF16>>());

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub fn embedding_probe() -> Program needs { Trace } { embedding_probe_with_accumulator(.BF16) }
 

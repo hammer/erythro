@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn shard_device(api: RawApi, shard: u64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     let query = RawBufferDevice { buffer: shard }

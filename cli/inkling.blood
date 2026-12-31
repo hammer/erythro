@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Grug stores one key-aligned band of extent + 128 columns per head and token.
 /// The position projection is input-major and the distance bank is shared by all heads.

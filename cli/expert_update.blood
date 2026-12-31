@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Apply AdamW to the router and expert bank in the routed executable.
 /// Quantile bias comes from the histogram and stays outside Adam's moments.

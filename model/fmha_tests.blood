@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "cuDNN requires one BF16 causal row per example and at most one data axis" {
     let t = Training { cudnn_attention: true, model: Llama { width: 256, length: 128 } }

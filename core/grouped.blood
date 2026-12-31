@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Stable permutation from sorted rows to their original positions.
 pub fn Tensor.argsort(ids: Tensor) -> Tensor needs { Trace } {

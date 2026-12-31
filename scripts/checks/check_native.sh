@@ -13,7 +13,7 @@ blood check
 blood lint
 blood test
 blood test --engine native
-blood build erythro.main --release -o erythro
+blood build hemax.main --release -o hemax
 blood build rill.main --release -o rill/run
 ./rill/run plan rill/examples/trace.json
 ./scripts/pjrt/build_native.sh "$plugin"
@@ -26,10 +26,10 @@ blood build rill.main --release -o rill/run
 native() {
     env -i PATH=/nonexistent "$@"
 }
-native ./erythro pjrt-probe "$plugin/pjrt_cpu.so"
-native ./erythro pjrt-derivative "$plugin/pjrt_cpu.so"
-native ./erythro native-check "$plugin"
-native ./erythro native "$plugin" \
+native ./hemax pjrt-probe "$plugin/pjrt_cpu.so"
+native ./hemax pjrt-derivative "$plugin/pjrt_cpu.so"
+native ./hemax native-check "$plugin"
+native ./hemax native "$plugin" \
     '{"compute":"fp32","donate":true,"audit":true,"model":{"variants":{"moe_experts":4,"moe_top_k":2}}}' \
     '{"steps":4,"seeds":[31,17]}'
 native ./rill/run train "$plugin" rill/examples/moe.json
@@ -41,7 +41,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 train() {
-    native ERYTHRO_PJRT_CACHE_DIR="$work/cache" "$root/rill/run" train "$plugin" \
+    native HEMAX_PJRT_CACHE_DIR="$work/cache" "$root/rill/run" train "$plugin" \
         '{"training":{"compute":"fp32"},"trial":{"steps":5,"seeds":[17]},'"$1"'}'
 }
 train '"checkpoint":"full"' 2>cold.log || { cat cold.log >&2; exit 1; }

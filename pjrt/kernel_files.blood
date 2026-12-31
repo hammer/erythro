@@ -1,11 +1,11 @@
-namespace erythro
+namespace hemax
 
 /// Recipes cannot opt themselves into loading native code from a shared library.
 pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { std.sys.Stdio } fails { PjrtError } {
     if allowed { return }
     for b in bindings {
         if b.ffi is .Some(f) {
-            std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use Rill or erythro native with --allow-ffi")
+            std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use Rill or hemax native with --allow-ffi")
             fail PjrtError.InvalidTrial
         }
     }
@@ -75,7 +75,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
     for b in bindings {
         if b.ffi is .Some(f) {
             let id = handler_id(mut files, f)?
-            let target = "erythro_${f.handler}_$id"
+            let target = "hemax_${f.handler}_$id"
             kernels.push(.Ffi(b.symbol.clone(), target.clone(), f.options.clone() ?? FfiOptions {}))
             handlers.push(KernelHandler { symbol: b.symbol.clone(), binding: f.clone(), target })
         } else {

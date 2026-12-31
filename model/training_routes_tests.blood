@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "route traces require real unrolled assignments for the complete training batch" {
     let c = Training { trace_routes: true }

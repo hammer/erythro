@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 @derive(Copy, Eq, Show)
 pub enum DType { F32, BF16, F8E4M3FN, E8M0, I32, I64, U8, U32, Bool }

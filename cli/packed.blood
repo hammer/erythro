@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 pub fn embedding_vjp_probe(c: Training) -> Artifact needs { Trace } {
     let m = c.model

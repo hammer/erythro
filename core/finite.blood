@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Selected values either enter the graph or can create a fresh nonfinite.
 // Pure rearrangements need no second check. In particular MoE top-k uses

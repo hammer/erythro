@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Extract the master parameters from any of a stage's callable signatures.
 pub fn stage_weights(inputs: Vec<Port>) -> Vec<Port> {

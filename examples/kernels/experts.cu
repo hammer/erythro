@@ -10,7 +10,7 @@
 
 #include "xla/ffi/api/ffi.h"
 
-#ifdef ERYTHRO_CUTLASS
+#ifdef HEMAX_CUTLASS
 #include "cutlass/cutlass.h"
 #include "cute/tensor.hpp"
 #include "cutlass/gemm/dispatch_policy.hpp"
@@ -335,7 +335,7 @@ void launch(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
       ids.typed_data(), static_cast<T*>(out.untyped_data()), m, e, n, d);
 }
 
-#ifdef ERYTHRO_CUTLASS
+#ifdef HEMAX_CUTLASS
 // Optional Hopper path. One thread per expert builds device-only metadata.
 // Forward uses X W^T, dX uses dY W and dW uses dY^T X. No host code sees
 // token counts, including during the switch between these layouts.
@@ -490,7 +490,7 @@ ffi::Error hopper(cudaStream_t stream,
 
 template <Product op>
 ffi::Error project(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
-#ifdef ERYTHRO_CUTLASS
+#ifdef HEMAX_CUTLASS
   int e = op == Product::WeightGrad ? out.dimensions()[0] : b.dimensions()[0];
   if (a.element_type() == ffi::BF16 && e <= Hopper<op>::max_groups &&
       ids.dimensions()[0] <= 65535 && out.dimensions()[1] <= 65535 &&
@@ -521,11 +521,11 @@ ffi::Error backward(cudaStream_t stream, Buffer x, Buffer w, Labels ids,
 }  // namespace
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_group, forward,
+    hemax_group, forward,
     ffi::Ffi::Bind().Ctx<Stream>().Arg<Buffer>().Arg<Buffer>().Arg<Labels>()
         .Ret<Buffer>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    erythro_group_vjp, backward,
+    hemax_group_vjp, backward,
     ffi::Ffi::Bind().Ctx<Stream>().Arg<Buffer>().Arg<Buffer>().Arg<Labels>()
         .Arg<Buffer>().Ret<Buffer>().Ret<Buffer>());

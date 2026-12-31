@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Grug fuses projections of the same input in the forward pass. Its
 /// pullback accumulates the per-projection contributions to dx in FP32.

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Model-parallel stages present replicated activation boundaries to the
 // pipeline. Only an expert bank and its gradient have an expert dimension.

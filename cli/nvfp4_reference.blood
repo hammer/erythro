@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Scalar witness for one expert. Matrices use the expert bank's [out,in]
 // storage order. All draws are supplied in physical order before padding.

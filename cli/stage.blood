@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Emit one independently callable pipeline stage with explicit derivative ports.
 priv fn stage_main() needs { Trace, std.sys.Env, std.sys.Stdio } fails { Usage, std.json.Bad, std.sys.IoError } {

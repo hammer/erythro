@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv struct PendingStep {
     events: Vec<u64>

@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // OpenXLA's CompileOptionsProto, ExecutableBuildOptionsProto and
 // DeviceAssignmentProto at 571b44e57674194ab441648fa3feb3f43e43ef2a.

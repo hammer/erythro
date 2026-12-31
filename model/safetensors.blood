@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// The recipe fixes the architecture and optimizer. A safetensors directory
 /// supplies every parameter once, with individual HF keys for each expert.

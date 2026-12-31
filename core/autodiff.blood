@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Sum contributions at forks before applying a primitive's transpose rule.
 priv fn accumulate(mut grads: Vec<Option<Tensor>>, x: Tensor, g: Tensor) needs { Trace } {

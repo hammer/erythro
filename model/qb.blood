@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// One routing step. Feed the returned bias back to the next batch.
 @derive(Copy, std.Json)

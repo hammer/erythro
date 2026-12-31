@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // PJRT retains the destination through the copy event. C allocations give
 // handles and nested argument lists stable addresses across indirect calls.
@@ -17,7 +17,7 @@ priv fn wait_event(api: RawApi, event: u64) needs { PjrtLib, std.Unsafe, std.sys
     if status is .Err(e) { fail e }
 }
 
-/// Direct PJRT check of the Erythro gradient of x³ at x = 2.
+/// Direct PJRT check of the Hemax gradient of x³ at x = 2.
 pub fn pjrt_derivative(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PjrtError } {
     let graph = provide { Trace.Local } {
         let x = scalar(2.0)

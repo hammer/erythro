@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // PithTrain's writer stores two NPY arrays in one .bin file. Only the
 // first array contains the token stream. Enforce its declared number of

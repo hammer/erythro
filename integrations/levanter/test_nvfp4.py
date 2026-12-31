@@ -70,7 +70,7 @@ class SavedOperandTests(unittest.TestCase):
         req.update(x_outer=[1e20], w_outer=[1e20])
         with self.assertRaises(subprocess.CalledProcessError) as failure:
             reference(req)
-        self.assertIn(b"erythro.Usage", failure.exception.stderr)
+        self.assertIn(b"hemax.Usage", failure.exception.stderr)
 
     def test_subnormal_draw_uses_low_bits(self):
         x = np.ones((1, 1), np.float32)

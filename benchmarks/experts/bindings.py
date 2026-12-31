@@ -12,7 +12,7 @@ def bindings(library):
             ffi=dict(
                 platform="cuda",
                 library=str(library.resolve()),
-                handler="erythro_group" + suffix,
+                handler="hemax_group" + suffix,
             ),
         )
         for op in ("expert_expand", "expert_contract")

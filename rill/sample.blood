@@ -2,15 +2,15 @@ namespace rill
 
 // This diagnostic reads every observed array on a single CPU. Reject recipes
 // that require a different device, graph transformation or training policy.
-priv fn check_sample(r: Recipe) needs { std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn check_sample(r: Recipe) needs { std.sys.Stdio } fails { hemax.PjrtError } {
     let c = r.training
     if c.cudnn_attention || c.linked_experts || !c.kernels.is_empty() || !c.axes.is_empty() || c.scan_layers || c.remat_layers || c.microbatches != 1 || c.trace_routes {
         std.sys.Stdio.eprintln("sample requires one unrolled CPU microbatch with built-in kernels and no trace archive")
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
     if r.checkpoint.is_empty() || !r.resume.is_empty() || r.save_every != 0 || r.stop_after != 0 || r.check_finite || r.prefetch || r.profile_memory || r.trial.seeds.len() != 1 {
         std.sys.Stdio.eprintln("sample requires one seed and a new scratch checkpoint, without resume or extra runtime checks")
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
 }
 
@@ -23,31 +23,31 @@ priv struct SampleTensor {
 }
 
 // Preserve the exact FP32 bits, including signed zero, infinities and NaNs.
-priv fn capture(p: erythro.Pjrt, port: erythro.Port, result: Map<str, u64>, prefix: str) -> SampleTensor needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
-    let buffer = erythro.get_buffer(result, port.name)?
+priv fn capture(p: hemax.Pjrt, port: hemax.Port, result: Map<str, u64>, prefix: str) -> SampleTensor needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let buffer = hemax.get_buffer(result, port.name)?
     let bits = Vec.with_capacity<u32>(state_size(port))
     if port.dtype == "i32" {
         for value in p.read_i32(buffer, port.shape)? { bits.push(value.to_u32()) }
     } else {
-        if port.dtype != "f32" { fail erythro.PjrtError.InvalidFeed }
+        if port.dtype != "f32" { fail hemax.PjrtError.InvalidFeed }
         for value in p.read_f32(buffer, port.shape)? { bits.push(value.to_bits()) }
     }
     SampleTensor { name: "$prefix${port.name}", dtype: port.dtype.clone(), shape: port.shape.clone(), bits }
 }
 
-priv fn sample(p: erythro.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, erythro.DataError, StorageError, std.Malformed, std.sys.IoError } {
+priv fn sample(p: hemax.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, hemax.DataError, StorageError, std.Malformed, std.sys.IoError } {
     if std.sys.Fs.exists(r.checkpoint)? {
         std.sys.Stdio.eprintln("sample requires a fresh checkpoint path")
         fail StorageError.Incompatible
     }
-    let a = provide { erythro.Trace.Local } { r.training.sample_update() }
+    let a = provide { hemax.Trace.Local } { r.training.sample_update() }
     let budget = 2000000u64
     for port in a.outputs {
         let n = 1u64
         for dim in port.shape {
             if dim == 0 || n > budget / dim {
                 std.sys.Stdio.eprintln("sample exceeds two million output elements, use a smaller recipe")
-                fail erythro.PjrtError.InvalidTrial
+                fail hemax.PjrtError.InvalidTrial
             }
             n *= dim
         }
@@ -55,7 +55,7 @@ priv fn sample(p: erythro.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Ar
     }
     let trial = r.trial.clone()
     trial.steps = 1
-    let batches = erythro.native_batches(r.training.model, trial)?
+    let batches = hemax.native_batches(r.training.model, trial)?
     let seed = trial.seeds[0]
     let key = identity(r, std.hash.fnv1a(a.mlir), batches, seed)
     let program = p.prepare(a)?

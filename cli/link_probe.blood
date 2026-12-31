@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Freeze the forward trace before adding the cotangent input and its pullback.
 // Both signatures then follow the order of the packed attention declarations.

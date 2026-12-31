@@ -56,7 +56,7 @@ class QueryTests(unittest.TestCase):
         calls = next(
             entry
             for entry in result["callers"]
-            if entry["name"] == "erythro.Tensor.softmax"
+            if entry["name"] == "hemax.Tensor.softmax"
         )
         self.assertEqual(len(calls["sites"]), 2)
         for site in calls["sites"]:

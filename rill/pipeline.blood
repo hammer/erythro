@@ -12,80 +12,80 @@ priv struct Pipeline {
     profile_step: u64 = 0
 }
 
-priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { hemax.PjrtError } {
     let r = job.recipe
     let c = r.training
     check_recipe(r)?
-    erythro.require_ffi_opt_in(c.kernels, allow_ffi)?
+    hemax.require_ffi_opt_in(c.kernels, allow_ffi)?
     if job.window < 1 || job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
         c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch {
         std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam and unmodified cross-entropy")
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
-    let stage = erythro.stage_range(c.model.layers, job.stages, 0)
+    let stage = hemax.stage_range(c.model.layers, job.stages, 0)
     stage.expert_parallel = job.owners
     stage.shard_head = job.shard_head
     if stage.validation_error(c) is .Some(message) {
         std.sys.Stdio.eprintln(message)
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
     job.stages * job.owners
 }
 
 priv struct Block {
-    stage: erythro.Stage
-    forward: erythro.PjrtProgram
-    backward: erythro.PjrtProgram
-    zero: erythro.PjrtProgram
-    norm: erythro.PjrtProgram
-    adam: erythro.PjrtProgram
+    stage: hemax.Stage
+    forward: hemax.PjrtProgram
+    backward: hemax.PjrtProgram
+    zero: hemax.PjrtProgram
+    norm: hemax.PjrtProgram
+    adam: hemax.PjrtProgram
     graph: u64
 }
 
 // Dense-only stages use no expert bindings. Forward and validation stages
 // need only the forward handlers. Backward also needs their pullbacks.
-priv fn linked_stage(s: erythro.Stage, c: erythro.Training) -> erythro.LinkedProgram needs { erythro.Trace, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.sys.IoError, std.Malformed } {
+priv fn linked_stage(s: hemax.Stage, c: hemax.Training) -> hemax.LinkedProgram needs { hemax.Trace, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, std.sys.IoError, std.Malformed } {
     let artifact = s.compile(c)
-    let used: Vec<erythro.KernelBinding> = []
+    let used: Vec<hemax.KernelBinding> = []
     for signature in artifact.declarations {
         for b in c.kernels {
             if signature.symbol == b.symbol { used.push(b.clone()) }
         }
     }
-    erythro.link_files(move artifact, used)?
+    hemax.link_files(move artifact, used)?
 }
 
-priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, erythro.PjrtLib } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
+priv fn compile_block(p: hemax.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, hemax.PjrtLib } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
     let c = job.recipe.training
     let owners = job.owners
     let first = index * owners
-    let s = erythro.stage_range(c.model.layers, job.stages, index)
+    let s = hemax.stage_range(c.model.layers, job.stages, index)
     s.expert_parallel = owners
     s.shard_head = job.shard_head
-    let f = provide { erythro.Trace.Local } { linked_stage(s, c)? }
+    let f = provide { hemax.Trace.Local } { linked_stage(s, c)? }
     let graph = std.hash.fnv1a(f.graph.mlir)
     let forward = p.prepare_linked_at(f, first)?
     s.mode = "accumulate"
     s.routes = c.trace_routes
-    let b = provide { erythro.Trace.Local } { linked_stage(s, c)? }
+    let b = provide { hemax.Trace.Local } { linked_stage(s, c)? }
     graph = std.hash.fnv1a_from(graph, b.graph.mlir)
     let backward = p.prepare_linked_at(b, first)?
-    let w = erythro.stage_weights(backward.inputs)
-    let zero = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_zero(w, owners) }, first)?
-    let norm = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_squared(w, owners, c.microbatches) }, first)?
-    let update = provide { erythro.Trace.Local } { erythro.stage_adam(w, owners, c.microbatches, c.optimizer) }
+    let w = hemax.stage_weights(backward.inputs)
+    let zero = p.prepare_at(provide { hemax.Trace.Local } { hemax.stage_zero(w, owners) }, first)?
+    let norm = p.prepare_at(provide { hemax.Trace.Local } { hemax.stage_squared(w, owners, c.microbatches) }, first)?
+    let update = provide { hemax.Trace.Local } { hemax.stage_adam(w, owners, c.microbatches, c.optimizer) }
     graph = std.hash.fnv1a_from(graph, update.mlir)
     let adam = p.prepare_at(update, first)?
     Block { stage: s, forward, backward, zero, norm, adam, graph }
 }
 
-priv fn stage_scalar(p: erythro.Pjrt, b: Block, value: f32) -> u64 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
-    p.stage_f32(b.adam, erythro.Port { name: "", dtype: "f32", shape: [] }, [value])?
+priv fn stage_scalar(p: hemax.Pjrt, b: Block, value: f32) -> u64 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    p.stage_f32(b.adam, hemax.Port { name: "", dtype: "f32", shape: [] }, [value])?
 }
 
-priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: Option<erythro.SafeWeights>) -> Map<str, u64> needs { std.tasks.Tasks, std.sys.Fs, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, erythro.DataError, std.sys.IoError } {
+priv fn start_block(p: hemax.Pjrt, b: Block, seed: u64, layers: u64, source: Option<hemax.SafeWeights>) -> Map<str, u64> needs { std.tasks.Tasks, std.sys.Fs, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, std.sys.IoError } {
     let state: Map<str, u64> = Map.new()
-    let weights = erythro.stage_weights(b.adam.inputs)
+    let weights = hemax.stage_weights(b.adam.inputs)
     state.insert("step", stage_scalar(p, b, 0.0)?)
     if source is .Some(w) {
         for port in weights {
@@ -101,11 +101,11 @@ priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: O
             let end = start
             let size = 0u64
             while end < weights.len() {
-                size += erythro.volume(weights[end].shape)
+                size += hemax.volume(weights[end].shape)
                 if end > start && size > max_floats { break }
                 end += 1
             }
-            let data = std.tasks.par_map_dynamic(weights[start..end], 1, |port| erythro.native_parameter(port, seed, false, layers))
+            let data = std.tasks.par_map_dynamic(weights[start..end], 1, |port| hemax.native_parameter(port, seed, false, layers))
             for i in start..end {
                 let port = weights[i]
                 state.insert(port.name.clone(), p.stage_f32(b.adam, port, data[i - start])?)
@@ -118,13 +118,13 @@ priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: O
     for slot in ["mu", "nu"] {
         let zeros = p.execute(b.zero, Map.new())?
         for port in weights {
-            state.insert("$slot/${port.name}", erythro.get_buffer(zeros, "sum/${port.name}")?)
+            state.insert("$slot/${port.name}", hemax.get_buffer(zeros, "sum/${port.name}")?)
         }
     }
     state
 }
 
-priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>, hidden: Vec<u64>, dy: Vec<u64>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn collect_live(p: hemax.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>, hidden: Vec<u64>, dy: Vec<u64>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let live: Vec<u64> = []
     for state in states { for id in state.values_view() { live.push(id) } }
     for partial in sums { for id in partial.values_view() { live.push(id) } }
@@ -133,7 +133,7 @@ priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<
     p.keep_ids(live)?
 }
 
-priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, running: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn stage_feed(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, running: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in prog.inputs {
         let id = match port.name {
@@ -141,8 +141,8 @@ priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u
             "hidden" => hidden
             "dy" => dy
             _ => if port.name.starts_with("sum/") {
-                erythro.get_buffer(running, port.name)?
-            } else { erythro.get_buffer(state, port.name)? }
+                hemax.get_buffer(running, port.name)?
+            } else { hemax.get_buffer(state, port.name)? }
         }
         feed.insert(port.name.clone(), id)
     }
@@ -160,7 +160,7 @@ priv struct StageTimes {
     routes_ns: u64 = 0
 }
 
-priv fn StageTimes.add_launch(mut totals: StageTimes, t: erythro.LaunchTiming) {
+priv fn StageTimes.add_launch(mut totals: StageTimes, t: hemax.LaunchTiming) {
     totals.calls += 1
     totals.submit_ns += t.submit_ns
     totals.finish_ns += t.finish_ns
@@ -190,7 +190,7 @@ priv struct PipelineStep {
     profile: Option<PipelineProfile> = .None
 }
 
-priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError, StorageError } {
+priv fn advance_pipeline(p: hemax.Pjrt, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.sys.IoError, StorageError } {
     let r = job.recipe
     let c = r.training
     let start = std.sys.Clock.now()
@@ -203,7 +203,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     }
     let sums: Vec<Map<str, u64>> = []
     if train_step {
-        let jobs: Vec<erythro.PjrtProgram> = []
+        let jobs: Vec<hemax.PjrtProgram> = []
         let inputs: Vec<Map<str, u64>> = []
         for b in blocks {
             jobs.push(b.zero.clone())
@@ -225,7 +225,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
         let stop = if train_step { job.stages - 1 } else { job.stages }
         if stop > 0 {
             for tick in 0..(rows + stop - 1) {
-                let calls: Vec<erythro.PjrtProgram> = []
+                let calls: Vec<hemax.PjrtProgram> = []
                 let feeds: Vec<Map<str, u64>> = []
                 let first = if tick < rows { 0u64 } else { tick - rows + 1 }
                 let last = std.num.min(stop, tick + 1)
@@ -239,8 +239,8 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     feeds.push(stage_feed(p, prog, states[i], Map.new(), tokens, hidden[row * job.stages + i], 0)?)
                     if enabled { times.forward[i].feed_ns += std.sys.Clock.now() - before }
                 }
-                let timing: Vec<erythro.LaunchTiming> = []
-                if enabled { timing = Vec.filled<erythro.LaunchTiming>(last - first, erythro.LaunchTiming {}) }
+                let timing: Vec<hemax.LaunchTiming> = []
+                if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
                 let start_group = std.sys.Clock.now()
                 let results = p.execute_group(calls, feeds, mut timing)?
                 stats.forward_group_ns += std.sys.Clock.now() - start_group
@@ -253,7 +253,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                         loss += checked_loss(p, out)?.to_f64()
                     } else {
                         let t = std.sys.Clock.now()
-                        hidden[(tick - i) * job.stages + i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
+                        hidden[(tick - i) * job.stages + i + 1] = p.transfer(hemax.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
                         let elapsed = std.sys.Clock.now() - t
                         stats.transfer_submit_ns += elapsed
                         if enabled { times.forward[i].transfer_submit_ns += elapsed }
@@ -266,7 +266,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
         }
         if train_step {
             for tick in 0..(rows + job.stages - 1) {
-                let calls: Vec<erythro.PjrtProgram> = []
+                let calls: Vec<hemax.PjrtProgram> = []
                 let feeds: Vec<Map<str, u64>> = []
                 let first = if tick < rows { 0u64 } else { tick - rows + 1 }
                 let last = std.num.min(job.stages, tick + 1)
@@ -281,8 +281,8 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     feeds.push(stage_feed(p, prog, states[i], sums[i], tokens, hidden[row * job.stages + i], dy[row])?)
                     if enabled { times.backward[i].feed_ns += std.sys.Clock.now() - before }
                 }
-                let timing: Vec<erythro.LaunchTiming> = []
-                if enabled { timing = Vec.filled<erythro.LaunchTiming>(last - first, erythro.LaunchTiming {}) }
+                let timing: Vec<hemax.LaunchTiming> = []
+                if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
                 let begin = std.sys.Clock.now()
                 let results = p.execute_group(calls, feeds, mut timing)?
                 stats.backward_group_ns += std.sys.Clock.now() - begin
@@ -309,14 +309,14 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     }
                     for key in out.keys_view() {
                         if key.starts_with("sum/") {
-                            sums[i].insert(key.clone(), erythro.get_buffer(out, key)?)
+                            sums[i].insert(key.clone(), hemax.get_buffer(out, key)?)
                         }
                     }
                     hidden[row * job.stages + i] = 0
                     dy[row] = 0
                     if i > 0 {
                         let t = std.sys.Clock.now()
-                        dy[row] = p.transfer(erythro.get_buffer(out, "dx")?, blocks[i - 1].backward)?
+                        dy[row] = p.transfer(hemax.get_buffer(out, "dx")?, blocks[i - 1].backward)?
                         let elapsed = std.sys.Clock.now() - t
                         stats.transfer_submit_ns += elapsed
                         if enabled { times.backward[i].transfer_submit_ns += elapsed }
@@ -335,7 +335,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     stats.loss = (loss / c.microbatches.to_f64()).to_f32()
     if train_step {
         let norm_start = std.sys.Clock.now()
-        let norms: Vec<erythro.PjrtProgram> = []
+        let norms: Vec<hemax.PjrtProgram> = []
         for b in blocks { norms.push(b.norm.clone()) }
         let parts = p.execute_parallel(norms, sums)?
         let squared = 0.0f64
@@ -343,12 +343,12 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
         stats.grad_norm = std.f64.sqrt(squared).to_f32()
         let adam_start = std.sys.Clock.now()
         stats.norm_ns = adam_start - norm_start
-        let updates: Vec<erythro.PjrtProgram> = []
+        let updates: Vec<hemax.PjrtProgram> = []
         let inputs: Vec<Map<str, u64>> = []
         for i in 0..job.stages {
             let b = blocks[i]
             let feed = states[i].clone()
-            for key in sums[i].keys_view() { feed.insert(key.clone(), erythro.get_buffer(sums[i], key)?) }
+            for key in sums[i].keys_view() { feed.insert(key.clone(), hemax.get_buffer(sums[i], key)?) }
             feed.insert("grad_norm", stage_scalar(p, b, stats.grad_norm)?)
             updates.push(b.adam.clone())
             inputs.push(move feed)
@@ -376,27 +376,27 @@ priv struct PipelineReport {
     peak_bytes: Vec<u64> = []
 }
 
-priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, erythro.DataError, std.sys.IoError, std.Malformed, StorageError } {
+priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, std.sys.IoError, std.Malformed, StorageError } {
     let r = job.recipe
     let c = r.training
     let blocks: Vec<Block> = []
     let stats = PipelineReport { stages: job.stages, owners: job.owners }
-    let weights: Vec<erythro.Port> = []
+    let weights: Vec<hemax.Port> = []
     let graph = std.hash.FNV_BASIS
     for i in 0..job.stages {
         let t = std.sys.Clock.now()
         let b = compile_block(p, job, i)?
-        for w in erythro.stage_weights(b.backward.inputs) { weights.push(w.clone()) }
+        for w in hemax.stage_weights(b.backward.inputs) { weights.push(w.clone()) }
         graph = std.hash.fnv1a_from(graph, "${b.graph}/")
         blocks.push(move b)
         stats.compile_ns.push(std.sys.Clock.now() - t)
     }
     let seed = r.trial.seeds[0]
-    let batches = erythro.native_batches(c.model, r.trial)?
+    let batches = hemax.native_batches(c.model, r.trial)?
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, graph, batches, seed) }
-    let source: Option<erythro.SafeWeights> = .None
+    let source: Option<hemax.SafeWeights> = .None
     if !r.trial.initial_weights.is_empty() {
-        let hf = erythro.open_weights(r.trial.initial_weights, weights)?
+        let hf = hemax.open_weights(r.trial.initial_weights, weights)?
         if !key.is_empty() { key = "$key/hf/${hf.fingerprint(weights)?}" }
         source = .Some(move hf)
     }
@@ -431,8 +431,8 @@ priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.t
     if !r.export_hf.is_empty() {
         let all: Map<str, u64> = Map.new()
         for i in 0..job.stages {
-            for port in erythro.stage_weights(blocks[i].backward.inputs) {
-                all.insert(port.name.clone(), erythro.get_buffer(states[i], port.name)?)
+            for port in hemax.stage_weights(blocks[i].backward.inputs) {
+                all.insert(port.name.clone(), hemax.get_buffer(states[i], port.name)?)
             }
         }
         export_weights(r.export_hf, p, weights, c, all)?

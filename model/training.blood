@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 /// Per-program layout. The decoder partitions batches over one named
 /// axis, with optional storage sharding of the large projection matrices.

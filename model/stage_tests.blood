@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 priv fn port_shapes(ports: Vec<Port>) -> Map<str, Vec<u64>> {
     let shapes: Map<str, Vec<u64>> = Map.new()

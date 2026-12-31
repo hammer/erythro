@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 test "broadcast transpose recovers singleton and omitted axes" (seed: u64, mut random: std.Tape) {
     provide { Trace.Local } {

@@ -9,7 +9,7 @@ runner=$root/rill/run
 if [[ $# == 2 ]]; then cp -- "$2" "$work/embedding.so"; fi
 
 native() {
-    env -i PATH=/nonexistent ERYTHRO_PJRT_CACHE_DIR="$work/cache" "$@"
+    env -i PATH=/nonexistent HEMAX_PJRT_CACHE_DIR="$work/cache" "$@"
 }
 
 reject() {
@@ -30,7 +30,7 @@ pair() {
 
 if [[ $# == 2 ]]; then
     cd "$work"
-    ffi='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./embedding.so","handler":"erythro_embedding_vjp"}}]}'
+    ffi='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ffi":{"platform":"cpu","library":"./embedding.so","handler":"hemax_embedding_vjp"}}]}'
     reject --allow-ffi "$runner" compare "$plugin" "$(pair "$builtin" "$ffi")"
     reject 'requires cuda' "$runner" compare "$plugin" "$(pair "$builtin" "${ffi/cpu/cuda}")" --allow-ffi
     native "$runner" compare "$plugin" "$(pair "$builtin" "$ffi")" --allow-ffi > handler

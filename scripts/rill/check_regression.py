@@ -142,7 +142,7 @@ def run(args):
     if args.baseline.samefile(args.candidate):
         raise ValueError("use distinct baseline and candidate files")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ.pop("ERYTHRO_PJRT_CACHE_DIR", None)
+    os.environ.pop("HEMAX_PJRT_CACHE_DIR", None)
     paths = {"baseline": args.baseline, "candidate": args.candidate}
     digests = {
         name: hashlib.sha256(path.read_bytes()).hexdigest()

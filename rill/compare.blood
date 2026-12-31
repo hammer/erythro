@@ -4,9 +4,9 @@ namespace rill
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Comparison {
-    baseline: erythro.Training
-    candidate: erythro.Training
-    trial: erythro.NativeTrial
+    baseline: hemax.Training
+    candidate: hemax.Training
+    trial: hemax.NativeTrial
 }
 
 pub fn Comparison.validation_error(c: Comparison) -> Option<str> {
@@ -61,19 +61,19 @@ priv fn outcome(run: Run) -> Outcome {
     Outcome { initial_loss: run.initial_loss, loss: run.loss, updates_ns, expert_counts: run.expert_counts.clone() }
 }
 
-priv fn check_comparison(c: Comparison) needs { std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn check_comparison(c: Comparison) needs { std.sys.Stdio } fails { hemax.PjrtError } {
     if c.validation_error() is .Some(reason) {
         std.sys.Stdio.eprintln(reason)
-        fail erythro.PjrtError.InvalidTrial
+        fail hemax.PjrtError.InvalidTrial
     }
 }
 
 /// Alternate execution order across seeds, holding only one live training state.
 /// Score with held-out next-token cross-entropy, independent of training penalties.
-pub fn compare(p: erythro.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, std.Malformed, StorageError, std.sys.IoError } {
+pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, std.Malformed, StorageError, std.sys.IoError } {
     check_comparison(c)?
     let begin = std.sys.Clock.now()
-    let batches = erythro.native_batches(c.baseline.model, c.trial)?
+    let batches = hemax.native_batches(c.baseline.model, c.trial)?
     let a = Recipe { training: c.baseline.clone(), trial: c.trial.clone() }
     let b = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
     let base = prepare(p, a)?

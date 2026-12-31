@@ -1,4 +1,4 @@
-namespace erythro
+namespace hemax
 
 // Read signatures and symbol references in a closed textual module. The PJRT
 // compiler verifies the instructions, including any nested StableHLO regions.
@@ -109,7 +109,7 @@ priv fn external_op(name: str) -> bool {
 // A dot cannot occur in a user binding or an input function name. The two
 // components therefore cannot collide with each other or caller declarations.
 priv fn helper_name(symbol: str, helper: str) -> str {
-    "erythro.$symbol.$helper"
+    "hemax.$symbol.$helper"
 }
 
 priv struct KernelFunction { name: str, text: str, calls: Vec<str> }
