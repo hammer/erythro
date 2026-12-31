@@ -73,5 +73,9 @@ def run(mesh):
 
 
 if __name__ == "__main__":
-    with jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)):
+    # The Blood probe emits HIGHEST for every FP32 contraction.
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.set_mesh(mesh := compact_grug_mesh(replica_axis_size=1)),
+    ):
         run(mesh)
