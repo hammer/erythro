@@ -2,7 +2,7 @@
 
 The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Erythro emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
 
-For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](README.md#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.
+For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.
 
 ## Install
 
@@ -118,6 +118,23 @@ time_edits --runtime-scale --first jax --edit 1.125 --edit 0.875 --edit 1.25 --e
 ```
 
 Discard the first configuration of each process for warm comparisons. Group each variant with its paired Grug control. The two-update value is `through_two`. For eight steps, add `lower`, `compile` and `step_time_total`, using zero for the first two on a reused configuration. Do not add `emit` or `link` a second time. Report `init` separately because state initialization is shared. Use different processes to measure the first use of CUDA and FA4, which otherwise favors the second compiler.
+
+## Where does Erythro save time or memory?
+
+The [matched systems test](https://github.com/hammer/erythro/issues/6#issuecomment-8239627516) holds FlashAttention-4 (FA4) fixed. All rows use fresh synthetic tokens, BF16, batch 128 and length 4,096 on eight H100s. The median covers 32 synchronized updates after five warmups. Each row had its own Grug control.
+
+| Erythro configuration | Step | Grug step | Estimated GiB per GPU | Grug GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Unrolled, linked attention | 61.00 ms | 65.59 ms | 16.39 | 3.82 |
+| Also link loss and embedding gradient | **52.57 ms** | 64.94 ms | 10.56 | 3.82 |
+| Also loop over layers | 65.18 ms | 64.61 ms | 3.83 | 3.82 |
+| Also reduce the loss tile to 2,048 | 65.81 ms | 64.32 ms | **2.56** | 3.82 |
+
+The speedup persisted for [720 updates](https://github.com/hammer/erythro/issues/6#issuecomment-8240338219). With the unrolled decoder and three linked kernels, the median was **53.40 ms versus 65.76 ms** for Grug. That saved 18.8% in step time and used 2.76 times the estimated memory. The distance between the final weights reached 74.3% of the Grug weight norm despite nearly equal losses on random data.
+
+For a smaller footprint, a follow-up with the layer loop and a 4,096-column tile used **2.56 GiB** at 65.07 ms versus 64.30 ms for Grug over 60 timed updates. Grug kept its release loss tile throughout. Compilation, input preparation and validation are outside these timers.
+
+[Two-way replay](https://github.com/hammer/erythro/issues/2#issuecomment-8239801932) found that even from identical weights and moments, individual updates can differ substantially. Disabling XLA excess precision on both trainers shrank some discrepancies and also moved the Grug control. Track gradient drift and rankings alongside speed. The [release data test](#what-would-qualify-as-a-belay-comparison) remains open.
 
 ## Reproduce the original controls
 

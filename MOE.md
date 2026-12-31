@@ -1,6 +1,6 @@
 # Train a mixture of experts without Grug
 
-The [Blood decoder](llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with [the native MoE trial](PJRT.md#train-a-mixture-of-experts-on-two-files) for a Python-free run or activate the [core CPU environment](README.md#try-it-on-cpu) for the commands below.
+The [Blood decoder](llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with [the native MoE trial](PJRT.md#train-a-mixture-of-experts-on-two-files) for a Python-free run or activate the [core CPU environment](VALIDATION.md#install-the-jax-cpu-environment) for the commands below.
 
 ## Compare a dense and a sparse decoder
 

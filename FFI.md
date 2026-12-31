@@ -1,6 +1,6 @@
 # Call a native kernel from a Blood trace
 
-Use [the CPU setup](README.md#try-it-on-cpu) and a C++17 compiler with its standard library headers. The test builds a temporary shared library against the installed jaxlib headers. It runs on one CPU device.
+Use [the CPU setup](VALIDATION.md#install-the-jax-cpu-environment) and a C++17 compiler with its standard library headers. The test builds a temporary shared library against the installed jaxlib headers. It runs on one CPU device.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python -m unittest test_ffi

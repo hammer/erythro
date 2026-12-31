@@ -53,7 +53,7 @@ Blood checks names, shapes and dtypes at dispatch. Host transfers support contig
 
 ## Cross-check through jaxlib
 
-[The comparison](check_native.py) independently reproduces Blood's random streams and runs the same Blood graphs through the jaxlib host. With the [core environment](README.md#try-it-on-cpu) active, run
+[The comparison](check_native.py) independently reproduces Blood's random streams and runs the same Blood graphs through the jaxlib host. With the [core environment](VALIDATION.md#install-the-jax-cpu-environment) active, run
 
 ```sh
 JAX_PLATFORMS=cpu python check_native.py --pjrt-dir .pjrt
@@ -76,7 +76,7 @@ python check_direct.py --pjrt-plugin "$plugin"
 
 The [Python build](build_pjrt.py) shares the verified header and plugin with the Blood build. Keep the printed plugin path for later runs. For an offline binding build with the pinned header already present, omit `--cpu` and supply a compatible plugin path at runtime.
 
-[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It checks host data types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every returned array against jaxlib, run the same check in the [core environment](README.md#try-it-on-cpu) with the same Python ABI.
+[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It checks host data types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every returned array against jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment) with the same Python ABI.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python check_direct.py --pjrt-plugin "$plugin" --compare-jax

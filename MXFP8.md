@@ -4,7 +4,7 @@
 
 ## Reproduce
 
-Use the [basic CPU installation](README.md#try-it-on-cpu) for the independent NumPy test. For the Grug comparison, follow [the Belay installation](BELAY.md#install) including the pinned Marin checkout.
+Use the [basic CPU installation](VALIDATION.md#install-the-jax-cpu-environment) for the independent NumPy test. For the Grug comparison, follow [the Belay installation](BELAY.md#install) including the pinned Marin checkout.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python -m unittest test_mxfp8
