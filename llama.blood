@@ -1,7 +1,7 @@
 namespace erythro
 
 /// Static configuration for the dense, untied, bias-free decoder.
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct Llama {
     batch: u64 = 2
     length: u64 = 8
@@ -11,6 +11,7 @@ pub struct Llama {
     layers: u64 = 2
     heads: u64 = 4
     kv_heads: u64 = 2
+    variants: Variants = Variants {}
 }
 
 /// Master weights and loss stay in FP32. Upcast rotates before widening Q and K.
@@ -55,15 +56,36 @@ priv fn Parameters.norm(bank: Parameters, x: Tensor, gain: Tensor) -> Tensor nee
     rms_norm(x.cast(.F32), gain.cast(.F32), 1.0e-5).cast(x.dtype())
 }
 
-priv fn grug_rotary(x: Tensor, pos: Tensor) -> Tensor needs { Trace } {
-    let normed = normalize(x, 1.0e-6).cast(x.dtype())
-    rotary(normed.cast(.F32), pos, 10000.0).cast(x.dtype())
-}
-
 priv fn align_heads(x: Tensor, heads: u64) -> Tensor needs { Trace } {
     let s = x.shape()
     if s[2] == heads { return x }
     x.expand([s[0], s[1], s[2], heads / s[2], s[3]], [0, 1, 2, 4]).reshape([s[0], s[1], heads, s[3]])
+}
+
+/// GatedNorm uses the same rank at every width in the pinned Grug model.
+priv fn gated_norm(mut bank: Parameters, path: str, x: Tensor) -> Tensor needs { Trace } {
+    let width = x.shape()[x.last()]
+    let down = bank.weight("$path.w_down", [128, width])
+    let up = bank.weight("$path.w_up", [width, 128])
+    x.mul(linear(linear(x, down).silu(), up).sigmoid())
+}
+
+/// Remove the component parallel to the current token's value, per query head.
+/// JAX's sum widens BF16 products and rounds the reduced vector back to BF16.
+priv fn exclusive(context: Tensor, value: Tensor) -> Tensor needs { Trace } {
+    let v = align_heads(value, context.shape()[2])
+    let k = context.last()
+    let dot = context.mul(v).cast(.F32).sum(k).cast(v.dtype())
+    let norm = v.mul(v).cast(.F32).sum(k).cast(v.dtype())
+    let ratio = dot.div(norm.shift(1.0e-6))
+    context.sub(ratio.along(v, k).mul(v))
+}
+
+priv fn gate_heads(mut bank: Parameters, path: str, z: Tensor, context: Tensor) -> Tensor needs { Trace } {
+    let gate = bank.weight("$path.attn_gate", [context.shape()[2], z.shape()[2]])
+    let logits = linear(z, gate).cast(.F32)
+    let scale = logits.sigmoid().scale(2.0).cast(context.dtype())
+    scale.along(context, context.last()).mul(context)
 }
 
 priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor) -> Tensor needs { Trace } {
@@ -72,6 +94,8 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     let kv_width = dim * c.kv_heads
     let norm = bank.weight("$path.input_layernorm", [c.width])
     let z = bank.norm(x, norm)
+    let edits = c.variants
+    if edits.sublayer_gated_norm { z = gated_norm(mut bank, "$path.attn_gated_norm", z) }
     let attn = "$path.self_attn"
     let wq = bank.weight("$attn.q_proj", [c.width, c.width])
     let wk = bank.weight("$attn.k_proj", [kv_width, c.width])
@@ -87,8 +111,8 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             attention(rq, rk, v, allowed, bank.scores)
         }
         .Vanilla(config) => {
-            let rq = grug_rotary(q, pos).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
-            let rk = grug_rotary(k, pos)
+            let rq = grug_qk(q, pos, edits).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
+            let rk = grug_qk(k, pos, edits)
             if config.linked {
                 packed_attention(rq, rk, v, allowed)
             } else {
@@ -96,9 +120,12 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             }
         }
     }
+    if edits.attn_xsa { ctx = exclusive(ctx, v) }
+    if edits.attn_output_gate { ctx = gate_heads(mut bank, attn, z, ctx) }
     let residual = x.add(linear(ctx.reshape(x.shape()), wo))
     let mid = bank.weight("$path.post_attention_layernorm", [c.width])
     let h = bank.norm(residual, mid)
+    if edits.sublayer_gated_norm { h = gated_norm(mut bank, "$path.mlp_gated_norm", h) }
     let gate = bank.weight("$path.mlp.gate_proj", [c.hidden, c.width])
     let up = bank.weight("$path.mlp.up_proj", [c.hidden, c.width])
     let down = bank.weight("$path.mlp.down_proj", [c.width, c.hidden])
@@ -115,6 +142,7 @@ priv struct Pass {
 }
 
 priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pass needs { Trace } {
+    if recipe is .Llama { assert c.variants == Variants {} }
     let shape: Vec<u64> = [c.batch, c.length]
     let tokens = input("tokens", shape, .I32)
     let segments = input("segments", shape, .I32)
@@ -136,6 +164,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         let gain = bank.weight("model.embed_norm", [c.width])
         bank.norm(hidden, gain)
     }
+    if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
     let forward: Option<LayerForward> = .None
     if scan {
         let start = bank.values.len()
@@ -152,6 +181,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])
     let final = bank.norm(x, final_gain)
+    if c.variants.final_gated_norm { final = gated_norm(mut bank, "model.final_gated_norm", final) }
     let left = Dimensions { batch: [], reduce: [2] }
     let right = Dimensions { batch: [], reduce: [1] }
     // The fast Grug loss transposes BF16 operands with an FP32 result.

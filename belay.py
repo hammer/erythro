@@ -33,6 +33,16 @@ from packed import link_kernels
 
 STEPS = 720
 BATCH = 128
+VANILLA_VARIANTS = dict(
+    sublayer_gated_norm=False,
+    embed_gated_norm=False,
+    final_gated_norm=False,
+    rope_global_layers=True,
+    rope_full_head=True,
+    attn_xsa=False,
+    attn_output_gate=False,
+    qk_norm=True,
+)
 
 
 def vanilla():
@@ -42,18 +52,37 @@ def vanilla():
         base,
         global_every=1,
         sconv=False,
-        sublayer_gated_norm=False,
-        embed_gated_norm=False,
-        final_gated_norm=False,
-        rope_global_layers=True,
-        rope_full_head=True,
-        attn_xsa=False,
-        attn_output_gate=False,
+        **VANILLA_VARIANTS,
         qk_mult=1.0,
         num_kv_heads=2,
         local_kv_heads=2,
         global_kv_heads=2,
     )
+
+
+def configure_variants(model, options):
+    """Apply dense architecture edits to Grug before initializing weights."""
+    return dataclasses.replace(
+        model,
+        attn_xsa=options.attn_xsa,
+        attn_output_gate=options.attn_output_gate,
+        qk_norm=options.qk_norm,
+        rope_global_layers=options.rope != "none",
+        rope_full_head=options.rope != "half",
+        embed_gated_norm=options.embed_gated_norm,
+        sublayer_gated_norm=options.sublayer_gated_norm,
+        final_gated_norm=options.final_gated_norm,
+    )
+
+
+def variant_fields(model):
+    """Serialize architecture changes for Blood and the paired checkpoint."""
+    variants = {
+        key: getattr(model, key)
+        for key, default in VANILLA_VARIANTS.items()
+        if getattr(model, key) != default
+    }
+    return {"variants": variants} if variants else {}
 
 
 def named(model, scan_layers):
@@ -64,12 +93,26 @@ def named(model, scan_layers):
         "lm_head.weight": model.output_proj.T,
         "model.norm.weight": model.final_norm.weight,
     }
+    for site in ("embed_gated_norm", "final_gated_norm"):
+        norm = getattr(model, site)
+        if norm is not None:
+            result[f"model.{site}.w_down.weight"] = norm.w_down.T
+            result[f"model.{site}.w_up.weight"] = norm.w_up.T
     layers = model.stacked_blocks.stacked
     indices = [slice(None)] if scan_layers else range(layers.rms_attn.weight.shape[0])
     for i in indices:
         path = "model.layers" if scan_layers else f"model.layers.{i}"
         result[f"{path}.input_layernorm.weight"] = layers.rms_attn.weight[i]
         result[f"{path}.post_attention_layernorm.weight"] = layers.rms_mlp.weight[i]
+        for site in ("attn_gated_norm", "mlp_gated_norm"):
+            norm = getattr(layers, site)
+            if norm is not None:
+                result[f"{path}.{site}.w_down.weight"] = norm.w_down[i].swapaxes(-1, -2)
+                result[f"{path}.{site}.w_up.weight"] = norm.w_up[i].swapaxes(-1, -2)
+        if layers.attn.attn_gate is not None:
+            result[f"{path}.self_attn.attn_gate.weight"] = layers.attn.attn_gate[
+                i
+            ].swapaxes(-1, -2)
         for key in ("q", "k", "v", "o"):
             result[f"{path}.self_attn.{key}_proj.weight"] = getattr(
                 layers.attn, "w_" + key
@@ -388,6 +431,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     m = dataclasses.replace(
         m, max_seq_len=options.length, num_layers=options.layers or m.num_layers
     )
+    m = configure_variants(m, options)
     shape = dict(
         batch=options.batch,
         length=m.max_seq_len,
@@ -397,6 +441,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         layers=m.num_layers,
         heads=m.num_heads,
         kv_heads=m.num_kv_heads,
+        **variant_fields(m),
     )
     if options.microbatches < 1 or options.batch % (mesh.size * options.microbatches):
         raise ValueError("batch must be divisible by devices × microbatches")
@@ -780,6 +825,15 @@ def parse_args(argv=None):
         default=8192,
         help="columns per tile for the linked loss only",
     )
+    parser.add_argument("--attn-xsa", action="store_true")
+    parser.add_argument("--attn-output-gate", action="store_true")
+    parser.add_argument(
+        "--qk-norm", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--rope", choices=("full", "half", "none"), default="full")
+    parser.add_argument("--embed-gated-norm", action="store_true")
+    parser.add_argument("--sublayer-gated-norm", action="store_true")
+    parser.add_argument("--final-gated-norm", action="store_true")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)

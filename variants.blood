@@ -1,0 +1,25 @@
+namespace erythro
+
+/// Architecture edits on Grug's dense, all-global attention stack.
+@derive(Copy, Eq, std.Json)
+pub struct Variants {
+    attn_xsa: bool = false
+    attn_output_gate: bool = false
+    qk_norm: bool = true
+    rope_global_layers: bool = true
+    rope_full_head: bool = true
+    embed_gated_norm: bool = false
+    sublayer_gated_norm: bool = false
+    final_gated_norm: bool = false
+}
+
+priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants) -> Tensor needs { Trace } {
+    let normed = if edits.qk_norm { normalize(x, 1.0e-6).cast(x.dtype()) } else { x }
+    if !edits.rope_global_layers { return normed }
+    if edits.rope_full_head { return rotary(normed.cast(.F32), pos, 10000.0).cast(x.dtype()) }
+    let width = x.shape()[3]
+    assert width % 4 == 0
+    let first = normed.slice(3, 0, width / 2, 1)
+    let second = normed.slice(3, width / 2, width, 1)
+    rotary(first.cast(.F32), pos, 10000.0).cast(x.dtype()).concat(second, 3)
+}
