@@ -7,6 +7,7 @@ pub struct NativeTrial {
     seeds: Vec<u64> = [0]
     data_seed: u64 = 0
     files: Vec<str> = []
+    initial_weights: str = ""
 }
 
 @derive(std.Json)
@@ -58,6 +59,9 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
         if t.files.len() != 2 { return .Some("deepseek requires [train, validation] tokenized files") }
     } else if !t.files.is_empty() && (t.files.len() != 2 || c.model.vocab < 256) {
         return .Some("byte inputs require [train, validation] files and model.vocab >= 256")
+    }
+    if !t.initial_weights.is_empty() && (t.seeds.len() != 1 || c.model.deepseek is .None) {
+        return .Some("initial_weights requires a DeepSeek recipe and one seed")
     }
     if t.seeds.is_empty() { return .Some("expected at least one initialization seed") }
     for i in 0..t.seeds.len() {
@@ -200,8 +204,12 @@ pub fn advance_with_batch(p: Pjrt, mut state: Map<str, u64>, result: Map<str, u6
     state = move next
 }
 
-priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, batches: Vec<Vec<i32>>, seed: u64) -> NativeResult needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio } fails { PjrtError } {
-    let state = native_state(p, train, c, seed)?
+priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, batches: Vec<Vec<i32>>, seed: u64, initial: str) -> NativeResult needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.sys.IoError } {
+    let state = if initial.is_empty() {
+        native_state(p, train, c, seed)?
+    } else {
+        open_weights(initial, train.inputs)?.initialize(p, train)?
+    }
     let (initial_loss, _) = evaluate_native(p, train, score, [], c, state, batches[0])?
     let begin = std.sys.Clock.now()
     let last_train_loss = 0.0f32
@@ -231,7 +239,7 @@ pub fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs 
     let score = provide { Trace.Local } { p.prepare(c.score())? }
     let trace_compile_ns = std.sys.Clock.now() - begin
     let trials: Vec<NativeResult> = []
-    for seed in t.seeds { trials.push(run_native(p, train, score, c, batches, seed)?) }
+    for seed in t.seeds { trials.push(run_native(p, train, score, c, batches, seed, t.initial_weights)?) }
     let data = if t.files.is_empty() { "synthetic" } else if c.model.deepseek is .Some(_) { "dclm" } else { "bytes" }
     NativeReport { trace_compile_ns, data, steps: t.steps, data_seed: t.data_seed, trials }
 }

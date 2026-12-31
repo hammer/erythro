@@ -1,0 +1,32 @@
+namespace erythro
+
+priv fn write_shard(path: str, header: str, bits: Vec<u16>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = []
+    data.push_u64_le(header.len)
+    data.push_str(header)
+    for value in bits { data.push_u16_le(value) }
+    std.sys.Fs.write(path, data)?
+}
+
+test "safetensors assembles an expert bank in ID order across shards and dtypes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let a = "model.layers.1.mlp.experts.0.gate_proj.weight"
+        let b = "model.layers.1.mlp.experts.1.gate_proj.weight"
+        let index: Vec<u8> = []
+        index.push_str("{\"weight_map\":{\"$b\":\"a.safetensors\",\"$a\":\"b.safetensors\"}}")
+        std.sys.Fs.write("model.safetensors.index.json", index)?
+        let header = "{\"$b\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[0,4]}}"
+        write_shard("a.safetensors", header, [15360, 16384])?
+        let first = "{\"__metadata__\":{\"format\":\"pt\"},\"$a\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[0,4]}}"
+        write_shard("b.safetensors", first, [16256, 49152])?
+        let port = Port { name: "model.layers.1.mlp.experts.gate_proj.weight", dtype: "f32", shape: [2, 1, 2] }
+        let bank = open_weights(".", [port.clone()])?
+        assert bank.parameter(port)? == [1.0, -2.0, 1.0, 2.0]
+        write_shard("a.safetensors", header, [31744, 15360])?
+        let invalid: Option<Vec<f32>> = try bank.parameter(port)
+        assert invalid is .None
+        write_shard("a.safetensors", header, [15360])?
+        let short: Option<SafeWeights> = try open_weights(".", [port.clone()])
+        assert short is .None
+    }
+}

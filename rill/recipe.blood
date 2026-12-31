@@ -8,6 +8,7 @@ pub struct Recipe {
     training: erythro.Training = erythro.Training {}
     trial: erythro.NativeTrial = erythro.NativeTrial {}
     checkpoint: str = ""
+    export_hf: str = ""
     resume: str = ""
     save_every: u64 = 0
     stop_after: u64 = 0
@@ -26,6 +27,17 @@ pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
     if erythro.trial_error(r.training, r.trial) is .Some(msg) { return .Some(msg.clone()) }
     if r.check_finite && (r.training.scan_layers || r.training.microbatches != 1 || !r.training.axes.is_empty()) {
         return .Some("check_finite requires one device, scan_layers off and microbatches = 1")
+    }
+    if !r.export_hf.is_empty() {
+        if r.trial.seeds.len() != 1 || r.training.model.deepseek is .None {
+            return .Some("export_hf requires a DeepSeek recipe and one seed")
+        }
+        if r.training.model.variants.moe_shared_hidden % r.training.model.hidden != 0 {
+            return .Some("export_hf requires an integer number of shared experts")
+        }
+        if r.export_hf == r.trial.initial_weights || r.export_hf == r.checkpoint || r.export_hf == r.routes {
+            return .Some("choose a fresh directory for export_hf")
+        }
     }
     if r.trial.steps > 16777216 { return .Some("steps must fit the exact FP32 optimizer counter") }
     if r.stop_after > r.trial.steps { return .Some("stop_after exceeds trial.steps") }

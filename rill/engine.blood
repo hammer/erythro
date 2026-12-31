@@ -175,8 +175,19 @@ pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: V
 
 priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64, mut first: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, batches, seed) }
+    let weights: Option<erythro.SafeWeights> = if r.trial.initial_weights.is_empty() {
+        .None
+    } else {
+        .Some(erythro.open_weights(r.trial.initial_weights, e.update.inputs)?)
+    }
+    if weights is .Some(w) && !key.is_empty() { key = "$key/hf/${w.fingerprint(e.update.inputs)?}" }
     let (start, state) = if r.resume.is_empty() {
-        (0u64, erythro.native_state(p, e.update, r.training, seed)?)
+        let fresh = if weights is .Some(w) {
+            w.initialize(p, e.update)?
+        } else {
+            erythro.native_state(p, e.update, r.training, seed)?
+        }
+        (0u64, move fresh)
     } else {
         load_state(r.resume, key, p, e.update) catch {
             StorageError.Incompatible => {
@@ -210,6 +221,7 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
     }
     let (loss, expert_counts) = e.evaluate(p, state, batches[0])?
     steps[steps.len() - 1].validation = .Some(loss)
+    if !r.export_hf.is_empty() { erythro.export_weights(r.export_hf, p, e.update, r.training, state)? }
     p.keep(Map.new())?
     Run { seed, start, initial_loss, loss, steps, expert_counts }
 }
@@ -217,6 +229,10 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>
 /// Train one recipe across paired seeds, reusing both executables and all batches.
 pub fn train(p: erythro.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
     check_recipe(r)?
+    if !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
+        std.sys.Stdio.eprintln("export_hf requires a fresh directory")
+        fail erythro.PjrtError.InvalidTrial
+    }
     let begin = std.sys.Clock.now()
     let batches = erythro.native_batches(r.training.model, r.trial)?
     if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
