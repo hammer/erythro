@@ -74,8 +74,8 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if t.pack_segments && c.cudnn_attention {
         return .Some("pack_segments cannot be combined with cudnn_attention")
     }
-    if !t.initial_weights.is_empty() && (t.seeds.len() != 1 || c.model.deepseek is .None) {
-        return .Some("initial_weights requires a DeepSeek recipe and one seed")
+    if !t.initial_weights.is_empty() && (t.seeds.len() != 1 || !(c.model.deepseek is .Some(_) || c.model.is_hf_llama()) || c.scan_layers) {
+        return .Some("initial_weights requires an unrolled DeepSeek or standard HF Llama recipe and one seed")
     }
     if t.seeds.is_empty() { return .Some("expected at least one initialization seed") }
     for i in 0..t.seeds.len() {

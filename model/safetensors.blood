@@ -277,8 +277,73 @@ priv struct DeepSeekConfig {
     tie_word_embeddings: bool = false
 }
 
+@derive(std.Json)
+pub struct LlamaHfConfig {
+    pub architectures: Vec<str> = ["LlamaForCausalLM"]
+    pub model_type: str = "llama"
+    pub vocab_size: u64
+    pub bos_token_id: Option<u64> = .None
+    pub eos_token_id: Option<u64> = .None
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub num_hidden_layers: u64
+    pub num_attention_heads: u64
+    pub num_key_value_heads: u64
+    pub rms_norm_eps: f32 = 1.0e-5
+    pub rope_theta: f32 = 10000.0
+    pub max_position_embeddings: u64
+    pub hidden_act: str = "silu"
+    pub attention_bias: bool = false
+    pub mlp_bias: bool = false
+    pub tie_word_embeddings: bool = false
+}
+
 pub fn hf_config_json(c: Training) -> str fails { DataError } {
-    std.json.encode(hf_config(c)?)
+    hf_config_json_tokens(c, .None, .None)?
+}
+
+pub fn hf_config_json_tokens(c: Training, bos_id: Option<u64>, eos_id: Option<u64>) -> str fails { DataError } {
+    if c.model.deepseek is .Some(_) {
+        return std.json.encode(hf_config(c)?)
+    }
+    if c.model.is_hf_llama() {
+        let m = c.model
+        let cfg = LlamaHfConfig {
+            vocab_size: m.vocab,
+            bos_token_id: bos_id,
+            eos_token_id: eos_id,
+            hidden_size: m.width,
+            intermediate_size: m.hidden,
+            num_hidden_layers: m.layers,
+            num_attention_heads: m.heads,
+            num_key_value_heads: m.kv_heads,
+            max_position_embeddings: m.length,
+        }
+        return std.json.encode(cfg)
+    }
+    fail DataError.InvalidData
+}
+
+/// Reconstruct a minimal `Training` configuration from a Hugging Face `LlamaForCausalLM` `config.json`.
+pub fn training_from_hf_llama_config(dir: str, ctx_len: u64) -> Training needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, DataError } {
+    let raw = std.sys.Fs.read_text("$dir/config.json")?
+    let cfg = std.json.decode<LlamaHfConfig>(raw)?
+    if cfg.model_type != "llama" { fail DataError.InvalidData }
+    let length = if ctx_len > 0 { ctx_len } else { std.num.max(2, cfg.max_position_embeddings) }
+    Training {
+        compute: "fp32",
+        model: Llama {
+            batch: 1,
+            length,
+            vocab: cfg.vocab_size,
+            width: cfg.hidden_size,
+            hidden: cfg.intermediate_size,
+            layers: cfg.num_hidden_layers,
+            heads: cfg.num_attention_heads,
+            kv_heads: cfg.num_key_value_heads,
+            variants: Variants { qk_norm: false, embed_norm: false },
+        },
+    }
 }
 
 priv fn hf_config(c: Training) -> DeepSeekConfig fails { DataError } {

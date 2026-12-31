@@ -173,7 +173,7 @@ pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: c
     evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
-priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, source: BatchSource, held: corpus.TokenBatch, data_fp: str, seed: u64, mut first: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, corpus.CorpusError, StorageError, std.sys.IoError } {
+priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, source: BatchSource, held: corpus.TokenBatch, data_fp: str, seed: u64, mut first: u64) -> Run needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, corpus.CorpusError, tokenizer.LoadError, std.json.Bad, StorageError, std.sys.IoError } {
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, data_fp, seed) }
     let weights: Option<erythro.SafeWeights> = if r.trial.initial_weights.is_empty() {
         .None
@@ -232,13 +232,13 @@ priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, source: BatchSource, h
     }
     let (loss, expert_counts) = e.evaluate(p, state, held)?
     steps[steps.len() - 1].validation = .Some(loss)
-    if !r.export_hf.is_empty() { export_weights(r.export_hf, p, e.update.inputs, r.training, state)? }
+    if !r.export_hf.is_empty() { export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, e.update.inputs, r.training, state)? }
     p.keep(Map.new())?
     Run { seed, start, initial_loss, loss, steps, expert_counts }
 }
 
 /// Train one recipe across paired seeds, reusing both executables and streaming batches.
-pub fn train(p: erythro.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, corpus.CorpusError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
+pub fn train(p: erythro.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, erythro.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_recipe(r)?
     if !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
         std.sys.Stdio.eprintln("export_hf requires a fresh directory")

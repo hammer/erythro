@@ -191,13 +191,34 @@ priv fn write_parameters(path: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, 
 
 /// Write a fresh HF model directory. The final file appears only after all
 /// parameter data have reached disk. Keep optimizer state in a Rill checkpoint.
-pub fn export_weights(dir: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, c: erythro.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError, erythro.DataError } {
-    let config = erythro.hf_config_json(c)?
+pub fn export_weights(dir: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, c: erythro.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError, erythro.DataError, std.json.Bad, tokenizer.LoadError } {
+    export_weights_with_tokenizer(dir, "", p, inputs, c, state)?
+}
+
+/// Export HF weights and optionally copy `tokenizer.json` + populate BOS/EOS IDs in `config.json`.
+pub fn export_weights_with_tokenizer(dir: str, tokenizer_path: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, c: erythro.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError, erythro.DataError, std.json.Bad, tokenizer.LoadError } {
+    let bos_opt: Option<u64> = .None
+    let eos_opt: Option<u64> = .None
+    let tok_file = ""
+    if !tokenizer_path.is_empty() {
+        tok_file = if tokenizer_path.ends_with(".json") {
+            tokenizer_path.clone()
+        } else {
+            std.path.join(tokenizer_path, "tokenizer.json")
+        }
+        let tok = tokenizer.Tokenizer.from_file(tok_file)?
+        if tok.bos_id() is .Some(b) { bos_opt = .Some(b.to_u64()) }
+        if tok.eos_id() is .Some(e) { eos_opt = .Some(e.to_u64()) }
+    }
+    let config = erythro.hf_config_json_tokens(c, bos_opt, eos_opt)?
     std.sys.Fs.create_dir_mode(dir, 448)?
     let temporary = "$dir/model.safetensors.partial"
     write_parameters(temporary, p, inputs, state)?
     let bytes: Vec<u8> = []
     bytes.push_str(config)
     std.sys.Fs.write("$dir/config.json", bytes)?
+    if !tok_file.is_empty() {
+        let _ = std.sys.Fs.copy_file(tok_file, "$dir/tokenizer.json")?
+    }
     std.sys.Fs.rename(temporary, "$dir/model.safetensors")?
 }

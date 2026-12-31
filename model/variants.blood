@@ -12,6 +12,7 @@ pub struct Variants {
     attn_xsa: bool = false
     attn_output_gate: bool = false
     qk_norm: bool = true
+    embed_norm: bool = true
     rope_global_layers: bool = true
     rope_full_head: bool = true
     embed_gated_norm: bool = false
