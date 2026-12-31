@@ -10,3 +10,14 @@ pub enum CorpusError {
     MissingField { field: str }
     Unsupported { msg: str }
 }
+
+pub fn CorpusError.message(err: CorpusError) -> str {
+    match err {
+        .InvalidFormat { msg } => "corpus format error: $msg"
+        .InvalidData { msg } => "corpus data error: $msg"
+        .Overlap { msg } => "corpus overlap error: $msg"
+        .VocabMismatch { expected, found } => "corpus vocab mismatch: expected $expected, found $found"
+        .MissingField { field } => "corpus missing field: $field"
+        .Unsupported { msg } => "unsupported corpus feature: $msg"
+    }
+}
