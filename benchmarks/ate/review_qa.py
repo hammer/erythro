@@ -93,6 +93,38 @@ def stage(directory, name, files, task, response):
     return packet_hash(directory)
 
 
+def read_attempt(root, plan, row, ate, pith, archives):
+    """Reconstruct one complete Q&A case without reading session transcripts."""
+    spec = plan["tasks"][row["task"]]
+    if row["status"] != "finished" or spec["group"] != QA or plan["ate"] != ATE:
+        raise ValueError("expected a completed Q&A attempt at the pinned ATE revision")
+    arm = row["arm"]
+    folder = root / row["id"]
+    name = "rill" if arm == "rill" else "pith-train"
+    prompt = (folder / "prompt.txt").read_text()
+    if digest(prompt.encode()) != row["prompt_hash"]:
+        raise ValueError("attempt prompt changed")
+    if row.get("adaptation") and row["agent"] == "agy":
+        prompt = prompt.removeprefix(plan["agy_qa_guide"])
+    if spec["path"]:
+        template = git(
+            ate, "show", f"{ATE}:challenges/{QA}/{spec['path']}/instruction.md"
+        )
+        if digest(template) != spec["sha256"] or prompt != template.decode().format(
+            framework=name
+        ):
+            raise ValueError("attempt differs from frozen ATE question")
+    version = plan["versions"][arm]
+    if version not in archives:
+        archives[version] = source_files(ROOT if arm == "rill" else pith, version)
+    answer = (
+        (folder / "answer.txt").read_text().replace(str(folder / "workspace") + "/", "")
+    )
+    if str(root) in answer:
+        raise ValueError("answer contains trial metadata outside the source path")
+    return name, archives[version], prompt, answer
+
+
 def prepare(root, out, ate, pith, reviewers):
     if len(set(reviewers)) != 2 or not all(x.strip() for x in reviewers):
         raise ValueError("supply two distinct reviewer labels")
@@ -115,36 +147,10 @@ def prepare(root, out, ate, pith, reviewers):
         spec = plan["tasks"][row["task"]]
         if row["status"] != "finished" or spec["group"] != QA:
             continue
-        arm = row["arm"]
-        folder = root / row["id"]
-        name = "rill" if arm == "rill" else "pith-train"
-        prompt = (folder / "prompt.txt").read_text()
-        if digest(prompt.encode()) != row["prompt_hash"]:
-            raise ValueError("attempt prompt changed")
-        if row.get("adaptation") and row["agent"] == "agy":
-            prompt = prompt.removeprefix(plan["agy_qa_guide"])
-        if spec["path"]:
-            template = git(
-                ate, "show", f"{ATE}:challenges/{QA}/{spec['path']}/instruction.md"
-            )
-            if digest(template) != spec["sha256"] or prompt != template.decode().format(
-                framework=name
-            ):
-                raise ValueError("attempt differs from frozen ATE question")
-        if arm not in archives:
-            archives[arm] = source_files(
-                ROOT if arm == "rill" else pith, plan["versions"][arm]
-            )
-        answer = (
-            (folder / "answer.txt")
-            .read_text()
-            .replace(str(folder / "workspace") + "/", "")
-        )
-        if str(root) in answer:
-            raise ValueError("answer contains trial metadata outside the source path")
+        name, files, prompt, answer = read_attempt(root, plan, row, ate, pith, archives)
         for reviewer in reviewers:
             token = secrets.token_hex(16)
-            sha = stage(out / "packets" / token, name, archives[arm], prompt, answer)
+            sha = stage(out / "packets" / token, name, files, prompt, answer)
             packets[token] = dict(
                 trial=row["id"], reviewer=reviewer, sha256=sha, source=name
             )
