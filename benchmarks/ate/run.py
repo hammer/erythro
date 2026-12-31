@@ -222,6 +222,35 @@ def summarize(records):
     return summary
 
 
+def paired_effort(records, tasks, rounds):
+    """Give each task equal weight. Withhold comparisons for incomplete pairs."""
+    expected = {
+        (task, i, framework)
+        for task in tasks
+        for i in range(1, rounds + 1)
+        for framework in ("pith-train", "rill")
+    }
+    keys = {(row["task"], row["round"], row["framework"]) for row in records}
+    if keys != expected or len(keys) != len(records):
+        raise ValueError("mismatched task, round or framework in paired attempts")
+    if any(row["status"] != "finished" for row in records):
+        return None
+    summary = summarize(records)
+    results = {}
+    for metric in METRICS:
+        changes = {}
+        for task, arms in summary.items():
+            baseline = arms["pith-train"]["median"][metric]
+            candidate = arms["rill"]["median"][metric]
+            if baseline <= 0:
+                raise ValueError(f"invalid {metric} baseline")
+            changes[task] = 100 * (1 - candidate / baseline)
+        results[metric] = dict(
+            by_task=changes, median_reduction_percent=median(changes.values())
+        )
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -325,6 +354,7 @@ def main():
         grading="human review pending",
         attempts=records,
         summary=summarize(records),
+        effort=paired_effort(records, tasks, args.rounds),
     )
     write_json(root / "report.json", report)
     lock.close()

@@ -35,20 +35,37 @@ def measure(request, module, device, mode, counting):
         # Pinned PithTrain uses bincount, which has a data-dependent output size.
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
     start = now()
-    if mode == "joint":
+    joint = mode in ("joint", "replay")
+    if joint:
         fn = torch.compile(torch.func.grad_and_value(objective), fullgraph=True)
     elif mode == "compile":
         fn = torch.compile(objective, fullgraph=True)
     else:
         fn = objective
     upload = now()
-    x = torch.tensor(values, device=device, requires_grad=mode != "joint")
+    x = torch.tensor(values, device=device, requires_grad=not joint)
     # torch.topk returns int64 indices in the pinned DeepSeek model.
     routes = torch.tensor(ids, device=device, dtype=torch.int64)
     wait()
 
+    graph = None
+    first = now()
+    if mode == "replay":
+        # Dedicated stream and fixed addresses for the entire timed loop.
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                fn(x, routes)
+        wait()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            dx_buffer, value_buffer = fn(x, routes)
+
     def step():
-        if mode == "joint":
+        if graph is not None:
+            graph.replay()
+            gradient, loss = dx_buffer, value_buffer
+        elif joint:
             gradient, loss = fn(x, routes)
         else:
             loss = fn(x, routes)
@@ -56,7 +73,6 @@ def measure(request, module, device, mode, counting):
         wait()
         return loss, gradient
 
-    first = now()
     loss, gradient = step()
     download = now()
     value = loss.detach().cpu().numpy().copy()

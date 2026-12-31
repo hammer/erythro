@@ -174,6 +174,13 @@ if __name__ == "__main__":
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--replay",
+        dest="mode",
+        action="store_const",
+        const="replay",
+        help="CUDA graph replay of jointly compiled PithTrain, requires --scatter --cuda",
+    )
+    mode.add_argument(
         "--joint",
         dest="mode",
         action="store_const",
@@ -210,6 +217,8 @@ if __name__ == "__main__":
         parser.error(
             "require positive sizes and repeats, k <= experts, nonnegative seed and warmup"
         )
+    if args.mode == "replay" and not (args.cuda and args.scatter):
+        parser.error("--replay requires --cuda --scatter")
     if not args.cuda:
         # Limit both process trees before any tensor runtime initializes.
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})

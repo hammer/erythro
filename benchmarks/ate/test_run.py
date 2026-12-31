@@ -80,6 +80,27 @@ class Metrics(unittest.TestCase):
                 )
                 self.assertEqual(answer.read_text(), "partial")
 
+    def test_measure_the_median_of_task_reductions_without_pooling_calls(self):
+        rows = []
+        for task, pith, rill in (("A", 2, 1), ("B", 10, 7), ("C", 60, 90)):
+            for arm, n in (("pith-train", pith), ("rill", rill)):
+                rows.append(
+                    dict(
+                        task=task,
+                        framework=arm,
+                        round=1,
+                        status="finished",
+                        mechanical=False,
+                        **dict.fromkeys(run.METRICS, n),
+                    )
+                )
+        result = run.paired_effort(rows, ["A", "B", "C"], 1)
+        self.assertAlmostEqual(result["calls"]["median_reduction_percent"], 30.0)
+        with self.assertRaises(ValueError):
+            run.paired_effort(rows[:-1] + [rows[0]], ["A", "B", "C"], 1)
+        rows[-1]["status"] = "timeout"
+        self.assertIsNone(run.paired_effort(rows, ["A", "B", "C"], 1))
+
     def test_timeout_is_counted_and_prevents_a_favorable_median(self):
         base = dict(task="Q7", framework="rill", status="finished", mechanical=True)
         rows = [base | dict.fromkeys(run.METRICS, n) for n in (9, 1, 4)]
