@@ -1,4 +1,4 @@
-"""Compare trusted and edited Rill executables on CPU, from raw gradients to four updates."""
+"""Compare two Rill CPU builds on tiny DeepSeek and verify exact candidate restarts."""
 
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 from bench_linker import ROOT, slots
-from check_pipeline import attempt, read
+from check_pipeline import attempt, check_restart, read
 
 sys.path.insert(0, str(ROOT / "tools"))
 import diagnose  # noqa: E402
@@ -97,6 +97,7 @@ def compare(args, work, precision, length, mode):
     cfg["compute"] = precision
     cfg["model"]["length"] = length
     recipe["trial"].update(seeds=[args.seed], data_seed=args.seed + 3)
+    report = {}
     if mode == "sample":
         reference = diagnose.sample(args.baseline, args.pjrt_dir, recipe)
         if error := diagnose.compare(reference, reference):
@@ -119,12 +120,17 @@ def compare(args, work, precision, length, mode):
         reference = training_state(
             args, args.baseline, recipe, work / "reference", stages
         )
-        rows = training_state(args, args.candidate, recipe, work / "candidate", stages)
+        candidate = work / "candidate"
+        rows = training_state(args, args.candidate, recipe, candidate, stages)
+        report["restart"] = check_restart(
+            args, stages, recipe, candidate, binary=args.candidate
+        )
         difference = state_difference
     return dict(
         observations=len(rows),
         exact_difference=difference(rows, reference),
         tolerance_difference=difference(rows, reference, atol=ATOL, rtol=RTOL),
+        **report,
     )
 
 

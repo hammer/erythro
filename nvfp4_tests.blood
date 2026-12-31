@@ -1,0 +1,19 @@
+namespace erythro
+
+test "NVFP4 midpoints choose an even code and preserve the sign of zero" {
+    assert e2_code(0.25) == 0 && e2_code(-0.25) == 8
+    assert e2_code(0.75) == 2 && e2_code(1.25) == 2
+    assert e2_code(1.75) == 4 && e2_code(2.5) == 4
+    assert e2_code(3.5) == 6 && e2_code(-5.0) == 14
+    assert e2_code(-7.0) == 15
+    for code in 0u8..16 { assert e2_code(e2_value(code)) == code }
+}
+
+test "E4M3 halfwords cross the rounding threshold only on carry" {
+    assert e4_code(1.0625, .Some(32767)) == 56
+    assert e4_code(1.0625, .Some(32768)) == 57
+    assert e4_code(1.0625, .None) == 56 && e4_code(1.1875, .None) == 58
+    assert e4_code(1.0 / 1024.0, .Some(32768)) == 1
+    assert e4_code(448.0, .Some(65535)) == 126
+    for code in 0u8..127 { assert e4_code(e4_value(code), .Some(65535)) == code }
+}

@@ -1,0 +1,274 @@
+namespace erythro
+
+// Scalar witness for one expert. Matrices use the expert bank's [out,in]
+// storage order. All draws are supplied in physical order before padding.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProjectionInput {
+    rows: u64
+    width: u64
+    hidden: u64
+    x: Vec<f32>
+    w: Vec<f32>
+    dy: Vec<f32>
+    x_outer: Vec<f32>
+    w_outer: Vec<f32>
+    x_draw: Vec<u16>
+    w_draw: Vec<u16>
+    dy_dx_draw: Vec<u16>
+    dy_dw_draw: Vec<u16>
+    unit: bool = false
+    recompute: bool = false
+}
+
+@derive(std.Json)
+priv struct Encoded {
+    codes: Vec<u8>
+    scales: Vec<u8>
+    decoded: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct ProjectionResult {
+    x4: Encoded
+    w4: Encoded
+    x8: Encoded
+    w8: Encoded
+    dy_dx: Encoded
+    dy_dw: Encoded
+    y: Vec<f32>
+    dx: Vec<f32>
+    dw: Vec<f32>
+}
+
+priv fn magnitude(x: f32) -> f32 {
+    std.f32.copysign(x, 1.0)
+}
+
+priv fn power_of_two(exp: u32) -> f32 {
+    std.f32.from_bits(exp << 23)
+}
+
+priv fn e4_value(code: u8) -> f32 {
+    let exponent = (code / 8).to_u32()
+    let significand = (code % 8).to_f32()
+    if exponent == 0 { return significand / 512.0 }
+    (8.0 + significand) * power_of_two(exponent + 117)
+}
+
+// Search the positive codebook. A missing draw selects round-to-nearest-even
+// for the NVFP4 scale; a supplied halfword selects stochastic MXFP8 rounding.
+priv fn e4_code(a: f32, draw: Option<u16>) -> u8 {
+    if a >= 448.0 { return 126 }
+    let lo: u8 = 0
+    let hi: u8 = 126
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if e4_value(mid) <= a { lo = mid } else { hi = mid }
+    }
+    let fraction = (a - e4_value(lo)) / (e4_value(hi) - e4_value(lo))
+    let up = match draw {
+        .None => fraction > 0.5 || (fraction == 0.5 && hi % 2 == 0)
+        .Some(word) => fraction * 65536.0 >= 65536.0 - word.to_f32()
+    }
+    if up { hi } else { lo }
+}
+
+priv fn e2_value(code: u8) -> f32 {
+    let value: f32 = match code % 8 {
+        0 => 0.0, 1 => 0.5, 2 => 1.0, 3 => 1.5, 4 => 2.0, 5 => 3.0, 6 => 4.0, _ => 6.0
+    }
+    if code >= 8 { -value } else { value }
+}
+
+priv fn e2_code(x: f32) -> u8 {
+    let a = magnitude(x)
+    let code: u8 = 0
+    while code < 7 {
+        let mid = 0.5 * (e2_value(code) + e2_value(code + 1))
+        if a < mid || (a == mid && code % 2 == 0) { break }
+        code += 1
+    }
+    code + ((x.to_bits() >> 31).to_u8() * 8)
+}
+
+priv fn block_peak(values: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for v in values { peak = std.f32.max(peak, magnitude(v)) }
+    peak
+}
+
+priv fn nv_code(v: f32, scale: f32) -> u8 {
+    if scale == 0.0 { return 0 }
+    let inverse = 1.0 / scale
+    // A tiny positive scale can overflow its reciprocal even for zero lanes.
+    if !std.f32.is_finite(inverse) { return e2_code(v / scale) }
+    e2_code(v * inverse)
+}
+
+priv fn nv_error(values: [f32], scale: f32) -> f32 {
+    let sum: f32 = 0.0
+    for v in values {
+        let q = nv_code(v, scale)
+        let residual = v - e2_value(q) * scale
+        sum += residual * residual
+    }
+    sum
+}
+
+priv fn nv_scale(values: [f32], outer: f32) -> u8 {
+    let peak = block_peak(values) / outer
+    let six = e4_code(peak / 6.0, .None)
+    let four = e4_code(peak / 4.0, .None)
+    let err4 = nv_error(values, e4_value(four) * outer)
+    let err6 = nv_error(values, e4_value(six) * outer)
+    if err4 < err6 { four } else { six }
+}
+
+priv fn encode_nv(values: Vec<f32>, width: u64, outer: Vec<f32>, unit: bool) -> Encoded {
+    let codes = Vec.with_capacity<u8>(values.len())
+    let scales: Vec<u8> = []
+    let decoded = Vec.with_capacity<f32>(values.len())
+    for row in 0..outer.len() {
+        let end = (row + 1) * width
+        let start = row * width
+        while start < end {
+            let stop = std.num.min(end, start + 16)
+            let group = values[start..stop]
+            let byte = if unit { 56u8 } else { nv_scale(group, outer[row]) }
+            scales.push(byte)
+            let scale = e4_value(byte) * outer[row]
+            for v in group {
+                let code = nv_code(v, scale)
+                codes.push(code)
+                decoded.push(e2_value(code) * scale)
+            }
+            start = stop
+        }
+    }
+    Encoded { codes, scales, decoded }
+}
+
+priv fn mx_scale(peak: f32) -> u8 {
+    if peak == 0.0 { return 127 }
+    let exp = 127u8
+    while exp > 1 && peak <= 448.0 * power_of_two((exp - 1).to_u32()) { exp -= 1 }
+    while exp < 254 && peak > 448.0 * power_of_two(exp.to_u32()) { exp += 1 }
+    exp
+}
+
+priv fn transpose(values: Vec<f32>, rows: u64, width: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(values.len())
+    for j in 0..width {
+        for i in 0..rows { out.push(values[i * width + j]) }
+    }
+    out
+}
+
+// Each call starts a new expert. Missing lanes contribute zero to amax
+// and consume no random draws. Return all values in their original order.
+priv fn encode_mx(values: Vec<f32>, rows: u64, width: u64, columns: bool, draws: Vec<u16>, unit: bool) -> Encoded {
+    let codes = Vec.filled<u8>(values.len(), 0)
+    let scales: Vec<u8> = []
+    let decoded = Vec.filled<f32>(values.len(), 0.0)
+    let major = if columns { width } else { rows }
+    let minor = if columns { rows } else { width }
+    for i in 0..major {
+        let start: u64 = 0
+        while start < minor {
+            let stop = std.num.min(minor, start + 32)
+            let peak: f32 = 0.0
+            for j in start..stop {
+                let pos = if columns { j * width + i } else { i * width + j }
+                peak = std.f32.max(peak, magnitude(values[pos]))
+            }
+            let exp = if unit { 127u8 } else { mx_scale(peak) }
+            scales.push(exp)
+            let scale = power_of_two(exp.to_u32())
+            for j in start..stop {
+                let pos = if columns { j * width + i } else { i * width + j }
+                let v = values[pos]
+                let code = e4_code(magnitude(v) / scale, .Some(draws[pos]))
+                codes[pos] = code | ((v.to_bits() >> 31).to_u8() * 128)
+                decoded[pos] = std.f32.copysign(e4_value(code) * scale, v)
+            }
+            start = stop
+        }
+    }
+    Encoded { codes, scales, decoded }
+}
+
+priv fn row_products(a: Vec<f32>, b: Vec<f32>, rows: u64, cols: u64, k: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(rows * cols)
+    for i in 0..rows {
+        for j in 0..cols {
+            let sum: f32 = 0.0
+            for t in 0..k { sum += a[i * k + t] * b[j * k + t] }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+priv fn saved_values(packet: Encoded, outer: Vec<f32>, width: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(packet.codes.len())
+    for i in 0..packet.codes.len() {
+        let row = i / width
+        let block = row * ((width + 15) / 16) + (i % width) / 16
+        out.push(e2_value(packet.codes[i]) * (e4_value(packet.scales[block]) * outer[row]))
+    }
+    out
+}
+
+priv fn require_finite(values: Vec<f32>) fails { Usage } {
+    for v in values { if !std.f32.is_finite(v) { fail .InvalidTraining } }
+}
+
+priv fn projection_reference(q: ProjectionInput) -> ProjectionResult fails { Usage } {
+    let m = q.rows
+    let k = q.width
+    let n = q.hidden
+    if k == 0 || n == 0 || k > 65536 || n > 65536 || m > 65536 ||
+       q.x.len() != m * k || q.w.len() != n * k || q.dy.len() != m * n ||
+       q.x_outer.len() != m || q.w_outer.len() != n ||
+       q.x_draw.len() != m * k || q.w_draw.len() != n * k ||
+       q.dy_dx_draw.len() != m * n || q.dy_dw_draw.len() != m * n { fail .InvalidTraining }
+    require_finite(q.x)?
+    require_finite(q.w)?
+    require_finite(q.dy)?
+    require_finite(q.x_outer)?
+    require_finite(q.w_outer)?
+    for s in q.x_outer { if !(s > 0.0) || (q.unit && s != 1.0) { fail .InvalidTraining } }
+    for s in q.w_outer { if !(s > 0.0) || (q.unit && s != 1.0) { fail .InvalidTraining } }
+
+    let x4 = encode_nv(q.x, k, q.x_outer, q.unit)
+    let w4 = encode_nv(q.w, k, q.w_outer, q.unit)
+    require_finite(x4.decoded)?
+    require_finite(w4.decoded)?
+    let y = row_products(x4.decoded, w4.decoded, m, n, k)
+    let x = if q.recompute { encode_nv(q.x, k, q.x_outer, q.unit).decoded } else { saved_values(x4, q.x_outer, k) }
+    let w = if q.recompute { encode_nv(q.w, k, q.w_outer, q.unit).decoded } else { saved_values(w4, q.w_outer, k) }
+    // MX rounding can erase a disagreement, including the sign of zero.
+    for i in 0..x.len() { assert x[i].to_bits() == x4.decoded[i].to_bits() }
+    for i in 0..w.len() { assert w[i].to_bits() == w4.decoded[i].to_bits() }
+    let x8 = encode_mx(x, m, k, true, q.x_draw, q.unit)
+    let w8 = encode_mx(w, n, k, true, q.w_draw, q.unit)
+    let dy_dx = encode_mx(q.dy, m, n, false, q.dy_dx_draw, q.unit)
+    let dy_dw = encode_mx(q.dy, m, n, true, q.dy_dw_draw, q.unit)
+    let dx = row_products(dy_dx.decoded, transpose(w8.decoded, n, k), m, k, n)
+    let dw = row_products(transpose(dy_dw.decoded, m, n), transpose(x8.decoded, m, k), n, k, m)
+    require_finite(x8.decoded)?
+    require_finite(w8.decoded)?
+    require_finite(dy_dx.decoded)?
+    require_finite(dy_dw.decoded)?
+    require_finite(y)?
+    require_finite(dx)?
+    require_finite(dw)?
+    ProjectionResult { x4, w4, x8, w8, dy_dx, dy_dw, y, dx, dw }
+}
+
+priv fn nv_reference_main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Usage } {
+    let payload = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
+    let request = std.json.decode<ProjectionInput>(payload)?
+    std.sys.Stdio.write_out(std.json.encode(projection_reference(request)?))?
+}

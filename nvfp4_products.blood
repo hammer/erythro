@@ -1,0 +1,67 @@
+namespace erythro
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Replay {
+    rows: u64
+    width: u64
+    hidden: u64
+    experts: u64
+    linked: bool
+    capture: bool
+}
+
+// Keep each contraction's rounded inputs explicit. The two VJPs have
+// different incoming cotangents because dY is blocked on different axes.
+priv fn project_rows(c: ExpertProbe, x: Tensor, w: Tensor, ids: Tensor) -> Tensor needs { Trace } {
+    if !c.linked { return grouped_dot(x, w, ids) }
+    let op = LinkedCall { target: "expert_expand", backward: "expert_expand_vjp" }
+    op.apply([x, w, ids], [c.tokens, c.hidden], .F32)
+}
+
+priv fn replay_products(c: ExpertProbe, capture: bool) -> Program needs { Trace } {
+    let ids = input("ids", [c.tokens], .I32)
+    let order = ids.argsort()
+    let inverse = order.argsort()
+    let sorted = ids.reshape([c.tokens, 1]).rows(order).reshape([c.tokens])
+    let x4 = input("x4", [c.tokens, c.width], .F32).rows(order)
+    let w4 = input("w4", [c.experts, c.hidden, c.width], .F32)
+    let x8 = input("x8", x4.shape(), .F32).rows(order)
+    let w8 = input("w8", w4.shape(), .F32)
+    let y = project_rows(c, x4, w4, sorted)
+    let surrogate = project_rows(c, x8, w8, sorted)
+    let dy_dx = input("dy_dx", y.shape(), .F32).rows(order)
+    let dy_dw = input("dy_dw", y.shape(), .F32).rows(order)
+    let dx = vjp(surrogate, dy_dx, [x8, w8])[0]
+    let dw = vjp(surrogate, dy_dw, [x8, w8])[1]
+    let outputs: Vec<Output> = [y.rows(inverse).named("y"), dx.rows(inverse).named("dx"), dw.named("dw")]
+    if capture {
+        outputs.push(order.named("assignment"))
+        outputs.push(sorted.named("expert"))
+        // A counter addresses a 16-lane tile in the physical, sorted rows.
+        // Report it by original assignment so a hidden permutation is visible.
+        let blocks = (c.width + 15) / 16
+        let tiles = iota([c.tokens * blocks], 0).reshape([c.tokens, blocks])
+        outputs.push(tiles.rows(inverse).named("counter"))
+        outputs.push(x4.named("saved_x"))
+        outputs.push(x8.named("backward_x"))
+    }
+    freeze(outputs)
+}
+
+priv fn replay_main(q: Replay) needs { std.sys.Stdio } fails { std.sys.IoError, Usage } {
+    if q.rows == 0 || q.width == 0 || q.hidden == 0 || q.experts == 0 { fail .InvalidTraining }
+    let c = ExpertProbe { tokens: q.rows, k: 1, width: q.width, hidden: q.hidden, experts: q.experts, linked: q.linked }
+    let graph = provide { Trace.Local } { replay_products(c, q.capture).lower() }
+    if q.linked {
+        let modules = provide { Trace.Local } { expert_modules(c, "expert_expand", c.width, c.hidden) }
+        graph = match link_artifact(graph, modules) {
+            .Ok(a) => a
+            .Err(reason) => {
+                std.sys.Stdio.eprintln(reason)
+                fail Usage.InvalidTraining
+            }
+        }
+    }
+    std.sys.Stdio.write_out(std.json.encode(graph))?
+}

@@ -64,6 +64,51 @@ def read(path, stages):
     return state
 
 
+def check_restart(args, stages, recipe, path, *, binary=RUN, shard_head=False):
+    """Resume after update two and require the uninterrupted checkpoint bytes."""
+    run = partial(
+        attempt,
+        args,
+        stages,
+        2 if stages else 1,
+        binary=binary,
+        shard_head=shard_head,
+    )
+    early = path.with_name(path.name + "-early")
+    resumed = path.with_name(path.name + "-resumed")
+    run(recipe | dict(checkpoint=str(early), stop_after=2))
+    restart = recipe | dict(resume=str(early), checkpoint=str(resumed))
+    (seed,) = recipe["trial"]["seeds"]
+    run(restart | dict(trial=dict(recipe["trial"], seeds=[seed ^ 1])), reject=True)
+    rejected = ["changed_seed"]
+    if shard_head:
+        # The graph fingerprint covers the stage placement on restart.
+        attempt(args, stages, 2, restart, binary=binary, reject=True)
+        rejected.append("changed_head_placement")
+    if stages > 1:
+        # Simulate a partial save with a valid older file for the last stage.
+        first = path.with_name(path.name + "-first")
+        run(recipe | dict(checkpoint=str(first), stop_after=1))
+        stale = early / f"stage-{stages - 1}"
+        original = stale.read_bytes()
+        stale.write_bytes((first / stale.name).read_bytes())
+        try:
+            run(restart, reject=True)
+        finally:
+            stale.write_bytes(original)
+        rejected.append("stale_stage")
+    result = run(restart)
+    steps = result["steps"] if stages else result["runs"][0]["steps"]
+    indices = [step["step"] for step in steps]
+    if indices != [3, 4] or any("profile" in step for step in steps):
+        raise ValueError(f"unexpected resumed steps {indices}")
+    parts = [Path(f"stage-{i}") for i in range(stages)] or [Path(".")]
+    for part in parts:
+        if (resumed / part).read_bytes() != (path / part).read_bytes():
+            raise ValueError(f"restart changed checkpoint {path / part}")
+    return dict(steps=indices, checkpoint="byte_identical", rejected=rejected)
+
+
 def check(args, root):
     recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
     cfg = recipe["training"]
@@ -116,30 +161,7 @@ def check(args, root):
             np.testing.assert_allclose(
                 state[name], ref[name], rtol=2e-5, atol=2e-6, err_msg=name
             )
-        early, resumed = root / "early", root / "resumed"
-        pipeline(stages, 2, recipe | dict(checkpoint=str(early), stop_after=2))
-        run = recipe | dict(resume=str(early), checkpoint=str(resumed))
-        broken = dict(run, trial=dict(recipe["trial"], seeds=[99]))
-        pipeline(stages, 2, broken, reject=True)
-        if args.shard_head:
-            # The graph fingerprint covers the stage placement on restart.
-            attempt(args, stages, 2, run, reject=True)
-        if stages > 1:
-            # A crash partway through a save can leave individually valid stages
-            # at different, individually resumable steps. Keep the older one last.
-            first = root / "first"
-            pipeline(stages, 2, recipe | dict(checkpoint=str(first), stop_after=1))
-            stale = early / f"stage-{stages - 1}"
-            original = stale.read_bytes()
-            stale.write_bytes((first / stale.name).read_bytes())
-            pipeline(stages, 2, run, reject=True)
-            stale.write_bytes(original)
-        continued = pipeline(stages, 2, run)
-        assert [step["step"] for step in continued["steps"]] == [3, 4]
-        assert all("profile" not in step for step in continued["steps"])
-        for i in range(stages):
-            part = f"stage-{i}"
-            assert (resumed / part).read_bytes() == (path / part).read_bytes()
+        check_restart(args, stages, recipe, path, shard_head=args.shard_head)
         print(
             json.dumps(
                 dict(

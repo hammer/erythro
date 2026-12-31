@@ -172,7 +172,7 @@ The [driver](check_regression.py) runs tiny DeepSeek with FP32 and BF16 activati
 - `train` runs four layers for four optimizer updates on one CPU device.
 - `pipeline` partitions the same training job across four stages with two expert owners each. The even and odd token counts exercise different communication paths.
 
-Both training paths compare per-step losses and gradient norms, final held-out loss and every named checkpoint slot with the corresponding path in the trusted build. Comparing each path to its own reference catches changes common to both. Use [pipeline validation](PIPELINE.md) separately for agreement between paths and restart checks.
+Both training paths compare per-step losses and gradient norms, final held-out loss and every named checkpoint slot with the corresponding path in the trusted build. Comparing each path to its own reference catches changes common to both. The candidate also resumes from update two on the same layout. Both paths must reproduce the uninterrupted checkpoint bytes and reject a changed seed. The four-stage run must also reject an older checkpoint for the last stage. Use [pipeline validation](PIPELINE.md) separately for agreement between paths.
 
 Each JSON line identifies a case and the first exact and out-of-tolerance differences. For floating-point values the default criterion is `math.isclose` with absolute tolerance `2e-6` and relative tolerance `2e-5`. Add `--require-exact` to fail on any numerical change. Rerun with `--seed 31` for a different initialization and token stream. Exit statuses are 0 for a pass, 1 for a difference under the selected criterion and 2 for a failed check. The CPU checks use synthetic inputs and built-in kernels. Validate accelerator kernels on the intended devices.
 

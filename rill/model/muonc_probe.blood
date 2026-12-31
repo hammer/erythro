@@ -1,0 +1,89 @@
+namespace erythro
+
+/// A single S7N warmup update with Grug's [expert, input, output] layout.
+/// The matrix and Adam schedules use different FP32 evaluation orders.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MuonCProbe {
+    lr: f32
+    adam_lr: f32
+    warmup: u64
+    b1: f64
+    b2: f64
+    eps: f32
+    momentum: f32
+    muon_eps: f32
+    matrix_decay: f32
+    floor_frac: f32
+    head_decay: f32
+    router_decay: f32
+}
+
+pub fn MuonCProbe.compile(p: MuonCProbe) -> Artifact needs { Trace } {
+    assert p.warmup > 0 && p.lr > 0.0 && p.adam_lr > 0.0
+    let step = input("step", [], .F32)
+    let count = step.shift(1.0)
+    let warmup = scalar(p.warmup.to_f32())
+    // Grug branches at the end of warmup. Keep the select so XLA rounds
+    // the warmup LR before using it in head_lr and the matrix decay.
+    let lr = step.lt(warmup).choose(step.scale(p.lr).div(warmup), scalar(p.lr))
+    let adam_lr = scalar(1.0).sub(step.div(warmup)).scale(-p.adam_lr).shift(p.adam_lr)
+    let head_lr = lr.mul(lr).div(scalar(p.lr))
+    let decay = lr.scale(1.0 - p.floor_frac).div(scalar(p.lr)).shift(p.floor_frac).scale(p.matrix_decay)
+    let out: Vec<Output> = [count.named("step"), lr.named("matrix_lr"), lr.named("learning_rate"), adam_lr.named("adam_lr")]
+
+    let bank: Vec<u64> = [4u64, 8, 12]
+    let w = input("experts", bank, .F32)
+    let g = input("grad/experts", bank, .F32)
+    let buffer = input("mu/experts", bank, .F32).scale(p.momentum).add(g)
+    let h = Hyperball { adam_lr: p.adam_lr, momentum: p.momentum, muon_eps: p.muon_eps }
+    let direction = muon_direction(g.t(), buffer.t(), h).t()
+    let update = direction.add(w.mul(decay.expand(bank, []))).mul(lr.neg().expand(bank, []))
+    out.push(w.add(update).named("experts"))
+    out.push(buffer.named("mu/experts"))
+
+    let a = Adam { b1: p.b1, b2: p.b2, eps: p.eps }
+    let first = scalar(1.0).sub(scalar(a.b1.to_f32()).pow(count))
+    let second = scalar(1.0).sub(scalar(a.b2.to_f32()).pow(count))
+    for name in ["output_proj", "layer.mlp.router"] {
+        let shape: Vec<u64> = if name == "output_proj" { [8u64, 16] } else { [8u64, 4] }
+        let param = input(name, shape, .F32)
+        let grad = input("grad/$name", shape, .F32)
+        let d = adam_direction(a, name, grad, first, second)
+        // Keep Grug's scalar reciprocals. A broadcast divide allows XLA
+        // to move the first bias correction into Adam's denominator.
+        let numerator = d.first.mul(scalar(1.0).div(first).expand(shape, []))
+        let denominator = d.second.mul(scalar(1.0).div(second).expand(shape, [])).sqrt().shift(a.eps)
+        let adam = numerator.div(denominator)
+        out.push(d.first.named("mu/$name"))
+        out.push(d.second.named("nu/$name"))
+        let delta = if name == "output_proj" {
+            let radius = input("radius", [1, 1], .F32)
+            let rate = radius.mul(head_lr.neg().expand([1, 1], [])).expand(shape, [0, 1])
+            let unit = adam.div(safe_norm(adam))
+            let shrink = head_lr.mul(head_lr).scale(p.head_decay)
+            unit.mul(rate).sub(param.mul(shrink.expand(shape, [])))
+        } else {
+            let shrink = adam_lr.scale(p.router_decay).div(scalar(p.adam_lr))
+            adam.add(param.mul(shrink.expand(shape, []))).mul(adam_lr.neg().expand(shape, []))
+        }
+        out.push(param.add(delta).named(name))
+    }
+    let program = freeze(out)
+    let (inputs, outputs) = program.ports()
+    program.partition(Mesh {
+        axes: [Axis { name: "expert", size: 2 }]
+        inputs: muonc_layout(inputs)
+        outputs: muonc_layout(outputs)
+    })
+}
+
+priv fn muonc_layout(ports: Vec<Port>) -> Map<str, Vec<str>> {
+    let layout: Map<str, Vec<str>> = Map.new()
+    for port in ports {
+        let axes: Vec<str> = ["" for _ in port.shape]
+        if port.name is "experts" | "grad/experts" | "mu/experts" { axes[0] = "expert" }
+        layout.insert(port.name.clone(), axes)
+    }
+    layout
+}

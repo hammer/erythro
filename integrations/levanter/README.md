@@ -13,6 +13,7 @@ Run commands from the **repository root**. Python entry points, dependency files
 | What matched the original Levanter workloads? | [Results](RESULTS.md) and [reproduction](REPRODUCE.md) | Pinned Marin checkout and dependencies |
 | Does an architecture edit transfer to Grug? | [Architecture search](SEARCH.md), [Belay](BELAY.md) and [variants](VARIANTS.md) | Grug, data and hardware specified in each guide |
 | How do the distributed kernels behave? | [Expert parallelism](EXPERTS.md) and [MXFP8](MXFP8.md) | Per-test reference environments |
+| Do expert gradients use the saved NVFP4 operands? | [Mixed-precision replay](NVFP4.md) | NumPy for scalar checks, optional Grug and Blackwell GPU checks |
 | Can an agent make the same edit in both systems? | [Paired edit tasks](AGENTBENCH.md) | JAX environment and a separate workspace for each edit |
 
 The comparison harness can submit a Blood graph through [JAX](host.py) or use the [MLIR linker](linker.py) to insert kernels compiled with JAX. The native Erythro and Rill entry points go directly to [PJRT](../../PJRT.md). Their release binaries do not import this directory.
