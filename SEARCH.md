@@ -55,6 +55,25 @@ Add `--extra-init-seed 17 --extra-init-seed 37 --extra-init-seed 59 --extra-init
 
 Run `.venv/bin/python rankings.py --by-initialization jax.log erythro.log`. The top-level comparison uses each candidate’s mean loss. The per-initialization comparisons keep matched trials together. The first trial pays for compilation. The later times describe additional initializations of an unchanged architecture. Use separate processes to estimate variation at a fixed seed.
 
+## Hand a trained state back to Grug
+
+Use [AdamSegment](segment.py) when an experiment needs to resume a dense AdamW run in the pinned Grug trainer. Create it with the matching compiled Blood executable, Belay options and native state. Give it a nonempty list of resident Grug batches. It returns a new Grug state with the same tree and shardings, plus the last loss, learning rate and gradient norm. Treat incoming buffers as donated. Keep the recipe, optimizer and mesh fixed across the switch. This path assumes the pinned AdamW counter layout and static query scaling.
+
+```python
+from segment import AdamSegment
+
+advance = AdamSegment(step, options, state)
+state, metrics = advance(state, batches)
+```
+
+[The runnable example](check_segment.py) compares eight native updates against three Grug updates, three Erythro updates and two more Grug updates. It checks parameters, both moments, schedule state and counters before and after resuming. It exercises both unrolled and scanned FP32 decoders.
+
+```sh
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_segment.py
+```
+
+Resuming preserves the trajectory that Erythro actually followed. To measure whether Grug would have chosen the same design, train a separate Grug control from the original initialization.
+
 ## Read the comparison
 
 - The clock starts before constructing a candidate. It includes initialization, compilation, placement of state, all training updates, conversion back to Grug and validation. It ends at the host loss. Imports, the Blood build, tokenization, shared batch staging and the input fingerprint are outside it. Charge for those separately when comparing source edits. Keep candidate order fixed to charge first-use setup to the same design.

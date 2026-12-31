@@ -16,6 +16,7 @@ from tokenizers import ByteLevelBPETokenizer
 
 import belay
 from host import Runtime
+from segment import ResidentStep, state_projection
 
 
 def documents(directory):
@@ -67,27 +68,6 @@ def batches(options, mesh, source, validation_batches):
         validation_batches, options.batch, options.length
     )
     return [belay.batch_on_mesh(belay.example(row, 0), mesh) for row in [*rows, *test]]
-
-
-def state_projection(params, scan):
-    """Invert the dense parameter permutation by transposing its linear map."""
-
-    def project(model):
-        return belay.named(model, scan)
-
-    names = tuple(jax.eval_shape(project, params))
-
-    def inverse(model, values):
-        cotangent = jax.tree.map(
-            lambda x, ref: jax.sharding.reshard(x, jax.typeof(ref).sharding),
-            values,
-            project(model),
-        )
-        return jax.linear_transpose(project, model)(cotangent)[0]
-
-    return names, jax.jit(
-        inverse, out_shardings=jax.tree.map(lambda x: x.sharding, params)
-    )
 
 
 def run_candidate(
@@ -186,6 +166,7 @@ def run_candidate(
 
     if engine == "erythro":
         scan = options.scan_layers
+        resident = ResidentStep(step, options.microbatches)
         names, restore = state_projection(state.params, scan)
         project = jax.jit(lambda s: belay.named_state(s, scan))
         memory = belay.footprint(step.compiled.get_compiled_memory_stats())
@@ -205,27 +186,14 @@ def run_candidate(
             # The mapping only aliases initial buffers that are not needed after donation.
             params = state.params
             weights = project(state)
-            slots = {p.name: i for i, p in enumerate(step.inputs)}
-            updates = [
-                (slots[p.name], i)
-                for i, p in enumerate(step.outputs)
-                if p.name in weights
-            ]
-            args = step.place(weights | belay.batch_inputs(first, options.microbatches))
+            args = resident.place(weights, first)
             jax.block_until_ready(args)
             prepared = perf_counter()
-            for batch in data[: options.steps]:
-                for index, buf in belay.place_batch(
-                    batch, options.microbatches, slots, step
-                ):
-                    args[index] = buf
-                result = step.execute(args)
-                for slot, index in updates:
-                    args[slot] = result[index]
+            result = resident.run(args, data[: options.steps])
             jax.block_until_ready(result)
             trained = perf_counter()
             # Shape-only primal avoids retaining a donated buffer during transposition.
-            model = restore(params, {name: args[slots[name]] for name in names})
+            model = restore(params, {name: result[name] for name in names})
         jax.block_until_ready(model)
         converted = perf_counter()
 
