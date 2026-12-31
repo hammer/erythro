@@ -87,10 +87,11 @@ def examples(config, steps, seed, files=()):
             raise ValueError(
                 f"need {steps * b * n} training and {b * n} held-out bytes"
             )
+        held = {row.tobytes() for row in test.reshape(b, n)}
         if files[0].samefile(files[1]) or any(
-            np.array_equal(row, test) for row in train.reshape(steps, -1)
+            row.tobytes() in held for row in train.reshape(-1, n)
         ):
-            raise ValueError("choose distinct training and held-out samples")
+            raise ValueError("choose distinct training and held-out rows")
         train = train.reshape(steps, b, n)
         test = test.reshape(b, n)
     else:

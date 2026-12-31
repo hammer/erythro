@@ -18,6 +18,8 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
     if c.microbatches == 0 || c.model.batch % c.microbatches != 0 {
         return .Some("microbatches must be a positive divisor of model.batch (${c.model.batch})")
     }
+    if c.microbatches > 2147483647 { return .Some("microbatches must fit an i32 loop counter") }
+    if c.scan_layers && c.model.layers > 2147483647 { return .Some("model.layers must fit an i32 scan counter") }
     if c.scan_layers && c.remat_layers { return .Some("choose one of scan_layers and remat_layers") }
     if c.scan_layers && c.model.variants.sliding_window > 0 {
         return .Some("model.variants.sliding_window requires unrolled layers. Disable scan_layers")
@@ -42,6 +44,12 @@ priv fn Llama.validation_error(m: Llama) -> Option<str> {
         return .Some("model.kv_heads must be a positive divisor of model.heads (${m.heads})")
     }
     let v = m.variants
+    if v.sliding_window == 0 && (v.local_kv_heads != 0 || v.global_every != 1) {
+        return .Some("model.variants.local_kv_heads and global_every require sliding_window")
+    }
+    if v.qk_norm && (v.mla_q_norm || v.mla_k_norm) {
+        return .Some("disable model.variants.qk_norm before selecting mla_q_norm or mla_k_norm")
+    }
     if v.sliding_window > 0 {
         if v.global_every < 2 { return .Some("model.variants.global_every must be at least 2 with sliding_window") }
         if v.local_kv_heads > 0 && m.kv_heads % v.local_kv_heads != 0 {

@@ -62,3 +62,10 @@ test "a misspelled training edit does not silently select the baseline" {
     let cfg = std.json.decode<Training>(r#"{"scan_layers":true}"#)?
     assert cfg.scan_layers && cfg.validation_error() is .None
 }
+
+test "inactive options and overflowing loop counters cannot masquerade as experiments" {
+    expect_error(Training { model: Llama { variants: Variants { local_kv_heads: 1 } } }, "sliding_window")
+    expect_error(Training { model: Llama { variants: Variants { mla_q_norm: true } } }, "qk_norm")
+    expect_error(Training { model: Llama { layers: 2147483648 }, scan_layers: true }, "model.layers")
+    expect_error(Training { model: Llama { batch: 2147483648 }, microbatches: 2147483648 }, "microbatches")
+}

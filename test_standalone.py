@@ -59,7 +59,7 @@ class StandaloneTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             left, right = Path(tmp) / "src", Path(tmp) / "test"
             left.write_bytes(bytes(range(64)))
-            right.write_bytes(bytes(range(16, 32)))
+            right.write_bytes(bytes(range(8, 24)))
             with self.assertRaisesRegex(ValueError, "distinct"):
                 examples(cfg, 4, 0, (left, right))
             right.write_bytes(bytes(range(64, 80)))
