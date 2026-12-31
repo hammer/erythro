@@ -46,7 +46,7 @@ class Combine(torch.autograd.Function):
         return dispatch(dy)
 
 
-def step(feed, rank, dtype):
+def step(feed, rank, dtype, exchange):
     """Gather tokens once, evaluate owned experts, then return slots to their tokens."""
     x = feed["x"]
     k = feed["ids"].shape[1]
@@ -67,8 +67,14 @@ def step(feed, rank, dtype):
     partial = rows.new_zeros((len(ids), x.shape[1]))
     partial.index_copy_(0, order, values)
     scales = feed["scales"]
-    local_slots = Combine.apply(partial).reshape(*scales.shape, -1)
-    y = (local_slots.float() * scales.unsqueeze(-1)).sum(1).to(dtype)
+    if exchange == "tokens":
+        factors = Dispatch.apply(scales)
+        arranged = partial.reshape(*factors.shape, -1).float()
+        weighted = (arranged * factors.unsqueeze(-1)).sum(1)
+        y = Combine.apply(weighted).to(dtype)
+    else:
+        local_slots = Combine.apply(partial).reshape(*scales.shape, -1)
+        y = (local_slots.float() * scales.unsqueeze(-1)).sum(1).to(dtype)
     dx, ds, *dw = torch.autograd.grad(
         y, (x, scales, *banks), feed["cot"].to(dtype), allow_unused=not len(order)
     )
@@ -136,7 +142,7 @@ def benchmark(args, device):
         if args.cuda:
             torch.cuda.synchronize()
         start = perf_counter_ns()
-        result = step(feed, rank, dtype)
+        result = step(feed, rank, dtype, args.exchange)
         if args.cuda:
             torch.cuda.synchronize()
         times.append(perf_counter_ns() - start)
@@ -167,6 +173,7 @@ def benchmark(args, device):
                     torch_version=torch.__version__,
                     load=args.load,
                     synthetic=args.synthetic,
+                    exchange=args.exchange,
                     cuda=args.cuda,
                     samples_ns=samples,
                     median_ms=statistics.median(samples) / 1e6,
@@ -187,6 +194,12 @@ def main():
     )
     cli.add_argument("--fp32", action="store_true", help="CPU only")
     cli.add_argument("--tokens", type=int, default=2048)
+    cli.add_argument(
+        "--exchange",
+        choices=("slots", "tokens"),
+        default="slots",
+        help="combine expert outputs before (tokens) or after (slots) reduce-scatter",
+    )
     cli.add_argument("--width", type=int)
     cli.add_argument("--hidden", type=int)
     cli.add_argument("--experts", type=int, default=64)
