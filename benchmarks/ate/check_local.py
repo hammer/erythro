@@ -45,9 +45,9 @@ MUTATIONS = {
     ),
     "restore": Mutation(
         "rill/checkpoint.blood",
-        "state.insert(port.name.clone(), p.put_f32(port.shape, values)?)",
+        "state.insert(port.name.clone(), p.stage_f32(train, port, values)?)",
         'if port.name.starts_with("mu/") { values = Vec.filled(n, 0.0) }\n'
-        "        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)",
+        "        state.insert(port.name.clone(), p.stage_f32(train, port, values)?)",
         "restored/mu/model.embed_tokens.weight",
     ),
 }

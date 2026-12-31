@@ -10,6 +10,15 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 
 
+def cache_keys(result, action):
+    prefix = f"PJRT cache {action} "
+    return [
+        line.removeprefix(prefix)
+        for line in result.stderr.splitlines()
+        if line.startswith(prefix)
+    ]
+
+
 def check(plugin):
     settings = json.loads((HERE / "examples/mesh.json").read_text())
     settings["training"]["axes"][0]["size"] = 2
@@ -33,11 +42,12 @@ def check(plugin):
 
         first = trial(checkpoint="sync")
         first.check_returncode()
-        if first.stderr.count("PJRT cache stored") != 2:
+        stored = cache_keys(first, "stored")
+        if len(stored) != 2 or stored[0] == stored[1]:
             raise AssertionError(first.stderr)
         second = trial(checkpoint="lookahead", prefetch=True)
         second.check_returncode()
-        if second.stderr.count("PJRT cache hit") != 2:
+        if cache_keys(second, "hit") != stored:
             raise AssertionError(second.stderr)
         if (work / "sync").read_bytes() != (work / "lookahead").read_bytes():
             raise AssertionError("prefetch and reload changed state")
@@ -51,8 +61,17 @@ def check(plugin):
         settings["training"]["axes"] = []
         single = trial()
         single.check_returncode()
-        if single.stderr.count("PJRT cache stored") != 2:
-            raise AssertionError("a different client topology reused the old entry")
+        # Rill prepares the update first. Only its device group changes.
+        # The unsharded scorer still executes on device zero.
+        update = cache_keys(single, "stored")
+        if (
+            len(update) != 1
+            or update[0] in stored
+            or cache_keys(single, "hit") != [stored[1]]
+        ):
+            raise AssertionError(
+                f"expected a new update and the same scorer: {single.stderr}"
+            )
         for file in cache.glob("*.pjrt"):
             file.write_bytes(file.read_bytes()[:-1])
         broken = trial()
