@@ -4,14 +4,12 @@ import json
 
 import jax
 import jax.numpy as jnp
-from jax._src.interpreters import mlir
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-from jaxlib.mlir import ir
 from levanter.grug.grug_moe import moe_mlp
 from levanter.utils.activation import ActivationFunctionEnum
 
-from host import Runtime, bytecode, emit
-from packed import merge_kernel
+from host import Runtime, emit
+from linker import link_module
 
 
 def expert_step(mesh, implementation, capacity_factor, activation):
@@ -103,9 +101,4 @@ def routed_mlp(
             shard((experts, hidden, expert_width)),
             shard((tokens, expert_width)),
         )
-    with mlir.make_ir_context(), ir.Location.unknown():
-        module = ir.Module.parse(spec["mlir"])
-        merge_kernel(module, "experts", lowered)
-        if not module.operation.verify():
-            raise ValueError("invalid linked expert module")
-        return spec | {"mlir": bytecode(module)}
+    return link_module(spec, {"experts": lowered})

@@ -20,7 +20,7 @@ from levanter.grug.attention import (
 )
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 
-from host import bytecode
+from linker import bind_kernels
 
 
 def attention_functions(backend, window=None):
@@ -37,29 +37,6 @@ def attention_functions(backend, window=None):
         return pullback(cot)
 
     return forward, backward
-
-
-def merge_kernel(module, name, lowered):
-    """Replace a typed declaration. Share only the identical named device mesh."""
-    kernel = ir.Module.parse(bytecode(lowered.compiler_ir("stablehlo")))
-    symbols = ir.SymbolTable(module.operation)
-    declaration = symbols[name]
-    function = ir.SymbolTable(kernel.operation)["main"]
-    if function.attributes["function_type"] != declaration.attributes["function_type"]:
-        raise TypeError(f"Grug signature differs at {name}")
-    declaration.erase()
-    for op in list(kernel.body.operations):
-        if op.operation.name != "sdy.mesh":
-            continue
-        symbol = op.sym_name.value
-        if symbol in symbols:
-            if symbols[symbol].attributes["mesh"] != op.attributes["mesh"]:
-                raise ValueError("incompatible meshes")
-            op.operation.erase()
-        else:
-            module.body.append(op)
-    if mlir.merge_mlir_modules(module, name, kernel) != name:
-        raise ValueError(f"duplicate linked function {name}")
 
 
 @lru_cache(maxsize=4)
@@ -164,8 +141,4 @@ def link_kernels(spec, config, backend, mesh):
                     forward, backward = _attention_pair(backend, size)
                     kernels[name] = forward.lower(q, k, k, seg)
                     kernels[name + "_vjp"] = backward.lower(q, k, k, seg, q)
-        for name, lowered in kernels.items():
-            merge_kernel(module, name, lowered)
-        if not module.operation.verify():
-            raise ValueError("invalid linked module")
-        return spec | {"mlir": bytecode(module)}
+        return bind_kernels(spec, module, kernels)
