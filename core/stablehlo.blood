@@ -1,0 +1,335 @@
+namespace erythro
+
+priv fn spelling(d: DType) -> str {
+    match d {
+        .F32 => "f32"
+        .BF16 => "bf16"
+        .F8E4M3FN => "f8E4M3FN"
+        .E8M0 => "f8E8M0FNU"
+        .I32 => "i32"
+        .I64 => "i64"
+        .U8 => "ui8"
+        .U32 => "ui32"
+        .Bool => "i1"
+    }
+}
+
+priv fn mlir_type(eq: Equation) -> str {
+    let s = "tensor<"
+    for n in eq.shape { s.push("${n}x") }
+    s.push(spelling(eq.dtype))
+    s.push(">")
+    s
+}
+
+priv fn opname(op: Unary) -> str {
+    match op {
+        .Neg => "negate"
+        .Exp => "exponential"
+        .Log => "log"
+        .Sqrt => "sqrt"
+        .Rsqrt => "rsqrt"
+        .Sin => "sine"
+        .Cos => "cosine"
+        .Stop | .Convert => "convert"
+    }
+}
+
+priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq: Equation) -> str {
+    let args = "%v${x.id}, %v${y.id}"
+    let schema = "($a, $b) -> $result"
+    let name = match op {
+        .Add => "add"
+        .Sub => "subtract"
+        .Mul => "multiply"
+        .Div => "divide"
+        .Pow => "power"
+        .And => "and"
+        .Eq | .Lt | .Le => {
+            let code = if op is .Eq { "EQ" } else if op is .Lt { "LT" } else { "LE" }
+            let kind = match eq.dtype {
+                .I32 | .I64 => "SIGNED"
+                .U8 | .U32 | .Bool => "UNSIGNED"
+                .F32 | .BF16 | .F8E4M3FN | .E8M0 => "FLOAT"
+            }
+            return "compare $code, $args, $kind : $schema"
+        }
+    }
+    "$name $args : $result"
+}
+
+priv fn reduction(id: u64, x: Tensor, dims: Vec<u64>, name: str, init: str, dtype: DType, a: str, result: str) -> str {
+    let base = "tensor<${spelling(dtype)}>"
+    let s = "%init$id = stablehlo.constant dense<$init> : $base\n    "
+    s.push("%v$id = stablehlo.reduce(%v${x.id} init: %init$id) applies stablehlo.$name across dimensions = $dims : ($a, $base) -> $result")
+    s
+}
+
+priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
+    let eq = p.equations[id]
+    let elem = spelling(eq.dtype)
+    let result = types[id]
+    let body = match eq.op {
+        .Input(_) | .LoopValue => return ""
+        .CustomCall(kernel, args, cot) => return ffi_text(p, id, types, kernel.view(), args, cot)
+        .Fmha(_, _, _) => return fmha_text(p, id, id, .None)
+        .FmhaGrad(y, g) => return fmha_text(p, id, y.id, .Some(g))
+        .Custom(x, _, _, _) => "reshape %v${x.id} : ($result) -> $result"
+        .Pullback(saved, g, symbol) => {
+            return "%v$id = func.call @$symbol(%v${saved.id}, %v${g.id}) : (${types[saved.id]}, ${types[g.id]}) -> $result"
+        }
+        .Objective(x, head, tokens, weights) => {
+            let signature = "${types[x.id]}, ${types[head.id]}"
+            let s = "%partial$id:3 = func.call @objective(%v${x.id}, %v${head.id}, %v${tokens.id}, %v${weights.id}) : ($signature, ${types[tokens.id]}, ${types[weights.id]}) -> ($result, $signature)\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
+        .Packed(q, k, v, seg, window) => {
+            let symbol = packed_symbol(window)
+            return "%v$id = func.call @$symbol(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}) : (${types[q.id]}, ${types[k.id]}, ${types[v.id]}, ${types[seg.id]}) -> $result"
+        }
+        .PackedGrad(q, k, v, seg, g, window) => {
+            let symbol = packed_symbol(window)
+            let signature = "${types[q.id]}, ${types[k.id]}, ${types[v.id]}"
+            let s = "%partial$id:3 = func.call @${symbol}_vjp(%v${q.id}, %v${k.id}, %v${v.id}, %v${seg.id}, %v${g.id}) : ($signature, ${types[seg.id]}, ${types[g.id]}) -> ($signature)\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
+        .Sibling(first, slot) => return "%v$id = stablehlo.reshape %partial${first.id}#$slot : ($result) -> $result"
+        .Fill(a) => "constant dense<0x${std.text.fmt_hex_u64_upper(a.to_bits().to_u64(), 8)}> : $result"
+        .Iota(k) => "iota dim = $k : $result"
+        .Apply(op, x) => {
+            let suffix = if op is .Stop | .Convert { "(${types[x.id]}) -> $result" } else { result.clone() }
+            "${opname(op)} %v${x.id} : $suffix"
+        }
+        .Zip(op, x, y) => binary(op, x, y, types[x.id], types[y.id], result, p.equations[x.id])
+        .Sigmoid(x) => {
+            let s = "%neg$id = stablehlo.negate %v${x.id} : $result\n    "
+            s.push("%ex$id = stablehlo.exponential %neg$id : $result\n    ")
+            s.push("%one$id = stablehlo.constant dense<1.0> : $result\n    ")
+            s.push("%den$id = stablehlo.add %one$id, %ex$id : $result\n    ")
+            s.push("%v$id = stablehlo.divide %one$id, %den$id : $result")
+            return s
+        }
+        .Normalize(x, z) => {
+            let ty = types[z.id]
+            let dims = axes(eq.shape.len() - 1)
+            let s = "%one$id = stablehlo.constant dense<1.0> : $ty\n    "
+            s.push("%inv$id = stablehlo.divide %one$id, %v${z.id} : $ty\n    ")
+            s.push("%scale$id = stablehlo.broadcast_in_dim %inv$id, dims = $dims : ($ty) -> $result\n    ")
+            s.push("%v$id = stablehlo.multiply %v${x.id}, %scale$id : $result")
+            return s
+        }
+        .Contract(x, y, left, right, _) => contract_text(left, right, x, y, p.precision, "(${types[x.id]}, ${types[y.id]}) -> $result")
+        .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
+        .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
+        .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
+        .Constraint(x, names) => return "%v$id = sdy.sharding_constraint %v${x.id} ${layout_text(names)} : $result"
+        .Bitcast(x) => "bitcast_convert %v${x.id} : (${types[x.id]}) -> $result"
+        .Barrier(x, g) => {
+            let s = "%partial$id:2 = stablehlo.optimization_barrier %v${x.id}, %v${g.id} : $result, ${types[g.id]}\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
+        .MxProduct(x, _, _) | .Remat(x, _, _) | .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
+        .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
+        .Slice(x, k, start, limit, stride) => {
+            let dims = slice_text(k, start, limit, stride, p.equations[x.id].shape)
+            "slice %v${x.id} $dims : (${types[x.id]}) -> $result"
+        }
+        .Pad(x, k, low, high, interior) => {
+            let n = eq.shape.len()
+            let init = if eq.dtype is .F32 | .BF16 | .F8E4M3FN { "0.0" } else { "0" }
+            let s = "%pad$id = stablehlo.constant dense<$init> : tensor<$elem>\n    "
+            s.push("%v$id = stablehlo.pad %v${x.id}, %pad$id, low = ${pad_text(k, low, n)}, high = ${pad_text(k, high, n)}, interior = ${pad_text(k, interior, n)} : (${types[x.id]}, tensor<$elem>) -> $result")
+            return s
+        }
+        .Concat(x, y, k) => "concatenate %v${x.id}, %v${y.id}, dim = $k : (${types[x.id]}, ${types[y.id]}) -> $result"
+        .Sum(x, k) => return reduction(id, x, k, "add", "0.0", eq.dtype, types[x.id], result)
+        .Max(x, k) => {
+            let neg_inf = if eq.dtype == .BF16 { "0xFF80" } else { "0xFF800000" }
+            return reduction(id, x, [k], "maximum", neg_inf, eq.dtype, types[x.id], result)
+        }
+        .Take(x, ids, axis) => {
+            let rank = eq.shape.len()
+            let dims = without(axes(rank), [axis])
+            let sizes: Vec<str> = Vec.filled(rank, "1")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $rank>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+        }
+        .Pick(x, ids) => {
+            let k = eq.shape.len()
+            let dims = axes(k)
+            let sizes: Vec<str> = Vec.filled(k + 1, "1")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$k], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$k], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+        }
+        .Gather(x, ids, _) => {
+            let k = p.equations[ids.id].shape.len()
+            let axis = p.equations[x.id].shape.len() - 2
+            let dims = axes(axis)
+            let sizes: Vec<str> = Vec.filled(axis + 1, "1")
+            sizes.push("${eq.shape[k]}")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+        }
+        .Scatter(g, ids) | .Put(g, ids) | .TakeGrad(g, ids, _) => {
+            let k = p.equations[ids.id].shape.len()
+            let layout = if eq.op is .TakeGrad(_, _, axis) {
+                let dims = without(axes(k), [axis])
+                "inserted_window_dims = [$axis], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$axis]"
+            } else if eq.op is .Put(_, _) {
+                let dims = axes(k)
+                "inserted_window_dims = [$k], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$k]"
+            } else {
+                let axis = eq.shape.len() - 2
+                let dims = axes(axis)
+                "update_window_dims = [$k], inserted_window_dims = [$axis], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$axis]"
+            }
+            let zero = if eq.dtype is .I32 { "0" } else { "0.0" }
+            let s = "%zero$id = stablehlo.constant dense<$zero> : $result\n    "
+            s.push("%v$id = \"stablehlo.scatter\"(%zero$id, %v${ids.id}, %v${g.id}) <{scatter_dimension_numbers = #stablehlo.scatter<$layout, index_vector_dim = $k>}> ({\n")
+            s.push("    ^bb0(%l$id: tensor<$elem>, %r$id: tensor<$elem>):\n")
+            s.push("      %s$id = stablehlo.add %l$id, %r$id : tensor<$elem>\n")
+            s.push("      stablehlo.return %s$id : tensor<$elem>\n")
+            s.push("    }) : ($result, ${types[ids.id]}, ${types[g.id]}) -> $result")
+            return s
+        }
+    }
+    "%v$id = stablehlo.$body"
+}
+
+@derive(std.Json)
+pub struct Port { name: str, shape: Vec<u64>, dtype: str, axes: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct Artifact { inputs: Vec<Port>, outputs: Vec<Port>, mlir: str, mesh: Vec<Axis> = [] }
+
+priv fn port(name: str, eq: Equation) -> Port {
+    Port { name: name.clone(), shape: eq.shape.clone(), dtype: spelling(eq.dtype) }
+}
+
+priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artifact {
+    linked_function(p, signature_name, layout, .None)
+}
+
+priv fn linked_function(p: Program, signature_name: str, layout: Option<Mesh>, call: Option<KernelCall>) -> Artifact {
+    function_body(p, signature_name, layout, call, [])
+}
+
+priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, call: Option<KernelCall>, probes: Vec<u64>) -> Artifact {
+    let slices = ""
+    let inputs: Vec<Port> = []
+    let outputs: Vec<Port> = []
+    let args: Vec<str> = []
+    let types: Vec<str> = []
+    let names: Vec<str> = []
+    let returns: Vec<str> = []
+    for i in 0..p.equations.len() {
+        let eq = p.equations[i]
+        types.push(mlir_type(eq))
+        if eq.op is .Input(name) {
+            let arg = port(name, eq)
+            let symbol = "%v$i"
+            if p.accumulation is .Some(fold) {
+                if name is "tokens" | "segments" | "weights" {
+                    symbol = "%arg$i"
+                    arg.shape = prepend(fold.count, eq.shape)
+                    slice_row(mut slices, i, port(name, eq), arg, "%v$i")
+                }
+            }
+            let attrs = if layout is .Some(mesh) { annotate(mut arg, mesh.inputs, mesh) } else { "" }
+            if p.donate {
+                for j in 0..p.outputs.len() {
+                    let result = p.outputs[j]
+                    if name != result.name { continue }
+                    let dest = p.equations[result.value.id]
+                    assert eq.dtype == dest.dtype && eq.shape == dest.shape
+                    let alias = "tf.aliasing_output = $j : i32"
+                    if layout is .Some(mesh) {
+                        assert mesh.outputs.lookup(name) == .Some(arg.axes.clone())
+                        attrs = "$alias, $attrs"
+                    } else {
+                        attrs = alias.clone()
+                    }
+                }
+            }
+            if !attrs.is_empty() { attrs = " {$attrs}" }
+            args.push("$symbol: ${port_type(arg)}$attrs")
+            inputs.push(move arg)
+        }
+    }
+    for out in p.outputs {
+        let i = out.value.id
+        let result = port(out.name, p.equations[i])
+        let attrs = if layout is .Some(mesh) { annotate(mut result, mesh.outputs, mesh) } else { "" }
+        if !attrs.is_empty() { attrs = " {$attrs}" }
+        outputs.push(move result)
+        names.push("%v$i")
+        returns.push("${types[i]}$attrs")
+    }
+    if !probes.is_empty() {
+        outputs.push(Port { name: "first_nonfinite", shape: [], dtype: "i32" })
+        names.push("%status0")
+        returns.push("tensor<i32>")
+    }
+    let signature = std.text.join(args, ", ")
+    let results = std.text.join(returns, ", ")
+    let bare: Vec<str> = []
+    for out in p.outputs { bare.push(types[out.value.id].clone()) }
+    if !probes.is_empty() { bare.push("tensor<i32>") }
+    let declarations = packed_declarations(p, types)
+    let seen: Set<str> = Set.new()
+    for i in 0..p.equations.len() {
+        if p.equations[i].op is .Pullback(saved, g, symbol) {
+            if seen.insert(symbol.clone()) {
+                declarations.push("  func.func private @$symbol(${types[saved.id]}, ${types[g.id]}) -> ${types[i]}\n")
+            }
+        }
+    }
+    for eq in p.equations {
+        if eq.op is .Objective(x, head, tokens, weights) {
+            let sig = "${types[x.id]}, ${types[head.id]}"
+            declarations.push("  func.func private @objective($sig, ${types[tokens.id]}, ${types[weights.id]}) -> (tensor<f32>, $sig)\n")
+            break
+        }
+    }
+    let invoke = ""
+    if call is .Some(kernel) {
+        assert p.layers is .None && p.accumulation is .None
+        let (decl, op) = kernel_text(kernel, p, types)
+        declarations.push(decl)
+        invoke = op
+    }
+    let mlir = "${declarations}  func.func $signature_name($signature) -> ($results) {\n"
+    let start: u64 = 0
+    if p.accumulation is .Some(fold) {
+        accumulate_batches(mut mlir, p, fold, types, slices)
+        start = fold.end
+    }
+    if call is .Some(kernel) {
+        let first = kernel.results[0].id
+        straight(mut mlir, p, types, 0, first)
+        mlir.push(invoke)
+        start = first + kernel.results.len()
+    }
+    emit_range(mut mlir, p, types, start, p.equations.len())
+    if !probes.is_empty() { finite_status(mut mlir, p, types, probes) }
+    mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")
+    Artifact { inputs, outputs, mlir }
+}
+
+pub fn Program.lower(p: Program) -> Artifact {
+    validate_constraints(p, .None)
+    let body = function(p, "public @main", .None)
+    body.mlir = "module {\n${body.mlir}}\n"
+    body
+}
+
+/// Return the global input and output types before applying a mesh.
+pub fn Program.ports(p: Program) -> (Vec<Port>, Vec<Port>) {
+    let inputs: Vec<Port> = []
+    let outputs: Vec<Port> = []
+    for eq in p.equations {
+        if eq.op is .Input(name) { inputs.push(port(name, eq)) }
+    }
+    for out in p.outputs { outputs.push(port(out.name, p.equations[out.value.id])) }
+    (move inputs, move outputs)
+}

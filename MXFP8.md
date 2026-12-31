@@ -1,6 +1,6 @@
 # Check MXFP8 numerics and expert layouts
 
-[Blood's MXFP8 implementation](mxfp8.blood) produces E4M3FN values, E8M0FNU scales and packed byte rows. Its matrix products simulate block scaling on ordinary FP32 or BF16 dots. This lets a CPU catch rounding, layout and gradient mistakes before testing a fused kernel on a GB200. [Issue #8](https://github.com/hammer/erythro/issues/8) tracks SM100 GEMMs and end-to-end throughput separately.
+[Blood's MXFP8 implementation](core/mxfp8.blood) produces E4M3FN values, E8M0FNU scales and packed byte rows. Its matrix products simulate block scaling on ordinary FP32 or BF16 dots. This lets a CPU catch rounding, layout and gradient mistakes before testing a fused kernel on a GB200. [Issue #8](https://github.com/hammer/erythro/issues/8) tracks SM100 GEMMs and end-to-end throughput separately.
 
 ## Reproduce
 

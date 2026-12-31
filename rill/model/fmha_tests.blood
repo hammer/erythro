@@ -1,0 +1,60 @@
+namespace erythro
+
+test "cuDNN requires one BF16 causal row per example and at most one data axis" {
+    let t = Training { cudnn_attention: true, model: Llama { width: 256, length: 128 } }
+    assert t.validation_error() is .None
+    t.linked_attention = true
+    expect_error(t, "linked_attention")
+    t.linked_attention = false
+    t.axes = [Axis { name: "data", size: 2 }]
+    assert t.validation_error() is .None
+    t.fsdp = true
+    expect_error(t, "fsdp")
+    t.fsdp = false
+    t.axes.push(Axis { name: "model", size: 2 })
+    expect_error(t, "batch axis")
+    t.axes = []
+    t.compute = "fp32"
+    expect_error(t, "bf16")
+    t.compute = "bf16"
+    t.model.width = 144
+    expect_error(t, "head width")
+    t.model.width = 1024
+    expect_error(t, "head width")
+    t.model.width = 256
+    t.model.variants = Variants { sliding_window: 64, global_every: 2 }
+    expect_error(t, "sliding_window")
+}
+
+test "cuDNN partitions each microbatch before constructing custom call metadata" {
+    let t = Training { cudnn_attention: true, microbatches: 2, batch_axis: "examples",
+        axes: [Axis { name: "examples", size: 2 }],
+        model: Llama { batch: 12, length: 128, layers: 1, width: 256, hidden: 256 }
+    }
+    let train = provide { Trace.Local } { t.compile() }
+    let score = provide { Trace.Local } { t.score() }
+    assert train.mlir.split("sdy.manual_computation(").len() == 3
+    assert train.mlir.contains(r#"manual_axes={"examples"}"#)
+    assert train.mlir.contains("tensor<3x4x128xf32>")
+    assert train.mlir.contains("tensor<6x4x128xf32>")
+    let decoded = train.mlir.replace("\\22", "\"")
+    assert decoded.split(r#""dimensions":["3","4","128","128"]"#).len() == 3
+    assert !score.mlir.contains("sdy.manual_computation(")
+    assert score.mlir.contains("tensor<12x4x128xf32>")
+}
+
+test "cuDNN training and scoring omit the packed input and never materialize a quadratic mask" {
+    let t = Training { cudnn_attention: true, microbatches: 2,
+        model: Llama { batch: 4, length: 193, layers: 1, width: 256, hidden: 256 }
+    }
+    let train = provide { Trace.Local } { t.compile() }
+    let score = provide { Trace.Local } { t.score() }
+    assert train.mlir.contains("fmhaSoftmaxBackward(") && train.mlir.contains("tensor<2x4x193xf32>")
+    assert !score.mlir.contains("fmhaSoftmaxBackward(") && score.mlir.contains("tensor<4x4x193xf32>")
+    for a in [train, score] {
+        for port in a.inputs { assert port.name != "segments" }
+        assert a.mlir.contains("@__cudnn$$fmhaSoftmax(")
+        assert !a.mlir.contains("193x193x")
+        assert !a.mlir.contains("func.call @packed")
+    }
+}

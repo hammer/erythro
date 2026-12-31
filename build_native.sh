@@ -15,7 +15,7 @@ trap 'rm -rf -- "$stage"' EXIT
 
 clang++ --gcc-install-dir="$(dirname -- "$(g++ -print-libgcc-file-name)")" \
     -O2 -std=c++17 -shared -fPIC -I "$directory" \
-    "$root/pjrt_blood.cc" -ldl -o "$stage/liberythro_pjrt.so"
+    "$root/pjrt_blood.cc" -ldl -lcrypto -o "$stage/liberythro_pjrt.so"
 ln -s -- "$(basename -- "$library")" "$stage/pjrt_cpu.so"
 mv -fT -- "$stage/pjrt_cpu.so" "$directory/pjrt_cpu.so"
 mv -fT -- "$stage/liberythro_pjrt.so" "$directory/liberythro_pjrt.so"

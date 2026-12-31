@@ -12,7 +12,7 @@ permissions:
 jobs:
   decoder:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
       JAX_NUM_CPU_DEVICES: "8"
@@ -37,6 +37,10 @@ jobs:
           ./rill/run plan rill/examples/trace.json
           ./build_native.sh "$RUNNER_TEMP/pjrt"
           ./check_pjrt_cache.sh "$RUNNER_TEMP/pjrt"
+          ./check_plugins.sh "$RUNNER_TEMP/pjrt"
+          ./check_core.sh "$RUNNER_TEMP/pjrt"
+          ./erythro pjrt-probe "$RUNNER_TEMP/pjrt/pjrt_cpu.so"
+          ./erythro pjrt-derivative "$RUNNER_TEMP/pjrt/pjrt_cpu.so"
           env -i PATH=/nonexistent ./rill/run train "$RUNNER_TEMP/pjrt" rill/examples/mesh.json
           env -i PATH=/nonexistent ./rill/run train "$RUNNER_TEMP/pjrt" rill/examples/moe.json
           env -i PATH=/nonexistent ./erythro native-check "$RUNNER_TEMP/pjrt"
@@ -54,11 +58,13 @@ jobs:
           blood test
       - name: Build and exercise the direct CPU plugin without JAX
         run: |
+          python generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
           python -m pip install -r pjrt-requirements.txt
           plugin=$(python build_pjrt.py --cpu "$RUNNER_TEMP/pjrt")
           echo "PLUGIN=$plugin" >> "$GITHUB_ENV"
           python check_direct.py --pjrt-plugin "$plugin"
           python rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
           python -m unittest discover -s benchmarks/ate
           python verify.py --through sweep --pjrt-plugin "$plugin" \
             --control '{"compute":"fp32","model":{"hidden":24}}' \
@@ -68,6 +74,8 @@ jobs:
         run: |
           python check_direct.py --pjrt-plugin "$PLUGIN" --compare-jax
           python check_native.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          g++ -std=c++17 -shared -fPIC -isystem "$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')" ffi_gate.cc -o "$RUNNER_TEMP/libgate.so"
+          env -i PATH=/nonexistent ./erythro native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
       - name: Compare the baseline and the Blood-only edit
         run: python verify.py --through sweep --control '{"compute":"fp32"}' --config '{"compute":"fp32","model":{"variants":{"layer_scale":true}}}'
       - name: Run CPU regression tests

@@ -1,0 +1,82 @@
+namespace erythro
+
+priv fn api_slot(ptr: u64, offset: u64) -> u64 needs { std.Unsafe } fails { PjrtError } {
+    let fp = std.ffi.Ptr.from_raw<u64>(ptr + offset).read()
+    if fp == 0 { fail PjrtError.Loader }
+    fp
+}
+
+// PJRT strings are borrowed and can lack a trailing NUL.
+priv fn pjrt_string(ptr: u64, size: u64) -> str needs { std.Unsafe } fails { PjrtError } {
+    if size == 0 { return "" }
+    if ptr == 0 { fail PjrtError.Loader }
+    let bytes = std.ffi.Ptr.from_raw<u8>(ptr)
+    let data = Vec.with_capacity<u8>(size)
+    for i in 0..size { data.push(bytes.read_at(i)) }
+    match try data.to_str() {
+        .Ok(text) => text
+        .Err(_) => fail PjrtError.Runtime
+    }
+}
+
+priv fn check_api_error(api: RawApi, error: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if error == 0 { return }
+    let d = RawErrorDestroy { error }
+    defer PjrtLib.api_error_destroy(api.api_error_destroy, mut d)
+    let msg = RawErrorMessage { error }
+    PjrtLib.api_error_message(api.api_error_message, mut msg)
+    std.sys.Stdio.eprintln(pjrt_string(msg.message, msg.message_size)?)
+    fail PjrtError.Runtime
+}
+
+@derive(std.Json)
+priv struct PjrtProbe {
+    platform: str
+    devices: u64
+}
+
+priv fn inspect_client(api: RawApi, client: u64) -> PjrtProbe needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let name = RawClientPlatformName { client }
+    check_api_error(api, PjrtLib.api_client_platform_name(api.api_client_platform_name, mut name))?
+    let devices = RawClientAddressableDevices { client }
+    check_api_error(api, PjrtLib.api_client_addressable_devices(api.api_client_addressable_devices, mut devices))?
+    PjrtProbe { platform: pjrt_string(name.platform_name, name.platform_name_size)?, devices: devices.num_addressable_devices }
+}
+
+// One-shot CLI directly exercises the plugin, independent of the C++ adapter.
+// Leave the DSO loaded for process-scoped XLA worker threads.
+priv fn raw_client(path: str) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
+    if path.is_empty() { fail PjrtError.Loader }
+    let lib = PjrtLib.load(std.ffi.CStr.from_str(path)?, 2)
+    if lib == 0 {
+        if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
+        fail PjrtError.Loader
+    }
+    let api = api_table(PjrtLib.get_api(symbol(lib, c"GetPjrtApi")?))?
+    let init = RawPluginInitialize {}
+    check_api_error(api, PjrtLib.api_plugin_initialize(api.api_plugin_initialize, mut init))?
+    let create = RawClientCreate {}
+    check_api_error(api, PjrtLib.api_client_create(api.api_client_create, mut create))?
+    if create.client == 0 { fail PjrtError.Runtime }
+    (move api, create.client)
+}
+
+priv fn raw_close(api: RawApi, client: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let destroy = RawClientDestroy { client }
+    check_api_error(api, PjrtLib.api_client_destroy(api.api_client_destroy, mut destroy))?
+}
+
+// Report the operation error after releasing its parent PJRT handle.
+priv fn raw_result<T>(move result: Result<T, PjrtError>) -> T fails { PjrtError } {
+    match move result {
+        .Ok(value) => move value
+        .Err(e) => fail e
+    }
+}
+
+pub fn pjrt_probe(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PjrtError } {
+    let (api, client) = raw_client(path)?
+    let info = try inspect_client(api, client)
+    raw_close(api, client)?
+    std.sys.Stdio.write_out(std.json.encode(raw_result(move info)?))?
+}

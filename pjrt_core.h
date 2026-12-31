@@ -24,9 +24,7 @@ struct PortTypeError : std::runtime_error {
 using Api = const PJRT_Api*;
 using Client = std::shared_ptr<PJRT_Client>;
 
-#define ARGS(name, type) \
-  PJRT_##type##_Args name{}; \
-  name.struct_size = PJRT_##type##_Args_STRUCT_SIZE
+#include "pjrt_args.h"
 
 inline std::string message(Api api, PJRT_Error* error) {
   ARGS(m, Error_Message);
@@ -168,6 +166,23 @@ struct Array {
   }
 };
 
+// Own all outputs and completion events until the host consumes the launch.
+// Destroying a pending launch releases the handles even on an early error.
+struct Pending {
+  Api api;
+  std::vector<Array> arrays;
+  std::vector<std::shared_ptr<PJRT_Event>> events;
+
+  std::vector<Array> finish() && {
+    for (const auto& event : events) {
+      ARGS(done, Event_Await);
+      done.event = event.get();
+      check(api, api->PJRT_Event_Await(&done));
+    }
+    return std::move(arrays);
+  }
+};
+
 struct Program {
   Api api;
   Client client;
@@ -176,6 +191,10 @@ struct Program {
   std::vector<int64_t> input_axes, output_axes;
 
   std::vector<Array> run(const std::vector<Array>& inputs) const {
+    return submit(inputs).finish();
+  }
+
+  Pending submit(const std::vector<Array>& inputs) const {
     if (inputs.size() != input_axes.size())
       throw std::invalid_argument("wrong PJRT argument count");
     const size_t outputs = output_axes.size();
@@ -235,12 +254,7 @@ struct Program {
     }
     std::vector<std::shared_ptr<PJRT_Event>> events;
     for (auto* event : completed) if (event) events.push_back(own(api, event));
-    for (auto& event : events) {
-      ARGS(done, Event_Await);
-      done.event = event.get();
-      check(api, api->PJRT_Event_Await(&done));
-    }
-    return arrays;
+    return {api, std::move(arrays), std::move(events)};
   }
 };
 // PJRT_Plugin_Initialize is a one-time operation, even when several clients
@@ -272,12 +286,23 @@ inline Api load_pjrt_api(const std::string& path) {
   return api;
 }
 
+#include "pjrt_executables.h"
+#include "pjrt_ffi.h"
+#include "pjrt_staging.h"
+
 struct Runtime {
   Api api;
   Client client;
   std::vector<PJRT_Device*> devices;
   std::vector<int> device_ids;
-  std::string platform;
+  std::string platform, cache_dir, target;
+  bool custom_handlers = false;
+
+  void register_ffi(const std::string& library, const std::string& symbol, const std::string& name) {
+    erythro::register_handler(api, platform, library, symbol, name);
+    // Registered native code can change separately from the PJRT installation.
+    custom_handlers = true;
+  }
 
   explicit Runtime(const std::string& path, size_t partitions = 1,
                    bool logical_cpu = false) : api(load_pjrt_api(path)) {
@@ -318,6 +343,10 @@ struct Runtime {
       devices.push_back(device);
       device_ids.push_back(id.id);
     }
+    if (const char* dir = std::getenv("ERYTHRO_PJRT_CACHE_DIR"); dir && *dir) {
+      cache_dir = dir;
+      target = erythro::cache_target(api, client, path, devices);
+    }
   }
 
   Program compile(std::string code, size_t mesh_size,
@@ -345,8 +374,13 @@ struct Runtime {
     a.program = &p;
     a.compile_options = options.data();
     a.compile_options_size = options.size();
-    check(api, api->PJRT_Client_Compile(&a));
-    auto loaded = own(api, a.executable);
+    if (code.find("__cudnn$fmha") != code.npos) {
+      if (platform != "cuda" && platform != "gpu")
+        throw std::invalid_argument("cuDNN FMHA requires the CUDA PJRT plugin");
+      if (!strict)
+        throw std::invalid_argument("cuDNN FMHA requires deterministic compiler settings");
+    }
+    auto loaded = erythro::compile_cached(api, client, a, custom_handlers ? "" : cache_dir, target);
     ARGS(d, LoadedExecutable_AddressableDevices);
     d.executable = loaded.get();
     check(api, api->PJRT_LoadedExecutable_AddressableDevices(&d));
@@ -369,12 +403,15 @@ struct Runtime {
 
   // The caller supplies a contiguous, native-endian view of the declared type.
   Array put(const void* data, PJRT_Buffer_Type type, const std::vector<int64_t>& dims,
-            size_t itemsize, int64_t axis) const {
+            size_t itemsize, int64_t axis, Staging* staging = nullptr) const {
     const size_t count = devices.size();
     Split local(dims, axis, count);
     const size_t width = local.chunk * itemsize;
     std::vector<char> copy;
-    if (axis >= 0 && local.rows > 1) copy.resize(width * local.rows);
+    if (!staging && axis >= 0 && local.rows > 1) copy.resize(width * local.rows);
+    size_t bytes = itemsize;
+    for (auto dim : local.shape) bytes *= dim;
+    auto* pinned = staging ? static_cast<char*>(staging->reserve(bytes)) : nullptr;
     Array result{{}, axis};
     for (size_t d = 0; d < count; ++d) {
       ARGS(a, Client_BufferFromHostBuffer);
@@ -385,15 +422,21 @@ struct Runtime {
         if (local.rows == 1) {
           a.data = start;
         } else {
+          char* target = pinned ? pinned : copy.data();
           for (size_t row = 0; row < local.rows; ++row)
-            std::memcpy(copy.data() + row * width, start + row * count * width, width);
-          a.data = copy.data();
+            std::memcpy(target + row * width, start + row * count * width, width);
+          a.data = target;
         }
       }
       a.type = type;
       a.dims = local.shape.data();
       a.num_dims = local.shape.size();
-      a.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+      if (pinned && a.data != pinned) {
+        std::memcpy(pinned, a.data, bytes);
+        a.data = pinned;
+      }
+      a.host_buffer_semantics = pinned ? PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes
+                                       : PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
       a.device = devices[d];
       check(api, api->PJRT_Client_BufferFromHostBuffer(&a));
       result.shards.push_back({api, client, own(api, a.buffer)});

@@ -1,0 +1,24 @@
+namespace erythro
+
+// The gate uses a typed handler, aliased column-major inputs and a two-output
+// pullback. The all-ones fixture has exact binary fractions on CPU and CUDA.
+priv fn native_ffi(p: Pjrt, library: str) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    for name in ["erythro_gate", "erythro_gate_vjp", "erythro_norm2", "erythro_norm2_vjp"] {
+        p.register_ffi(library, name, name)?
+    }
+    for remat in [false, true] {
+        let program = provide { Trace.Local } { p.prepare(ffi_probe(remat).lower())? }
+        let feed: Map<str, u64> = Map.new()
+        feed.insert("x", p.put_f32([7, 5], Vec.filled<f32>(35, 1.0))?)
+        feed.insert("weight", p.put_f32([5], Vec.filled<f32>(5, 1.0))?)
+        feed.insert("mask", p.put_i32([7], Vec.filled<i32>(7, 2))?)
+        feed.insert("cot", p.put_f32([], [1.0])?)
+        let result = p.execute(program, feed)?
+        assert p.read_f32(get_buffer(result, "loss")?, [])? == [57.4560546875]
+        assert p.read_f32(get_buffer(result, "output")?, [7, 5])? == Vec.filled<f32>(35, 1.28125)
+        assert p.read_f32(get_buffer(result, "dx")?, [7, 5])? == Vec.filled<f32>(35, 5.4453125)
+        assert p.read_f32(get_buffer(result, "dweight")?, [5])? == Vec.filled<f32>(5, 10.08984375)
+        p.keep(Map.new())?
+    }
+    std.sys.Stdio.write_out(r#"{"ffi":true,"remat":true}"#)?
+}

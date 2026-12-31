@@ -1,1 +1,1 @@
-Workspace { members: [".", "rill"], toolchain: "0.0.28" }
+Workspace { members: [".", "core", "rill/model", "rill"], toolchain: "0.0.28" }

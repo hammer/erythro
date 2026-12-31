@@ -2,6 +2,6 @@ Package {
     name: "rill"
     version: "0.1.0"
     entry: "rill.main"
-    deps: [Dep { name: "erythro", allow_ffi: true }]
+    deps: [Dep { name: "erythro_core", allow_ffi: true }, Dep { name: "erythro_model", allow_ffi: true }]
     ffi: Ffi { symbols: ["@indirect"] }
 }

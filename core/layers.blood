@@ -1,0 +1,139 @@
+namespace erythro
+
+pub fn Tensor.sigmoid(x: Tensor) -> Tensor needs { Trace } {
+    assert x.is_float()
+    bind(.Sigmoid(x), x.shape(), x.dtype())
+}
+
+pub fn Tensor.silu(x: Tensor) -> Tensor needs { Trace } { x.mul(x.sigmoid()) }
+
+pub fn Tensor.softmax(x: Tensor) -> Tensor needs { Trace } {
+    let k = x.last()
+    let centered = x.sub(x.max(k).stop().along(x, k))
+    let numer = centered.exp()
+    let denom = numer.cast(.F32).sum(k).cast(x.dtype())
+    // A BF16 reciprocal would round before multiplication. Direct division
+    // rounds only the quotient, as in native attention with BF16 logits.
+    if x.dtype() is .BF16 { return numer.div(denom.along(numer, k)) }
+    // A finite row has a centered exponential equal to one. Its denominator
+    // is safe to invert once, unlike an arbitrary divisor close to zero.
+    bind(.Normalize(numer, denom), numer.shape(), numer.dtype())
+}
+
+/// Output-first weights, with a single contraction over all token positions.
+pub fn linear(x: Tensor, weight: Tensor) -> Tensor needs { Trace } {
+    let shape = x.shape()
+    let width = shape[x.last()]
+    let rows = volume(shape) / width
+    shape[x.last()] = weight.shape()[0]
+    x.reshape([rows, width]).dot(weight.t()).reshape(shape)
+}
+
+pub fn normalize(x: Tensor, epsilon: f32) -> Tensor needs { Trace } {
+    let y = x.cast(.F32)
+    let k = y.last()
+    let variance = y.mul(y).sum(k).scale(1.0 / y.shape()[k].to_f32())
+    y.mul(variance.shift(epsilon).rsqrt().along(y, k))
+}
+
+pub fn rms_norm(x: Tensor, gain: Tensor, epsilon: f32) -> Tensor needs { Trace } {
+    normalize(x, epsilon).cast(x.dtype()).mul(gain.expand(x.shape(), [x.last()]))
+}
+
+/// Apply split-half rotary position encoding to [batch, time, heads, channels].
+pub fn rotary(x: Tensor, positions: Tensor, theta: f32) -> Tensor needs { Trace } {
+    let shape = x.shape()
+    let half = shape[3] / 2
+    let pairs: Vec<u64> = [shape[0], shape[1], shape[2], 2, half]
+    let channels = iota([half], 0).cast(.F32)
+    let exponent = channels.scale(1.0 / half.to_f32())
+    let freq = channels.fill(1.0).div(channels.fill(theta).pow(exponent))
+    let angle = positions.cast(.F32).expand(pairs, [0, 1]).mul(freq.expand(pairs, [4]))
+    let sign = iota([2], 0).cast(.F32).scale(2.0).shift(-1.0).expand(pairs, [3])
+    let paired = x.reshape(pairs)
+    let rotated = paired.flip(3).mul(sign.cast(x.dtype()))
+    paired.mul(angle.cos().cast(x.dtype())).add(rotated.mul(angle.sin().cast(x.dtype()))).reshape(shape)
+}
+
+pub fn causal_mask(segments: Tensor, window: u64) -> Tensor needs { Trace } {
+    let dims = segments.shape()
+    let shape: Vec<u64> = [dims[0], dims[1], dims[1]]
+    let q = iota(shape, 1)
+    let k = iota(shape, 2)
+    let same = segments.expand(shape, [0, 1]).equal(segments.expand(shape, [0, 2]))
+    let allowed = k.le(q).both(same)
+    if window == 0 { return allowed }
+    allowed.both(q.lt(k.shift(window.to_f32())))
+}
+
+/// Keep query groups in the contraction. Explicitly repeating K/V can round
+/// each group's contribution to dK/dV before the contributions are summed.
+pub fn attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, logits: DType) -> Tensor needs { Trace } {
+    biased_attention(q, k, v, mask, logits, .None)
+}
+
+pub fn biased_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, logits: DType, bias: Option<Tensor>) -> Tensor needs { Trace } {
+    let shape = q.shape()
+    let batch = shape[0]
+    let seq = shape[1]
+    let heads = k.shape()[2]
+    let group = shape[2] / heads
+    let width = shape[3]
+    let grouped: Vec<u64> = [batch, seq, heads, group, width]
+    // b k h d, b q h g d -> b h k q g. Keep position before group in dK.
+    let query = q.reshape(grouped).scale(std.f32.pow(width.to_f32(), -0.5))
+    let key_axes = Dimensions { batch: [0, 2], reduce: [3] }
+    let query_axes = Dimensions { batch: [0, 2], reduce: [4] }
+    let scores = contract(k, query, key_axes, query_axes).permute([0, 1, 4, 3, 2])
+    if bias is .Some(additive) {
+        assert additive.shape() == [batch, shape[2], seq, seq]
+        scores = scores.add(additive.cast(scores.dtype()).reshape(scores.shape()))
+    }
+    let keep = mask.expand(scores.shape(), [0, 3, 4])
+    let weights = keep.choose(scores, scores.fill(-1.0e9)).cast(logits).softmax().cast(v.dtype())
+    // b k h d, b h g q k -> b h d g q. Keep group before position in dV.
+    let value_axes = Dimensions { batch: [0, 2], reduce: [1] }
+    let weight_axes = Dimensions { batch: [0, 1], reduce: [4] }
+    let context = contract(v, weights, value_axes, weight_axes)
+    context.permute([0, 4, 1, 3, 2]).reshape(shape)
+}
+
+/// Rotate the sequence by one position so row t predicts token t+1.
+pub fn next_position(x: Tensor) -> Tensor needs { Trace } {
+    let n = x.shape()[1]
+    let idx = iota([n], 0).shift(1.0)
+    let next = idx.lt(idx.fill(n.to_f32())).choose(idx, idx.fill(0.0))
+    x.t().rows(next).t()
+}
+
+pub fn packed_weights(weights: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+    let next = next_position(segments)
+    let real = next.fill(0.0).le(next).both(next.equal(segments))
+    let pos = iota(weights.shape(), 1)
+    let active = real.both(pos.lt(pos.fill((weights.shape()[1] - 1).to_f32())))
+    active.choose(weights, weights.fill(0.0))
+}
+
+/// Subtract the largest logit before taking the difference with the target.
+pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor, z_loss: f32) -> Tensor needs { Trace } {
+    let k = logits.last()
+    // Differentiate the centering term so the rounded gradient sums to zero
+    // for the two-class high-margin probe, even when p(target) rounds to one.
+    let maximum = logits.max(k)
+    let centered = logits.sub(maximum.along(logits, k))
+    let partition = centered.exp().sum(k).log()
+    let loss = partition.sub(centered.pick(labels))
+    if z_loss != 0.0 {
+        let z = partition.add(maximum)
+        loss = loss.add(z.mul(z).scale(z_loss))
+    }
+    let total = weights.total()
+    let safe = total.equal(scalar(0.0)).choose(scalar(1.0), total)
+    loss.mul(weights).total().div(safe)
+}
+
+pub fn align_heads(x: Tensor, heads: u64) -> Tensor needs { Trace } {
+    let s = x.shape()
+    if s[2] == heads { return x }
+    x.expand([s[0], s[1], s[2], heads / s[2], s[3]], [0, 1, 2, 4]).reshape([s[0], s[1], heads, s[3]])
+}

@@ -22,13 +22,8 @@ verify_pjrt_file() {
 
 # Serialize only the download for this digest across separate installations.
 # Copying instead of linking keeps a later local overwrite out of the cache.
-fetch_pjrt_file() (
+stage_pjrt_download() (
     local file=$1 checksum=$2 url=$3
-    if [[ -e "$file" ]]; then
-        verify_pjrt_file "$file" "$checksum"
-        return
-    fi
-
     local cache="$stage" base=${XDG_CACHE_HOME:-}
     if [[ $base != /* ]]; then base=${HOME:+$HOME/.cache}; fi
     if [[ -n "$base" ]]; then
@@ -49,5 +44,14 @@ fetch_pjrt_file() (
         cp --reflink=auto -- "$cache/$file" "$stage/$file"
         verify_pjrt_file "$stage/$file" "$checksum" "$cache/$file"
     fi
-    mv -fT -- "$stage/$file" "$file"
 )
+
+fetch_pjrt_file() {
+    local file=$1 checksum=$2 url=$3
+    if [[ -e "$file" ]]; then
+        verify_pjrt_file "$file" "$checksum"
+        return
+    fi
+    stage_pjrt_download "$file" "$checksum" "$url"
+    mv -fT -- "$stage/$file" "$file"
+}

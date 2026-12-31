@@ -13,6 +13,8 @@ pub struct Recipe {
     stop_after: u64 = 0
     validate_every: u64 = 0
     check_finite: bool = false
+    prefetch: bool = false
+    profile_memory: bool = false
     routes: str = ""
 }
 

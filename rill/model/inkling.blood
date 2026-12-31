@@ -1,0 +1,65 @@
+namespace erythro
+
+/// Grug stores one key-aligned band of extent + 128 columns per head and token.
+/// The position projection is input-major and the distance bank is shared by all heads.
+pub fn inkling_band(x: Tensor, r_proj: Tensor, proj: Tensor) -> Tensor needs { Trace } {
+    let block: u64 = 128
+    assert x.rank() == 3 && proj.rank() == 2 && r_proj.rank() == 2
+    let s = x.shape()
+    let rank = proj.shape()[0]
+    let extent = proj.shape()[1]
+    let width = extent + block
+    assert rank > 0 && extent > 0 && s[1] > 0
+    assert s[1] % block == 0 && r_proj.shape()[0] == s[2] && r_proj.shape()[1] % rank == 0
+    let heads = r_proj.shape()[1] / rank
+    let states = x.reshape([s[0] * s[1], s[2]]).dot(r_proj.cast(x.dtype()))
+    let features = states.reshape([s[0], s[1] / block, block, heads, rank])
+    // Phase p addresses distance p + extent - column. Tiling with one
+    // spare column shifts the reversed bank by one more slot per phase.
+    let row = proj.cast(x.dtype()).flip(1).pad(1, 0, block + 1, 0)
+    let repeated = row.expand([rank, block, width + 1], [0, 2])
+    let flat = repeated.reshape([rank, block * (width + 1)]).pad(1, 1, 0, 0)
+    let bank = flat.slice(1, 0, block * width, 1).reshape([rank, block, width])
+    let features_axes = Dimensions { batch: [2], reduce: [4] }
+    let bank_axes = Dimensions { batch: [1], reduce: [0] }
+    let band = contract(features, bank, features_axes, bank_axes)
+    band.permute([1, 3, 2, 0, 4]).reshape([s[0], heads, s[1], width])
+}
+
+/// Expand a band for reference self-attention. Each block sees a different
+/// range of key indices. Crop the padding outside the sequence.
+pub fn inkling_dense(band: Tensor) -> Tensor needs { Trace } {
+    let block: u64 = 128
+    assert band.rank() == 4 && band.shape()[3] > block
+    let length = band.shape()[2]
+    let extent = band.shape()[3] - block
+    assert length > 0 && length % block == 0
+    let result = band
+    for i in 0..(length / block) {
+        let start = i * block
+        let part = band.slice(2, start, start + block, 1)
+        let full = part.pad(3, start, length - start - block, 0)
+        let rows = full.slice(3, extent, extent + length, 1)
+        result = if i == 0 { rows } else { result.concat(rows, 2) }
+    }
+    result
+}
+
+pub fn inkling_probe(dtype: DType) -> Program needs { Trace } {
+    let x = input("x", [2, 384, 16], dtype)
+    let r = input("r_proj", [16, 16], .F32)
+    let p = input("proj", [8, 128], .F32)
+    let band = inkling_band(x, r, p)
+    let bias = inkling_dense(band)
+    let q = input("q", [2, 384, 2, 8], dtype)
+    let k = input("k", [2, 384, 1, 8], dtype)
+    let v = input("v", k.shape(), dtype)
+    let mask = causal_mask(input("segments", [2, 384], .I32), 0)
+    let y = biased_attention(q, align_heads(k, 2), align_heads(v, 2), mask, .F32, .Some(bias))
+    let g = vjp(y, input("cot", y.shape(), dtype), [x, r, p, q, k, v])
+    let b = vjp(band, input("band_cot", band.shape(), dtype), [x, r, p])
+    freeze([band.named("band"), bias.named("bias"), y.named("y"),
+            b[0].named("band_dx"), b[1].named("band_dr_proj"), b[2].named("band_dproj"),
+            g[0].named("dx"), g[1].named("dr_proj"), g[2].named("dproj"),
+            g[3].named("dq"), g[4].named("dk"), g[5].named("dv")])
+}

@@ -1,0 +1,32 @@
+namespace erythro
+
+/// A single typed call returning both the primal and its pullback. Keep the
+/// unreduced router weights live on this side of the call for the router VJP.
+pub struct KernelCall {
+    name: str
+    args: Vec<Tensor>
+    results: Vec<Tensor>
+}
+
+priv fn kernel_text(call: KernelCall, p: Program, types: Vec<str>) -> (str, str) {
+    let args: Vec<str> = []
+    let arg_types: Vec<str> = []
+    let results: Vec<str> = []
+    let result_types: Vec<str> = []
+    let first = call.results[0].id
+    for a in call.args {
+        assert a.id < first
+        args.push("%v${a.id}")
+        arg_types.push(types[a.id].clone())
+    }
+    for i in 0..call.results.len() {
+        let r = call.results[i]
+        assert r.id == first + i && p.equations[r.id].op is .LoopValue
+        results.push("%v${r.id}")
+        result_types.push(types[r.id].clone())
+    }
+    let signature = "(${std.text.join(arg_types, ", ")}) -> (${std.text.join(result_types, ", ")})"
+    let decl = "  func.func private @${call.name}$signature\n"
+    let op = "    ${std.text.join(results, ", ")} = func.call @${call.name}(${std.text.join(args, ", ")}) : $signature\n"
+    (decl, op)
+}

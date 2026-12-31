@@ -48,6 +48,7 @@ PYBIND11_MODULE(_erythro_pjrt, m) {
            py::arg("partitions") = 1, py::arg("logical_cpu") = false)
       .def_readonly("platform", &Runtime::platform)
       .def("compile", &Runtime::compile)
+      .def("register_ffi", &Runtime::register_ffi)
       .def("put", &put_array, py::arg("array"), py::arg("axis") = -1);
   py::class_<Array>(m, "Buffer")
       .def("read", &read_array)

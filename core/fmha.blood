@@ -1,0 +1,128 @@
+namespace erythro
+
+/// Causal BF16 self-attention on CUDA, one sequence per row. Inputs use
+/// [batch, sequence, heads, width]. Each query group shares one K/V head.
+/// The pullback reduces broadcast gradients back to the original K/V shape.
+pub fn fmha(q: Tensor, k: Tensor, v: Tensor) -> Tensor needs { Trace } {
+    let s = q.shape()
+    assert s.len() == 4 && s[3] % 8 == 0 && s[3] <= 128
+    assert k.rank() == 4 && k.shape() == v.shape() && s[2] % k.shape()[2] == 0
+    assert q.dtype() == .BF16 && k.dtype() == .BF16 && v.dtype() == .BF16
+    let keys = align_heads(k, s[2])
+    let values = align_heads(v, s[2])
+    assert keys.shape() == s && values.shape() == s
+    bind(.Fmha(q, keys, values), s, .BF16)
+}
+
+priv fn fmha_pullback(mut grads: Vec<Option<Tensor>>, q: Tensor, k: Tensor, v: Tensor, y: Tensor, g: Tensor) needs { Trace } {
+    let s = q.shape()
+    let dims: Vec<u64> = [s[0], s[2], s[1], s[3]]
+    let dq = bind(.FmhaGrad(y, g), dims, .BF16)
+    let dk = bind(.Sibling(dq, 1), dims, .BF16)
+    let dv = bind(.Sibling(dq, 2), dims, .BF16)
+    accumulate(mut grads, q, dq.permute([0, 2, 1, 3]))
+    accumulate(mut grads, k, dk.permute([0, 2, 1, 3]))
+    accumulate(mut grads, v, dv.permute([0, 2, 1, 3]))
+}
+
+// XLA DotDimensionNumbers for BSHD inputs and BHSS scores. The right
+// operand is always BSHD, the left can be either BSHD or the scores.
+priv fn fmha_dot(name: str, left: u64, right: u64, heads: u64) -> str {
+    let s = "\"${name}_dot_dimension_numbers\":{"
+    s.push("\"lhs_contracting_dimensions\":[\"$left\"],\"rhs_contracting_dimensions\":[\"$right\"],")
+    s.push("\"lhs_batch_dimensions\":[\"0\",\"$heads\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]}")
+    s
+}
+
+// CudnnfMHABackendConfig from xla/service/gpu/backend_configs.proto.
+// Wire convention follows gomlx/go-xla (ad7f91d), compute/xla/flash.go.
+// The intermediate shape describes the logical scores, never an allocation.
+priv fn fmha_config(dims: Vec<u64>, backward: bool) -> str {
+    let scale = std.f32.pow(dims[3].to_f32(), -0.5)
+    let scores: Vec<str> = ["${dims[0]}", "${dims[2]}", "${dims[1]}", "${dims[1]}"]
+    let shape = std.json.encode(scores)
+    let s = r#"{"operation_queue_id":"0","cudnn_fmha_backend_config":{"#
+    s.push(r#""algorithm":{"algo_id":"0","math_type":"TENSOR_OP_MATH","tuning_knobs":{"17":"1","24":"0"},"is_cudnn_frontend":true,"workspace_size":"0"},"#)
+    s.push("\"fmha_scale\":${std.json.encode(scale)},")
+    s.push("\"intermediate_tensor_shape\":{\"element_type\":\"BF16\",\"dimensions\":$shape,")
+    s.push(r#""layout":{"minor_to_major":["3","2","1","0"]},"is_dynamic_dimension":[false,false,false,false]},"#)
+    s.push(r#""is_flash_attention":true,"mask_type":"CAUSAL","dropout_rate":0,"max_seg_per_batch":1,"#)
+    // Match strict_options before XLA fingerprints repeated calls. Otherwise
+    // cuDNN sets this bit only on the first backward call it compiles and a
+    // later layer reuses the workspace with a different graph fingerprint.
+    if backward { s.push(r#""force_deterministic":true,"#) }
+    let dots: Vec<str> = if backward {
+        [
+            fmha_dot("bmm1_grad_gemm1", 2, 1, 1), fmha_dot("bmm1_grad_gemm2", 3, 1, 1),
+            fmha_dot("bmm2_grad_gemm1", 2, 1, 1), fmha_dot("bmm2_grad_gemm2", 3, 3, 2),
+        ]
+    } else {
+        [fmha_dot("bmm1", 3, 3, 2), fmha_dot("bmm2", 3, 1, 1)]
+    }
+    s.push(std.text.join(dots, ","))
+    s.push("}}")
+    s.replace("\"", "\\22")
+}
+
+// XLA expects BSHD operands and BHSD results with S and H swapped in the
+// physical layout. Scratch is local and never crosses a sharding boundary.
+priv fn fmha_types(dims: Vec<u64>, backward: bool) -> (Vec<str>, Vec<str>) {
+    let x = "tensor<${dims[0]}x${dims[1]}x${dims[2]}x${dims[3]}xbf16>"
+    let y = "tensor<${dims[0]}x${dims[2]}x${dims[1]}x${dims[3]}xbf16>"
+    let stats = "tensor<${dims[0]}x${dims[2]}x${dims[1]}xf32>"
+    if backward {
+        return ([x.clone(), x.clone(), x.clone(), stats, x.clone(), x], [y.clone(), y.clone(), y])
+    }
+    ([x.clone(), x.clone(), x], [y, stats])
+}
+
+priv fn fmha_text(p: Program, id: u64, forward: u64, cot: Option<Tensor>) -> str {
+    let .Fmha(q, k, v) = p.equations[forward].op else { assert false }
+    let dims = p.equations[forward].shape.clone()
+    let backward = cot is .Some(_)
+    let (inputs, outputs) = fmha_types(dims, backward)
+    let bshd = ffi_layout([3, 2, 1, 0])
+    let bhsd = ffi_layout([3, 1, 2, 0])
+    let bhs = ffi_layout([2, 1, 0])
+    let target = r#"__cudnn$fmhaSoftmax"#
+    let args = "%v${q.id}, %v${k.id}, %v${v.id}"
+    let layouts = "$bshd, $bshd, $bshd"
+    let result_layouts = "$bhsd, $bhs"
+    let result = "transpose %partial$id#0, dims = [0, 2, 1, 3] : (${outputs[0]}) -> ${inputs[0]}"
+    if cot is .Some(g) {
+        // Reuse the exact log-sum-exp statistics and output of this forward.
+        target.push("Backward")
+        args.push(", %partial$forward#1, %v${g.id}, %v$forward")
+        layouts.push(", $bhs, $bshd, $bshd")
+        result_layouts = "$bhsd, $bhsd, $bhsd"
+        result = "reshape %partial$id#0 : (${outputs[0]}) -> ${outputs[0]}"
+    }
+    let prefix = ""
+    let suffix = ""
+    let symbol = "%partial$id"
+    // XLA sees an opaque call. Express per-shard execution explicitly so
+    // neither the custom call nor its saved statistics gather the global batch.
+    if p.fmha_axis is .Some(axis) {
+        assert axis.size > 0 && dims[0] % axis.size == 0
+        dims[0] /= axis.size
+        let (local_in, local_out) = fmha_types(dims, backward)
+        let data = layout_text([axis.name.clone(), "", "", ""])
+        let stats = layout_text([axis.name.clone(), "", ""])
+        let ins = Vec.filled<str>(inputs.len(), data.clone())
+        let outs = Vec.filled<str>(outputs.len(), data)
+        if backward { ins[3] = stats.clone() } else { outs[1] = stats.clone() }
+        let names = ["%in$i" for i in 0..inputs.len()]
+        let params = ["${names[i]}: ${local_in[i]}" for i in 0..inputs.len()]
+        prefix = "$symbol:${outputs.len()} = sdy.manual_computation($args) in_shardings=[${std.text.join(ins, ", ")}] out_shardings=[${std.text.join(outs, ", ")}] "
+        prefix.push("manual_axes={${std.json.encode(axis.name)}} (${std.text.join(params, ", ")}) {\n      ")
+        args = std.text.join(names, ", ")
+        symbol = "%kernel"
+        suffix = "\n      sdy.return ${components(symbol, outputs.len(), 0)} : ${std.text.join(local_out, ", ")}\n    }"
+        suffix.push(" : (${std.text.join(inputs, ", ")}) -> (${std.text.join(outputs, ", ")})")
+    }
+    let config = fmha_config(dims, backward)
+    let (params, results) = fmha_types(dims, backward)
+    let attrs = "api_version = 2 : i32, backend_config = \"$config\", operand_layouts = [$layouts], result_layouts = [$result_layouts, ${ffi_layout([0])}]"
+    let call = "$symbol:${results.len()+1} = stablehlo.custom_call @$target($args) {$attrs}"
+    "$prefix$call : (${std.text.join(params, ", ")}) -> (${std.text.join(results, ", ")}, tensor<0xui8>)$suffix\n    %v$id = stablehlo.$result"
+}

@@ -109,9 +109,9 @@ def fixture(path, task, seed, count):
 def harness_hash(folder, edit):
     """Detect accidental edits to the compiler, runner or verification script."""
     digest = hashlib.sha256()
-    for path in sorted([*folder.glob("*.py"), *folder.glob("*.blood")]):
-        if path.name != edit:
-            digest.update(path.name.encode())
+    for path in sorted([*folder.glob("*.py"), *folder.rglob("*.blood")]):
+        if path != folder / edit:
+            digest.update(path.relative_to(folder).as_posix().encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -121,9 +121,13 @@ def prepare(folder, engine, task):
     folder.mkdir()
     if engine == "blood":
         subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
-        for path in [*ROOT.glob("*.blood"), ROOT / "host.py", ROOT / "AGENTS.md"]:
-            if path.name != "main.blood":
-                shutil.copyfile(path, folder / path.name)
+        for package in [".", "core", "rill", "rill/model"]:
+            (folder / package).mkdir(exist_ok=True)
+            for path in (ROOT / package).glob("*.blood"):
+                if path != ROOT / "main.blood":
+                    shutil.copyfile(path, folder / path.relative_to(ROOT))
+        for name in ["host.py", "artifact.py", "AGENTS.md"]:
+            shutil.copyfile(ROOT / name, folder / name)
         shutil.copyfile(HERE / "blood.in", folder / "main.blood")
         edit = "edit.blood"
         (folder / edit).write_text(BLOOD)

@@ -1,6 +1,6 @@
 # Train a mixture of experts without Grug
 
-The [Blood decoder](llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with [the native MoE trial](PJRT.md#train-a-mixture-of-experts-on-two-files) for a Python-free run or activate the [core CPU environment](VALIDATION.md#install-the-jax-cpu-environment) for the commands below.
+The [Blood decoder](rill/model/llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with [the native MoE trial](PJRT.md#train-a-mixture-of-experts-on-two-files) for a Python-free run or activate the [core CPU environment](VALIDATION.md#install-the-jax-cpu-environment) for the commands below.
 
 ## Compare a dense and a sparse decoder
 
@@ -17,7 +17,7 @@ To train on local bytes, use a vocabulary of at least 256 and pass separate trai
 ```sh
 python standalone.py \
   --config '{"compute":"fp32","donate":true,"audit":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}' \
-  --steps 24 --seed 31 --seed 17 --seed 37 --files llama.blood trace.blood
+  --steps 24 --seed 31 --seed 17 --seed 37 --files rill/model/llama.blood core/trace.blood
 ```
 
 ## Set the routing policy
@@ -31,7 +31,7 @@ python standalone.py \
 
 `model.hidden` sets the width of each expert and of any leading dense layer. Router weights have shape `[experts, width]`. Expert weights have shape `[experts, out, in]`. Scanning stacks a leading layer dimension. AdamW updates the whole bank, so a weight can change through momentum or weight decay even when no token selects that expert. With Hyperball, the router uses Adam and each expert projection keeps its own Frobenius norm.
 
-[Routing](snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
+[Routing](rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
 
 Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.layers.N.mlp.counts` on the forward-only `score` graph. N is the zero-based layer number including any dense prefix. Routes have shape `[batch, length, k]`. Counts include every position that executed the block, even ones with zero loss weight. They sum to `batch × length × k` per routed layer. The standalone runner reports the final validation histograms under `trials[].expert_counts`. Inspect these histograms across batches to find unused experts.
 

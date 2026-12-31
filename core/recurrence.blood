@@ -1,0 +1,214 @@
+namespace erythro
+
+/// A pure, first-order recurrence. The first input is carry; each other
+/// argument acquires a time dimension whenever a scan wraps this step.
+pub struct Recurrence {
+    priv level: u64
+    priv inputs: Vec<Port>
+    priv grads: Vec<Port>
+    priv tape: Port
+    priv definitions: str
+}
+
+pub fn recurrence(carry: Tensor, result: Tensor) -> Recurrence needs { Trace } {
+    assert carry.id == 0 && carry.is_float()
+    assert carry.shape() == result.shape() && carry.dtype() == result.dtype()
+    let p = freeze([result.named("result")])
+    validate_constraints(p, .None)
+    let args: Vec<Tensor> = []
+    let names: Vec<str> = []
+    for i in 0..p.equations.len() {
+        let eq = p.equations[i]
+        // Separate forward and reverse functions must be self-contained.
+        assert !(eq.op is .Custom(_, _, _, _) | .Objective(_, _, _, _) | .Packed(_, _, _, _, _) | .LoopValue)
+        if eq.op is .Input(name) {
+            assert name != "cot"
+            let x = Tensor { id: i }
+            if x.is_float() {
+                args.push(x)
+                names.push("grad/$name")
+            }
+        }
+    }
+    assert !args.is_empty() && args[0] == carry
+    let seed = input("cot", result.shape(), result.dtype())
+    let grads = vjp(result, seed, args)
+    let back = freeze([grads[i].named(names[i]) for i in 0..grads.len()])
+    let f = function(p, "private @forward0", .None)
+    let b = function(back, "private @reverse0", .None)
+    Recurrence { level: 0, inputs: f.inputs.clone(), grads: b.outputs.clone(),
+                 tape: f.inputs[0].clone(), definitions: "${f.mlir}${b.mlir}" }
+}
+
+priv fn stacked(row: Port, n: u64) -> Port {
+    Port { name: row.name.clone(), dtype: row.dtype.clone(), shape: prepend(n, row.shape) }
+}
+
+priv fn joined_types(ports: Vec<Port>) -> str {
+    std.text.join([port_type(x) for x in ports], ", ")
+}
+
+priv fn write_row(mut s: str, row: Port, stack: Port, value: str, prior: str, out: str) {
+    let indices = "%index"
+    let indices_types = "tensor<i32>"
+    for _ in row.shape {
+        indices.push(", %zero")
+        indices_types.push(", tensor<i32>")
+    }
+    let full = port_type(stack)
+    let slot = port_type(stacked(row, 1))
+    s.push("      ${out}_slice = stablehlo.reshape $value : (${port_type(row)}) -> $slot\n")
+    s.push("      $out = stablehlo.dynamic_update_slice $prior, ${out}_slice, $indices : ($full, $slot, $indices_types) -> $full\n")
+}
+
+priv fn forward_call(mut s: str, body: Recurrence, args: Vec<str>) -> str {
+    let types = joined_types(body.inputs)
+    let c = port_type(body.inputs[0])
+    let values = std.text.join(args, ", ")
+    if body.level == 0 {
+        s.push("      %y = func.call @forward0($values) : ($types) -> $c\n")
+        return "%y"
+    }
+    s.push("      %f:2 = func.call @forward${body.level}($values) : ($types) -> ($c, ${port_type(body.tape)})\n")
+    "%f#0"
+}
+
+priv fn reverse_call(mut s: str, body: Recurrence, args: Vec<str>, seed: str) {
+    let rows = args.clone()
+    let inputs = body.inputs.clone()
+    if body.level > 0 {
+        // Reconstruct the inner tape for just the current outer iteration.
+        let _ = forward_call(mut s, body, args)
+        rows[0] = "%f#1"
+        inputs[0] = body.tape.clone()
+    }
+    rows.push(seed.clone())
+    inputs.push(body.inputs[0].clone())
+    s.push("      %vjp:${body.grads.len()} = func.call @reverse${body.level}(${std.text.join(rows, ", ")}) : (${joined_types(inputs)}) -> (${joined_types(body.grads)})\n")
+}
+
+/// Wrap both functions. Save incoming carries and scatter each input cotangent
+/// back to its original time index, including when the body is another scan.
+pub fn Recurrence.scan(body: Recurrence, steps: u64) -> Recurrence {
+    assert steps > 0 && steps <= 2147483647
+    let level = body.level + 1
+    let inputs = body.inputs.clone()
+    let grads = body.grads.clone()
+    let tape = stacked(inputs[0], steps)
+    let carry = port_type(inputs[0])
+    let history = port_type(tape)
+    let args: Vec<str> = ["%state"]
+    let slices = ""
+    let tail = ""
+    for i in 1..inputs.len() {
+        inputs[i] = stacked(body.inputs[i], steps)
+        tail.push(", %arg$i: ${port_type(inputs[i])}")
+        args.push("%row$i")
+        slice_row(mut slices, i, body.inputs[i], inputs[i], args[i])
+    }
+    let s = body.definitions.clone()
+    let constants = "    %zero = stablehlo.constant dense<0> : tensor<i32>\n    %one = stablehlo.constant dense<1> : tensor<i32>\n    %n = stablehlo.constant dense<$steps> : tensor<i32>\n"
+    s.push("  func.func private @forward$level(%arg0: $carry$tail) -> ($carry, $history) {\n")
+    s.push(constants)
+    s.push("    %empty = stablehlo.constant dense<0.0> : $history\n")
+    s.push("    %loop:3 = stablehlo.while(%index = %zero, %state = %arg0, %history = %empty) : tensor<i32>, $carry, $history\n")
+    s.push("    cond {\n      %more = stablehlo.compare LT, %index, %n, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n      stablehlo.return %more : tensor<i1>\n    } do {\n")
+    s.push(slices)
+    write_row(mut s, inputs[0], tape, "%state", "%history", "%saved")
+    let y = forward_call(mut s, body, args)
+    s.push("      %next = stablehlo.add %index, %one : tensor<i32>\n")
+    s.push("      stablehlo.return %next, $y, %saved : tensor<i32>, $carry, $history\n    }\n")
+    s.push("    return %loop#1, %loop#2 : $carry, $history\n  }\n")
+
+    for i in 1..grads.len() { grads[i] = stacked(body.grads[i], steps) }
+    s.push("  func.func private @reverse$level(%arg0: $history$tail, %seed: $carry) -> (${joined_types(grads)}) {\n")
+    s.push(constants)
+    let init = "%left = %n, %g = %seed"
+    for i in 1..grads.len() {
+        s.push("    %blank$i = stablehlo.constant dense<0.0> : ${port_type(grads[i])}\n")
+        init.push(", %grad$i = %blank$i")
+    }
+    let types = joined_types(grads)
+    let count = grads.len() + 1
+    s.push("    %loop:$count = stablehlo.while($init) : tensor<i32>, $types\n")
+    s.push("    cond {\n      %more = stablehlo.compare GT, %left, %zero, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n      stablehlo.return %more : tensor<i1>\n    } do {\n")
+    s.push("      %index = stablehlo.subtract %left, %one : tensor<i32>\n")
+    s.push(slices)
+    slice_row(mut s, 0, inputs[0], tape, "%state")
+    reverse_call(mut s, body, args, "%g")
+    let values = if grads.len() == 1 { "%vjp" } else { "%vjp#0" }
+    for i in 1..grads.len() {
+        write_row(mut s, body.grads[i], grads[i], "%vjp#$i", "%grad$i", "%saved$i")
+        values.push(", %saved$i")
+    }
+    s.push("      stablehlo.return %index, $values : tensor<i32>, $types\n    }\n")
+    s.push("    return ${components("%loop", count, 1)} : $types\n  }\n")
+    Recurrence { level, inputs, grads, tape, definitions: s }
+}
+
+priv fn Recurrence.artifact(body: Recurrence, layout: Option<Mesh>) -> Artifact {
+    assert body.level > 0
+    let inputs = body.inputs.clone()
+    let outputs = body.grads.clone()
+    let carry = body.inputs[0]
+    inputs.push(Port { name: "cot", shape: carry.shape.clone(), dtype: carry.dtype.clone() })
+    let result = Port { name: "result", shape: carry.shape.clone(), dtype: carry.dtype.clone() }
+    let signature: Vec<str> = []
+    let args: Vec<str> = []
+    for i in 0..inputs.len() {
+        signature.push(scan_arg(mut inputs[i], "%arg$i", layout, .None))
+        if i < body.inputs.len() { args.push("%arg$i") }
+    }
+    outputs.push(move result)
+    let types: Vec<str> = []
+    for i in 0..outputs.len() {
+        let ty = port_type(outputs[i])
+        if layout is .Some(mesh) {
+            let attr = annotate(mut outputs[i], mesh.outputs, mesh)
+            ty.push(" {$attr}")
+        }
+        types.push(move ty)
+    }
+    let s = "${body.definitions}  func.func public @main(${std.text.join(signature, ", ")}) -> (${std.text.join(types, ", ")}) {\n"
+    let state = forward_call(mut s, body, args)
+    args[0] = "%f#1"
+    args.push("%arg${body.inputs.len()}")
+    let backward = inputs.clone()
+    backward[0] = body.tape.clone()
+    let n = body.grads.len()
+    s.push("    %g:$n = func.call @reverse${body.level}(${std.text.join(args, ", ")}) : (${joined_types(backward)}) -> (${joined_types(body.grads)})\n")
+    s.push("    return ${components("%g", n, 0)}, $state : ${joined_types(outputs)}\n  }\n")
+    Artifact { inputs, outputs, mlir: s }
+}
+
+pub fn Recurrence.lower(body: Recurrence) -> Artifact {
+    let result = body.artifact(.None)
+    result.mlir = "module {\n${result.mlir}}\n"
+    result
+}
+
+pub fn Recurrence.partition(body: Recurrence, mesh: Mesh) -> Artifact {
+    partitioned_module(mesh, body.artifact(.Some(mesh.clone())))
+}
+
+pub fn recurrence_probe(partitioned: bool) -> Artifact needs { Trace } {
+    let h = input("state", [4, 3], .F32)
+    let w = input("weight", [3, 3], .F32)
+    let x = input("x", [4, 3], .F32)
+    let gate = input("enabled", [4], .Bool).expand(h.shape(), [0])
+    let y = gate.choose(h.dot(w).add(x).sin(), h)
+    let scan = recurrence(h, y).scan(3).scan(2)
+    if !partitioned { return scan.lower() }
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    inputs.insert("state", ["data", ""])
+    inputs.insert("x", ["", "", "data", ""])
+    inputs.insert("enabled", ["", "", "data"])
+    inputs.insert("weight", ["", "", "", ""])
+    inputs.insert("cot", ["data", ""])
+    outputs.insert("result", ["data", ""])
+    outputs.insert("grad/state", ["data", ""])
+    outputs.insert("grad/x", ["", "", "data", ""])
+    outputs.insert("grad/weight", ["", "", "", ""])
+    scan.partition(Mesh { axes: [Axis { name: "data", size: 2 }], inputs, outputs })
+}

@@ -6,7 +6,7 @@
 
 Which model designs deserve a long training run? One way to find out is to try many ideas on tiny models first. When training takes only seconds, building the computation graph and checking that an edit did what you intended can take most of the time.
 
-**Erythro aims to make each new training graph cheap to build.** It takes over work that [JAX](https://github.com/jax-ml/jax) usually does in Marin’s training stack. It traces the [model](llama.blood) and [optimizer](optimizer.blood), computes derivatives, and emits [StableHLO](https://openxla.org/stablehlo/spec) for XLA to compile. You can check the Blood code and inspect the graph on CPU, then reuse the compiled training step across batches and seeds.
+**Erythro aims to make each new training graph cheap to build.** It takes over work that [JAX](https://github.com/jax-ml/jax) usually does in Marin’s training stack. It traces the [model](rill/model/llama.blood) and [optimizer](rill/model/optimizer.blood), computes derivatives, and emits [StableHLO](https://openxla.org/stablehlo/spec) for XLA to compile. You can check the Blood code and inspect the graph on CPU, then reuse the compiled training step across batches and seeds.
 
 **Rill makes it easier to tell whether the change helped.** Say you change how a mixture-of-experts (MoE) model assigns tokens to experts. Did the work spread out more evenly? Did predictions improve? Rill trains both versions on the same examples and seeds so you can answer those questions separately. You can also [trace each token’s route](rill/README.md#observe-expert-routing) and [resume a run](rill/README.md#a-reproducible-edit).
 
@@ -35,7 +35,7 @@ Try changing `candidate.balance` in `benchmarks/balance/code.json` from `0.01` t
 
 The project grew out of [Marin’s experiments with Levanter](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired Erythro, which was written from scratch. [PithTrain](https://arxiv.org/abs/2605.31463) inspired Rill’s focus on measuring the effort a coding agent spends understanding and changing a trainer.
 
-Rill runs on CPU or [one NVIDIA GPU](rill/README.md#one-nvidia-gpu). Its [data-parallel training path](rill/README.md#local-data-parallelism) has been tested on logical CPU devices. Multi-GPU validation is pending. Erythro’s separate [multi-GPU experiments](BELAY.md) use JAX and kernels from Grug, Marin’s reference trainer. For Marin research, use small runs to narrow the choices and confirm promising designs in Grug. [The two trainers sometimes rank the same designs differently](SEARCH.md#how-stable-are-the-rankings).
+Rill runs on CPU and [NVIDIA GPUs](rill/README.md#one-nvidia-gpu). We’ve checked [data-parallel MoE training](rill/README.md#local-data-parallelism) on one, two and eight H100s. For longer sequences, try [cuDNN FlashAttention](rill/README.md#measure-gpu-performance). For repeated trials, [reuse compiled programs](PJRT.md#reuse-compiled-programs). Erythro’s separate [multi-GPU experiments](BELAY.md) use JAX and kernels from Grug, Marin’s reference trainer. For Marin research, use small runs to narrow the choices and confirm promising designs in Grug. [The two trainers sometimes rank the same designs differently](SEARCH.md#how-stable-are-the-rankings).
 
 ## Explore the project
 
@@ -43,6 +43,7 @@ Rill runs on CPU or [one NVIDIA GPU](rill/README.md#one-nvidia-gpu). Its [data-p
 | --- | --- |
 | Train on my own data | [Rill guide](rill/README.md) · [MoE recipes](MOE.md) |
 | Change a model or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit with JAX](VALIDATION.md) · [Architecture variants](VARIANTS.md) |
+| Use Erythro without the decoder | [Standalone core](VALIDATION.md#use-erythro-without-the-decoder) · [Small example](check_core.sh) |
 | Understand the compiler | [Arrays and gradients](ARRAYS.md) · [How a step reaches XLA](VALIDATION.md#how-a-training-step-reaches-xla) · [Native runtime](PJRT.md) |
 | Compare research workflows | [Architecture search](SEARCH.md) · [Agent benchmarks](benchmarks/ate/README.md) · [Edit tasks](AGENTBENCH.md) · [Results and limitations](https://github.com/hammer/erythro/issues/11) |
 | Study GPU performance | [Belay timings and memory](BELAY.md#where-does-erythro-save-time-or-memory) · [Custom kernels](FFI.md) · [Expert parallelism](EXPERTS.md) |

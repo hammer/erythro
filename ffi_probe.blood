@@ -1,0 +1,23 @@
+namespace erythro
+
+/// Uneven masked rows, column-major activations and a vector parameter.
+priv fn ffi_probe(remat: bool) -> Program needs { Trace } {
+    let x = input("x", [7, 5], .F32)
+    let w = input("weight", [5], .F32)
+    let mask = input("mask", [7], .I32)
+    let op = FfiCall {
+        target: "erythro_gate"
+        backward: "erythro_gate_vjp"
+        attributes: [.Float("scale", 0.75), .Integer("enabled", 2)]
+        layouts: [[0, 1], [0], [0], [0, 1]]
+        alias: .Some(0)
+    }
+    let c = checkpoint()
+    let gated = op.apply([x, w, mask], x.shape(), .F32)
+    let residual = x.add(gated.mul(gated).scale(0.5))
+    let y = if remat { c.finish(residual, []) } else { residual }
+    let norm = FfiCall { target: "erythro_norm2", backward: "erythro_norm2_vjp" }
+    let loss = norm.apply([y], [], .F32)
+    let g = vjp(loss, input("cot", [], .F32), [x, w])
+    freeze([y.named("output"), loss.named("loss"), g[0].named("dx"), g[1].named("dweight")])
+}

@@ -43,6 +43,7 @@ def build(directory):
                 directory,
                 ROOT / "pjrt.cc",
                 "-ldl",
+                "-lcrypto",
                 "-o",
                 output,
             ],

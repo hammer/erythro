@@ -2,8 +2,6 @@ Package {
     name: "erythro"
     version: "0.1.0"
     entry: "erythro.main"
-    ffi: Ffi {
-        symbols: ["dlopen", "dlsym", "dlerror", "dlclose", "@indirect"]
-        linux: Link { libs: ["dl"] }
-    }
+    deps: [Dep { name: "erythro_core", allow_ffi: true }, Dep { name: "erythro_model", allow_ffi: true }]
+    ffi: Ffi { symbols: ["@indirect"] }
 }

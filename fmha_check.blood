@@ -1,0 +1,56 @@
+namespace erythro
+
+// Compare against explicit FP32 grouped attention with a materialized causal
+// mask. Both paths see identical BF16-rounded input data and cotangents.
+priv fn relative_l2(x: Tensor, reference: Tensor) -> Tensor needs { Trace } {
+    let delta = x.cast(.F32).sub(reference)
+    delta.mul(delta).total().div(reference.mul(reference).total()).sqrt()
+}
+
+priv fn fmha_errors(kv: u64, width: u64) -> Artifact needs { Trace } {
+    let q = input("q", [2, 128, 4, width], .F32).cast(.BF16)
+    let k = input("k", [2, 128, kv, width], .F32).cast(.BF16)
+    let v = input("v", k.shape(), .F32).cast(.BF16)
+    let cot = input("cot", q.shape(), .F32).cast(.BF16)
+    let y = fmha(q, k, v)
+    let g = vjp(y, cot, [q, k, v])
+    let mask = causal_mask(scalar(0.0).cast(.I32).expand([2, 128], []), 0)
+    let wide: Vec<Tensor> = [q.cast(.F32), k.cast(.F32), v.cast(.F32)]
+    let reference = attention(wide[0], wide[1], wide[2], mask, .F32)
+    let expected = vjp(reference, cot.cast(.F32), wide)
+    let graph = freeze([
+        relative_l2(y, reference).named("y"), relative_l2(g[0], expected[0]).named("dq"),
+        relative_l2(g[1], expected[1]).named("dk"), relative_l2(g[2], expected[2]).named("dv")
+    ])
+    graph.precision = "HIGHEST"
+    graph.lower()
+}
+
+priv fn fmha_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    let errors: Map<str, f32> = Map.new()
+    let rng = std.rand.seeded(81)
+    for kv in [4u64, 2u64] {
+        let width = if kv == 4 { 64u64 } else { 128u64 }
+        let graph = provide { Trace.Local } { fmha_errors(kv, width) }
+        let step = p.prepare(graph)?
+        let feed: Map<str, u64> = Map.new()
+        for port in step.inputs {
+            let values = Vec.with_capacity<f32>(volume(port.shape))
+            for _ in 0..volume(port.shape) { values.push(rng.normal_f32()) }
+            feed.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+        }
+        let outputs = p.execute(step, feed)?
+        for port in step.outputs {
+            let name = "kv$kv/d$width/${port.name}"
+            let error = p.read_f32(get_buffer(outputs, port.name)?, [])?[0]
+            // Same relative L2 threshold as the GPU checks in check_attention.py.
+            if !(error < 0.04) {
+                std.sys.Stdio.eprintln("FMHA $name relative L2 error $error exceeds tolerance")
+                fail PjrtError.InvalidTrial
+            }
+            errors.insert(name.clone(), error)
+        }
+        p.keep(Map.new())?
+    }
+    std.sys.Stdio.write_out("{\"relative_l2\":${std.json.encode(errors)}}")?
+}

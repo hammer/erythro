@@ -1,0 +1,111 @@
+namespace erythro
+
+/// Per-program layout. The decoder partitions batches over one named
+/// axis, with optional storage sharding of the large projection matrices.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Training {
+    model: Llama = Llama {}
+    compute: str = "bf16"
+    precision: str = "DEFAULT"
+    donate: bool = false
+    microbatches: u64 = 1
+    qk_mult: f32 = 1.0
+    runtime_scale: bool = false
+    scan_layers: bool = false
+    remat_layers: bool = false
+    linked_attention: bool = false
+    /// Fused causal attention on CUDA. Each row holds one sequence.
+    cudnn_attention: bool = false
+    audit: bool = false
+    trace_routes: bool = false
+    balance: f32 = 0.0
+    linked_embedding: bool = false
+    linked_loss: bool = false
+    vocab_tile: u64 = 8192
+    head_backward: str = "fp32"
+    z_loss: f32 = 1.0e-4
+    optimizer: Adam = Adam {}
+    axes: Vec<Axis> = []
+    batch_axis: str = "data"
+    fsdp: bool = false
+}
+
+priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
+    if name is "tokens" | "weights" | "segments" {
+        if c.microbatches > 1 { return ["", c.batch_axis.clone(), ""] }
+        return [c.batch_axis.clone(), ""]
+    }
+    if name.ends_with(".routes") || name.ends_with(".gates") { return [c.batch_axis.clone(), "", ""] }
+    if name is "hidden" | "dx" { return [c.batch_axis.clone(), "", ""] }
+    if name.contains(".mlp.experts.") {
+        let dims: Vec<str> = Vec.filled(rank, "")
+        if c.fsdp {
+            let width_axis = if name.ends_with(".down_proj.weight") { rank - 2 } else { rank - 1 }
+            dims[width_axis] = c.batch_axis.clone()
+        }
+        return dims
+    }
+    if rank == 4 { return [c.batch_axis.clone(), "", "", ""] }
+    if rank == 0 { return [] }
+    if rank == 1 { return [""] }
+    if name.contains("_gated_norm.") || name.ends_with(".attn_gate.weight") {
+        return Vec.filled(rank, "")
+    }
+    if name.ends_with(".uk_proj.weight") || name.ends_with(".uv_proj.weight") {
+        return Vec.filled(rank, "")
+    }
+    if c.scan_layers && name.contains("model.layers.") {
+        if rank == 2 { return ["", ""] }
+        assert rank == 3
+        if !c.fsdp { return ["", "", ""] }
+        if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
+            return ["", c.batch_axis.clone(), ""]
+        }
+        return ["", "", c.batch_axis.clone()]
+    }
+    assert rank == 2
+    if !c.fsdp || name.ends_with("model.embed_tokens.weight") { return ["", ""] }
+    if name.ends_with(".o_proj.weight") || name.ends_with(".down_proj.weight") {
+        return [c.batch_axis.clone(), ""]
+    }
+    ["", c.batch_axis.clone()]
+}
+
+priv fn training_layout(c: Training, p: Program) -> Mesh {
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    let (args, results) = p.ports()
+    for a in args { inputs.insert(a.name.clone(), c.placement(a.name, a.shape.len())) }
+    for r in results { outputs.insert(r.name.clone(), c.placement(r.name, r.shape.len())) }
+    Mesh { axes: c.axes.clone(), inputs, outputs }
+}
+
+priv fn training_program(c: Training) -> Program needs { Trace } {
+    assert c.validation_error() is .None
+    let m = c.model.clone()
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    m.batch = m.batch / c.microbatches
+    let backward: DType = if c.head_backward is "compute" && compute is .Mixed { .BF16 } else { .F32 }
+    let scale = if c.runtime_scale { input("qk_mult", [], .F32) } else { scalar(c.qk_mult) }
+    let config = Vanilla {
+        mult: scale, backward, scan: c.scan_layers, remat: c.remat_layers, linked: c.linked_attention,
+        cudnn: c.cudnn_attention,
+        linked_loss: c.linked_loss, linked_embedding: c.linked_embedding, audit: c.audit,
+        trace_routes: c.trace_routes, balance: c.balance
+    }
+    let p = vanilla_step(m, compute, config, c.z_loss, c.optimizer, c.microbatches)
+    p.donate = c.donate
+    p.precision = c.precision.clone()
+    p
+}
+
+pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
+    lower_training(c, training_program(c))
+}
+
+priv fn lower_training(c: Training, move p: Program) -> Artifact {
+    if c.axes.is_empty() { return p.lower() }
+    if c.cudnn_attention { p.fmha_axis = .Some(c.axes[0].clone()) }
+    p.partition(training_layout(c, p))
+}

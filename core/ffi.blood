@@ -1,0 +1,113 @@
+namespace erythro
+
+/// Typed XLA FFI dictionary attributes shared by both handlers.
+pub enum FfiAttribute { Float(str, f32), Integer(str, i64) }
+
+/// A pure single-result kernel. Its first-order pullback takes the original
+/// operands followed by the result cotangent and returns one gradient per
+/// floating operand, preserving order. Layouts are minor-to-major for each
+/// operand followed by the result. Empty layouts select compact row-major.
+pub struct FfiCall {
+    target: str
+    backward: str
+    attributes: Vec<FfiAttribute> = []
+    layouts: Vec<Vec<u64>> = []
+    alias: Option<u64> = .None
+}
+
+priv fn check_ffi_name(name: str) {
+    assert !name.is_empty()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        assert c == "_".byte(0) || std.text.is_ascii_alpha(c) || (i > 0 && std.text.is_ascii_digit(c))
+    }
+}
+
+pub fn FfiCall.apply(k: FfiCall, args: Vec<Tensor>, shape: Vec<u64>, dtype: DType) -> Tensor needs { Trace } {
+    check_ffi_name(k.target)
+    check_ffi_name(k.backward)
+    let ranks = [x.rank() for x in args]
+    ranks.push(shape.len())
+    let call = k.clone()
+    if call.layouts.is_empty() {
+        for n in ranks { call.layouts.push([n - 1 - i for i in 0..n]) }
+    }
+    assert call.layouts.len() == ranks.len()
+    for i in 0..ranks.len() {
+        let order = call.layouts[i]
+        assert order.len() == ranks[i]
+        for j in 0..ranks[i] { assert order.contains(j) }
+    }
+    if k.alias is .Some(i) {
+        assert i < args.len() && args[i].dtype() == dtype && args[i].shape() == shape
+        assert call.layouts[i] == call.layouts[args.len()]
+    }
+    bind(.CustomCall(std.Box.new(move call), args.clone(), .None), shape, dtype)
+}
+
+priv fn ffi_pullback(mut grads: Vec<Option<Tensor>>, k: std.Box<FfiCall>, args: Vec<Tensor>, cot: Tensor) needs { Trace } {
+    let first: Option<Tensor> = .None
+    let slot: u64 = 0
+    for x in args {
+        if !x.is_float() { continue }
+        let dx = if first is .Some(y) {
+            bind(.Sibling(y, slot), x.shape(), x.dtype())
+        } else {
+            bind(.CustomCall(k.clone(), args.clone(), .Some(cot)), x.shape(), x.dtype())
+        }
+        if first is .None { first = .Some(dx) }
+        accumulate(mut grads, x, dx)
+        slot += 1
+    }
+}
+
+priv fn ffi_config(attrs: Vec<FfiAttribute>) -> str {
+    let config: Vec<str> = []
+    let names: Set<str> = Set.new()
+    for attr in attrs {
+        let (name, value) = match attr {
+            .Float(key, n) => (key.clone(), "0x${std.text.fmt_hex_u64_upper(n.to_bits().to_u64(), 8)} : f32")
+            .Integer(key, n) => (key.clone(), "$n : i64")
+        }
+        check_ffi_name(name)
+        assert names.insert(name.clone())
+        config.push("$name = $value")
+    }
+    "{${std.text.join(config, ", ")}}"
+}
+
+priv fn ffi_layout(dims: Vec<u64>) -> str {
+    "dense<$dims> : tensor<${dims.len()}xindex>"
+}
+
+priv fn ffi_text(p: Program, id: u64, types: Vec<str>, k: FfiCall, args: Vec<Tensor>, cot: Option<Tensor>) -> str {
+    let inputs = args.clone()
+    let outputs: Vec<u64> = []
+    let layouts: Vec<str> = []
+    let target = k.target.clone()
+    let alias = ""
+    if cot is .Some(g) {
+        target = k.backward.clone()
+        inputs.push(g)
+        for i in 0..args.len() {
+            if p.equations[args[i].id].dtype is .F32 | .BF16 {
+                outputs.push(args[i].id)
+                layouts.push(ffi_layout(k.layouts[i]))
+            }
+        }
+    } else {
+        if k.alias is .Some(i) {
+            alias = ", output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = $i, operand_tuple_indices = []>]"
+        }
+        outputs.push(id)
+        layouts.push(ffi_layout(k.layouts[args.len()]))
+    }
+    let operands = std.text.join(["%v${x.id}" for x in inputs], ", ")
+    let params = std.text.join([types[x.id].clone() for x in inputs], ", ")
+    let in_layout = std.text.join([ffi_layout(k.layouts[i]) for i in 0..inputs.len()], ", ")
+    let result = std.text.join([types[i].clone() for i in outputs], ", ")
+    let attrs = "api_version = 4 : i32, backend_config = ${ffi_config(k.attributes)}, operand_layouts = [$in_layout], result_layouts = [${std.text.join(layouts, ", ")}]$alias"
+    let call = "stablehlo.custom_call @$target($operands) {$attrs} : ($params) -> ($result)"
+    if outputs.len() == 1 { return "%v$id = $call" }
+    "%partial$id:${outputs.len()} = $call\n    %v$id = stablehlo.reshape %partial$id#0 : (${types[id]}) -> ${types[id]}"
+}

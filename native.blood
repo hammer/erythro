@@ -19,7 +19,7 @@ priv fn native_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError
         for value in p.read_f32(hvp, shape)? { assert value == 6.0 }
         // A released handle must fail before the plugin can see it.
         p.keep(Map.new())?
-        assert PjrtLib.validate(p.validate, p.client, loss, "f32", []) == 0
+        assert !p.matches_buffer(loss, "f32", [])
     }
     provide { Trace.Local } {
         let logits = input("logits", [2, 4], .F32)
@@ -32,8 +32,8 @@ priv fn native_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError
         let feed: Map<str, u64> = Map.new()
         let zeros: Vec<f32> = Vec.filled(8, 0.0)
         let id = p.put_f32([2, 4], zeros)?
-        assert PjrtLib.validate(p.validate, p.client, id, "i32", [2, 4]) == 0
-        assert PjrtLib.validate(p.validate, p.client, id, "f32", [4, 2]) == 0
+        assert !p.matches_buffer(id, "i32", [2, 4])
+        assert !p.matches_buffer(id, "f32", [4, 2])
         feed.insert("logits", id)
         let results = p.execute(program, feed)?
         assert p.read_i32(get_buffer(results, "routes")?, [2, 2])? == [0, 1, 0, 1]

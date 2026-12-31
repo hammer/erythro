@@ -15,7 +15,7 @@ These CPU measurements are from 30 December 2026. The [reproduction guide](REPRO
 | 26 AdamW steps on one fixed batch | Loss before the first and last updates was 4.07795 and 1.56323. Relative L2 error against Levanter plus Optax over the final 20 losses was 6.57 × 10⁻⁸. Largest absolute state error at step 26 was 5.66 × 10⁻⁷. |
 | Compiled loop with six disabled batches containing NaN loss weights | The 20 active updates matched individual Erythro calls exactly. Resuming from in-memory state at position 13 matched uninterrupted execution on all 64 arrays. |
 
-The [training loop](llama.blood) updates 21 parameter tensors and two moments per parameter, plus the step count. The replay uses a floating-point counter for this short horizon. The threshold was `1e-5 + 1e-5 × abs(reference)` per FP32 element. The 26-step design follows [Marin's small-scale comparison](https://github.com/marin-community/marin-logbooks/blob/2b17db78aedc0a603664238fbfa0bc0c68542d2b/lib/levanter/scripts/bench/bench_llama_native.py#L58-L85). Repeated exposure to one synthetic batch tests optimizer drift. It gives no evidence of generalization.
+The [training loop](rill/model/llama.blood) updates 21 parameter tensors and two moments per parameter, plus the step count. The replay uses a floating-point counter for this short horizon. The threshold was `1e-5 + 1e-5 × abs(reference)` per FP32 element. The 26-step design follows [Marin's small-scale comparison](https://github.com/marin-community/marin-logbooks/blob/2b17db78aedc0a603664238fbfa0bc0c68542d2b/lib/levanter/scripts/bench/bench_llama_native.py#L58-L85). Repeated exposure to one synthetic batch tests optimizer drift. It gives no evidence of generalization.
 
 ### Four logical devices
 

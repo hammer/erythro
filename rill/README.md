@@ -23,7 +23,9 @@ blood build rill.main --release -o rill/run
 
 ## One NVIDIA GPU
 
-The optional CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check also needs `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
+For a host with an NVIDIA driver and no CUDA toolkit, follow [the plugin guide](../PLUGINS.md#nvidia) to install the runtime locally with `./install_cuda.sh --with-runtime .pjrt` and launch via `./pjrt.sh`.
+
+The system CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check also needs `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
 
 ```sh
 ./install_cuda.sh .pjrt
@@ -53,7 +55,29 @@ The [recipe](examples/mesh.json) trains an MoE on 16 sequences per update. Two m
 - Every device holds the full model and optimizer state. The plan reports `resident_state_bytes` per device. Expert routing and balancing use the global microbatch. Route archives preserve the original batch order.
 - Validation runs on the first device with the full held-out batch. The runner currently copies this batch to all devices. A checkpoint saves one copy of the state. Resume with the same topology.
 
-The direct multi-device path has been tested on logical CPU devices. To test CUDA on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`. Multi-GPU correctness and scaling still need measurement.
+We checked the same MoE workload on one, two and eight H100s. The [results](https://github.com/hammer/erythro/issues/13) include expert choices and checkpoint restart. This small batch tests correctness. To train on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`.
+
+## Measure GPU performance
+
+Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head width divisible by 8 and at most 128, and at most one data axis. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
+
+The following checks require a dedicated host. The Python drivers select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
+
+```sh
+blood build --release
+blood build rill.main --release -o rill/run
+# When using the optional bundled runtime, activate it once in this shell.
+source ./cuda_runtime.sh
+activate_cuda_runtime "$PWD/.pjrt"
+export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
+CUDA_VISIBLE_DEVICES=0 ./erythro fmha-check-cuda .pjrt
+python rill/bench_attention.py --pjrt-dir .pjrt --length 4096 --steps 20 --warmup 4 --repeats 3
+python rill/check_mesh.py --pjrt-dir .pjrt --cuda --prefetch
+```
+
+The [benchmark](bench_attention.py) alternates execution order. Check accuracy, synchronized update times and allocator peaks together. A top-level `"profile_memory": true` requests the peak bytes reported by PJRT for each device over the client lifetime. A tool such as `nvidia-smi` also sees the runtime’s reserved memory. Plugins without memory statistics reject this option.
+
+For transfer experiments, use `python rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
 
 ## Find a nonfinite value
 
@@ -65,7 +89,7 @@ Set `check_finite` at the top level of a training recipe when a run diverges. St
 
 Rill checks floating-point inputs and arithmetic during training and validation. On NaN or infinity it reports the first failing check in graph order, including the phase, equation and tensor type. An optimizer overflow can fail the step even when the loss is finite. Rill stops before writing that step to the checkpoint. Intentional masks used to select experts are excluded.
 
-Use `train` or `train-cuda` with one device, no mesh, unrolled layers and one microbatch. Start a new trial with the same seed. The [instrumentation](../finite.blood) changes the graph fingerprint, so an ordinary checkpoint cannot resume into a checked graph.
+Use `train` or `train-cuda` with one device, no mesh, unrolled layers and one microbatch. Start a new trial with the same seed. The [instrumentation](../core/finite.blood) changes the graph fingerprint, so an ordinary checkpoint cannot resume into a checked graph.
 
 ## A reproducible edit
 
@@ -104,21 +128,21 @@ Start with the change you want to make. The modules below are in execution order
 
 | Change | Source |
 |---|---|
-| Accepted inputs and experiment policy | [CLI](main.blood), [Recipe](recipe.blood), [validation](../contracts.blood) |
-| Dataset and initial conditions | [NativeTrial](../native_trial.blood), [example](examples/moe.json) |
-| Compiled programs and layout | [prepare](engine.blood), [Training.compile](../training.blood) |
-| Decoder layers and expert selection | [forward_pass and block](../llama.blood), [Variants](../variants.blood), [auxiliary loss](../balance.blood) |
-| Update graph and optimizer | [vanilla_step and adam_state](../optimizer.blood), [microbatch lowering](../scan.blood), [Hyperball](../hyperball.blood) |
-| Dispatch, reporting and recovery | [Engine.advance](engine.blood), [PJRT](../pjrt.blood), [checkpoints](checkpoint.blood) |
+| Accepted inputs and experiment policy | [CLI](main.blood), [Recipe](recipe.blood), [validation](model/contracts.blood) |
+| Dataset and initial conditions | [NativeTrial](model/native_trial.blood), [example](examples/moe.json) |
+| Compiled programs and layout | [prepare](engine.blood), [Training.compile](model/training.blood) |
+| Decoder layers and expert selection | [forward_pass and block](model/llama.blood), [Variants](model/variants.blood), [auxiliary loss](model/balance.blood) |
+| Update graph and optimizer | [vanilla_step and adam_state](model/optimizer.blood), [microbatch lowering](../core/scan.blood), [Hyperball](model/hyperball.blood) |
+| Dispatch, reporting and recovery | [Engine.advance](engine.blood), [PJRT](../core/pjrt.blood), [checkpoints](checkpoint.blood) |
 
 The step report includes `gradient_norm` before clipping and `clip_scale`, the fraction of the gradient retained. A scale of 1 means no reduction. Both values are null when clipping is disabled. Check these alongside validation loss before changing learning rate.
 
 ## Library boundary
 
-- [Recipe](recipe.blood) validates the [training graph settings](../training.blood), [trial data](../native_trial.blood) and artifact policy. Unknown fields fail decoding.
+- [Recipe](recipe.blood) validates the [training graph settings](model/training.blood), [trial data](model/native_trial.blood) and artifact policy. Unknown fields fail decoding.
 - [Engine](engine.blood) prepares a training graph and scorer. Call `rill.train(client, recipe)` for the complete loop. Call `rill.prepare`, `Engine.advance` and `Engine.evaluate` for an experiment with a custom outer loop. Dedicate one PJRT client to each active trainer. Advancing replaces the live buffers and releases prior temporaries.
-- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [Erythro](../llama.blood) owns the model, [optimizer](../optimizer.blood), automatic differentiation, graph transformations and PJRT binding.
+- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [The model package](model/package.blood) supplies the [decoder](model/llama.blood) and [optimizer](model/optimizer.blood). [Erythro core](../core/package.blood) handles automatic differentiation, graph transformations and PJRT.
 
-Timing fields are monotonic nanoseconds. The update timer includes synchronous dispatch and reading step metrics. It excludes writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
+Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-The package depends on Erythro via its manifest. For a separate checkout, put Erythro at the root of a Blood workspace and register the Rill folder as a second member, as in [workspace.blood](../workspace.blood). The library does not import Python or Grug. The trainer supports local data parallelism. Model state sharding, expert parallelism and cross-host training remain outside Rill.
+To use Rill in a separate workspace, copy `core/` and `rill/` and list `core`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). Both libraries expose the `erythro` namespace. [Rill’s manifest](package.blood) declares both dependencies. The native trainer also needs a [PJRT installation](../PJRT.md). The trainer supports local data parallelism. Model state sharding, expert parallelism and cross-host training remain outside Rill.

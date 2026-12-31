@@ -1,0 +1,27 @@
+namespace erythro
+
+test "cuDNN backward consumes the forward statistics, output and cotangent in XLA order" {
+    provide { Trace.Local } {
+        let q = input("q", [2, 128, 4, 64], .BF16)
+        let k = input("k", [2, 128, 2, 64], .BF16)
+        let v = input("v", k.shape(), .BF16)
+        let cot = input("cot", q.shape(), .BF16)
+        let y = fmha(q, k, v)
+        let g = vjp(y, cot, [q, k, v])
+        let p = freeze([y.named("y"), g[0].named("dq"), g[1].named("dk"), g[2].named("dv")])
+        let a = p.lower()
+        let .Fmha(_, keys, values) = Trace.read(y).op else { assert false }
+        let operands = "%v${q.id}, %v${keys.id}, %v${values.id}"
+        let forward = "%partial${y.id}:3 = stablehlo.custom_call @__cudnn$$fmhaSoftmax($operands)"
+        let backward = "@__cudnn$$fmhaSoftmaxBackward($operands, %partial${y.id}#1, %v${cot.id}, %v${y.id})"
+        assert a.mlir.contains(forward) && a.mlir.contains(backward)
+        assert a.mlir.contains(r#"force_deterministic\22:true"#)
+        assert a.mlir.contains("tensor<2x4x128x64xbf16>, tensor<2x4x128xf32>, tensor<0xui8>")
+        assert !a.mlir.contains("128x128x")
+        assert a.outputs[0].shape == q.shape() && a.outputs[1].shape == q.shape()
+        assert a.outputs[2].shape == k.shape() && a.outputs[3].shape == v.shape()
+        let (_, sites) = checked_program(p)
+        let checks = std.text.join(sites, "\n")
+        for gradient in ["dq", "dk", "dv"] { assert checks.contains("cuDNN attention $gradient") }
+    }
+}

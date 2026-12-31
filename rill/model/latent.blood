@@ -1,0 +1,103 @@
+namespace erythro
+
+/// Grug fuses projections of the same input in the forward pass. Its
+/// pullback accumulates the per-projection contributions to dx in FP32.
+priv fn projection_dx(g: Tensor, w: Tensor, widths: Vec<u64>) -> Tensor needs { Trace } {
+    let left = Dimensions { batch: [], reduce: [1] }
+    let result = scalar(0.0).expand([g.shape()[0], w.shape()[0]], [])
+    let offset: u64 = 0
+    for n in widths {
+        let part = g.slice(1, offset, offset + n, 1)
+        let projection = w.slice(1, offset, offset + n, 1)
+        result = result.add(contract_to(part, projection, left, left, .F32, .F32))
+        offset += n
+    }
+    assert offset == w.shape()[1]
+    result.cast(g.dtype())
+}
+
+/// Belay's two shared experts and half-width latent path. The router reads
+/// full-width input. Only the routed activations enter the expert mesh.
+pub fn latent_mlp(m: RoutedMlp) -> Artifact needs { Trace } {
+    let c = m.routing
+    check_router(c)
+    assert m.optimizer is .None && m.compute == "bf16"
+    assert m.width > 0 && m.width % 2 == 0 && m.hidden > 0
+    assert c.devices > 1 && c.experts % c.devices == 0
+    assert m.activation is "swiglu" | "relu2"
+    let gated = m.activation == "swiglu"
+    let latent = m.width / 2
+    let up_width = if gated { 2 * m.hidden } else { m.hidden }
+    let parts: Vec<u64> = [c.experts, latent, m.hidden, m.hidden]
+    if gated { parts.push(m.hidden); parts.push(m.hidden) }
+    let offset = c.experts + latent
+    let x = input("x", [c.tokens, m.width], .BF16)
+    let projection = input("projection", [m.width, offset + 2 * up_width], .BF16)
+    let bias = input("bias", [c.experts], .F32)
+    let gain = input("gain", [latent], .BF16)
+    let up = input("latent_up", [latent, m.width], .BF16)
+    let shared = input("shared_down", [2 * m.hidden, m.width], .BF16)
+    let bank = input("gate_up", [c.experts, latent, up_width], .BF16)
+    let down = input("down", [c.experts, m.hidden, latent], .BF16)
+    let cot = input("cot", x.shape(), .BF16)
+
+    let p = x.dot(projection)
+    let logits = p.slice(1, 0, c.experts, 1).cast(.F32)
+    let (ids, alpha, scores) = routing(logits, bias.cast(.BF16).cast(.F32), c.k, c.renorm)
+    let weights = scores.cast(.BF16)
+    let outputs = balance(c, logits.stop().sub(alpha.along(logits, 1)))
+    load_metrics(mut outputs, c, logits, ids)
+    let compressed = p.slice(1, c.experts, offset, 1)
+    let h = rms_norm(compressed.cast(.F32), gain.cast(.F32), 1.0e-5).cast(.BF16)
+    let shared_input = p.slice(1, offset, offset + 2 * m.hidden, 1)
+    let activation = if gated {
+        shared_input.silu().mul(p.slice(1, offset + 2 * m.hidden, offset + 2 * up_width, 1))
+    } else {
+        let zero = shared_input.fill(0.0)
+        let pos = zero.lt(shared_input).choose(shared_input, zero)
+        pos.mul(pos)
+    }
+    let dense = activation.dot(shared)
+    let seed = cot.dot(up.t())
+    let y = bind(.LoopValue, h.shape(), .BF16)
+    let dropped = bind(.LoopValue, [], .I32)
+    let dh = bind(.LoopValue, h.shape(), .BF16)
+    let dw = bind(.LoopValue, weights.shape(), .BF16)
+    let dg = bind(.LoopValue, bank.shape(), .BF16)
+    let dd = bind(.LoopValue, down.shape(), .BF16)
+    let call = KernelCall {
+        name: "experts"
+        args: [h, ids, weights, bank, down, seed]
+        results: [y, dropped, dh, dw, dg, dd]
+    }
+    let dr = vjp(weights, dw, [p])[0]
+    let dl = vjp(h, dh, [p, gain])
+    let ds = vjp(dense, cot, [p, shared])
+    let dp = dr.add(dl[0]).add(ds[0])
+    outputs.push(ids.named("routes"))
+    outputs.push(y.dot(up).add(dense).named("output"))
+    outputs.push(dropped.named("dropped"))
+    outputs.push(projection_dx(dp, projection, parts).named("dx"))
+    outputs.push(x.t().dot(dp).named("dprojection"))
+    outputs.push(dl[1].named("dgain"))
+    outputs.push(y.t().dot(cot).named("dlatent_up"))
+    outputs.push(ds[1].named("dshared_down"))
+    outputs.push(dg.named("dgate_up"))
+    outputs.push(dd.named("ddown"))
+
+    let mesh = Mesh { axes: [Axis { name: "expert", size: c.devices }], inputs: Map.new(), outputs: Map.new() }
+    mesh.inputs.insert("cot", ["expert", ""])
+    mesh.inputs.insert("bias", [""])
+    mesh.outputs.insert("bias", [""])
+    mesh.outputs.insert("counts", [""])
+    for name in ["dropped", "load", "min", "max"] { mesh.outputs.insert(name.clone(), []) }
+    for name in ["routes", "output"] { mesh.outputs.insert(name.clone(), ["expert", ""]) }
+    for param in [x, projection, gain, up, shared, bank, down] {
+        let .Input(name) = Trace.read(param).op else { assert false }
+        let axes: Vec<str> = Vec.filled(param.rank(), "")
+        if name is "x" | "gate_up" | "down" { axes[0] = "expert" }
+        mesh.inputs.insert(name.clone(), axes.clone())
+        mesh.outputs.insert("d$name", axes.clone())
+    }
+    partition_call(freeze(outputs), mesh, .Some(move call))
+}

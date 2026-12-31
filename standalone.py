@@ -105,13 +105,16 @@ def examples(config, steps, seed, files=()):
     return train, test
 
 
-def batch(tokens, microbatches=1):
+def batch(tokens, microbatches=1, *, segments=True):
     """Each row is a separate sequence. Never predict the wraparound token."""
     if microbatches > 1:
         tokens = tokens.reshape(microbatches, -1, tokens.shape[-1])
     weights = np.ones(tokens.shape, np.float32)
     weights[..., -1] = 0
-    return dict(tokens=tokens, weights=weights, segments=np.zeros_like(tokens))
+    feed = dict(tokens=tokens, weights=weights)
+    if segments:
+        feed["segments"] = np.zeros_like(tokens)
+    return feed
 
 
 def programs(config, spec, backend, plugin):
@@ -158,6 +161,8 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugi
     config = json.loads(emit("config", spec))
     if config["runtime_scale"]:
         raise ValueError("standalone requires fixed scaling, remove runtime_scale")
+    if config["cudnn_attention"] and (backend != "gpu" or not plugin):
+        raise ValueError("cuDNN attention needs --backend gpu and a CUDA --pjrt-plugin")
     if config["axes"] and not plugin:
         raise ValueError("standalone mesh trials require --pjrt-plugin")
     if not seeds or len(set(seeds)) != len(seeds):
@@ -165,7 +170,8 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugi
     train, test = examples(config, steps, data_seed, files)
     step, score = programs(config, spec, backend, plugin)
     scan = config["scan_layers"]
-    validation = batch(test)
+    segments = not config["cudnn_attention"]
+    validation = batch(test, segments=segments)
     prepared = perf_counter()
     trials = []
     for seed in seeds:
@@ -173,7 +179,9 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugi
         state = initial_state(step, seed, scan)
         initial = float(score(parameters(state, scan) | validation)["loss"])
         for tokens in train:
-            result = step(state | batch(tokens, config["microbatches"]))
+            result = step(
+                state | batch(tokens, config["microbatches"], segments=segments)
+            )
             state = {name: result[name] for name in state}
         scored = score(parameters(state, scan) | validation)
         final = float(scored["loss"])

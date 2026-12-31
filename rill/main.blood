@@ -35,9 +35,9 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     }
     let dir = std.sys.Env.arg(1) ?? ""
     let probe = command is "balance-probe" | "balance-probe-cuda"
-    let paired = command is "compare" | "compare-cuda"
+    let paired = command is "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu"
     let gpu = command is "train-cuda" | "balance-probe-cuda" | "compare-cuda"
-    if (!probe && !paired && !(command is "train" | "train-cuda")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
+    if (!probe && !paired && !(command is "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
         std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE] or run compare|compare-cuda PJRT_DIR COMPARISON")
         fail erythro.PjrtError.InvalidTrial
     }
@@ -51,7 +51,15 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     }
     let partitions = job.partitions()?
     provide { std.mem.Arena, std.Unsafe, erythro.PjrtLib, std.sys.Clock.Live } {
-        let p = if gpu { erythro.open_cuda_mesh(dir, partitions)? } else { erythro.open_cpu_mesh(dir, partitions)? }
+        let p = if gpu {
+            erythro.open_cuda_mesh(dir, partitions)?
+        } else if command.ends_with("-rocm") {
+            erythro.open_rocm_mesh(dir, partitions)?
+        } else if command.ends_with("-tpu") {
+            erythro.open_tpu_mesh(dir, partitions)?
+        } else {
+            erythro.open_cpu_mesh(dir, partitions)?
+        }
         defer erythro.close_pjrt(move p)
         let output = match job {
             .Train(recipe) => std.json.encode(train(p, recipe)?)
