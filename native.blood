@@ -3,7 +3,8 @@ namespace erythro
 priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     check_linked_product(p)?
     check_linked_training(p)?
-    check_expert_tiles(p)?
+    check_expert_tiles(p, false)?
+    check_expert_tiles(p, true)?
     // Reuse a single compiled graph, including after a rejected feed.
     provide { Trace.Local } {
         let x = input("x", [3], .F32)

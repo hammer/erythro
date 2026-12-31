@@ -40,14 +40,21 @@ priv fn expert_weights(w: Tensor, selected: Tensor) -> Tensor needs { Trace } {
     table.rows_accumulating(selected, .F32).reshape([count, shape[1], shape[2]])
 }
 
+// Match the grouped bank's single rounding of each weight gradient. In
+// BF16, casting each outer product before the scatter loses information.
+priv fn selected_dot(rows: Tensor, bank: Tensor, ids: Tensor) -> Tensor needs { Trace } {
+    let selected = expert_weights(bank.cast(.F32), ids)
+    rows.cast(.F32).dot(selected.t()).cast(rows.dtype())
+}
+
 priv fn gathered_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
-    let rows = x.expand([n, k, width], [0, 2]).reshape([n * k, 1, width])
-    let gates = rows.dot(expert_weights(gate, selected).t()).silu()
-    let hidden = gates.mul(rows.dot(expert_weights(up, selected).t()))
-    let values = hidden.dot(expert_weights(down, selected).t()).reshape([n, k, width])
+    let rows = x.cast(.F32).expand([n, k, width], [0, 2]).reshape([n * k, 1, width]).cast(x.dtype())
+    let gates = selected_dot(rows, gate, selected).silu()
+    let hidden = gates.mul(selected_dot(rows, up, selected))
+    let values = selected_dot(hidden, down, selected).reshape([n, k, width])
     values.cast(.F32).mul(scale.expand(values.shape(), [0, 1])).sum(1).cast(x.dtype())
 }
 

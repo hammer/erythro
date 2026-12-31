@@ -70,20 +70,21 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
 // Link the portable implementation through exactly the signatures the
 // CUDA kernels see. Check both projections and their multi-result VJPs.
 priv fn expert_modules(c: ExpertProbe, name: str, width: u64, hidden: u64) -> Vec<Kernel> needs { Trace } {
-    let x = input("x", [c.tokens * c.k, width], .F32)
-    let w = input("w", [c.experts, hidden, width], .F32)
+    let dt = if c.bf16 { DType.BF16 } else { DType.F32 }
+    let x = input("x", [c.tokens * c.k, width], dt)
+    let w = input("w", [c.experts, hidden, width], dt)
     let ids = input("ids", [c.tokens * c.k], .I32)
     let y = grouped_dot(x, w, ids)
     let forward = freeze([y.named("y")]).lower()
-    let g = vjp(y, input("cot", y.shape(), .F32), [x, w])
+    let g = vjp(y, input("cot", y.shape(), dt), [x, w])
     let backward = freeze([g[0].named("dx"), g[1].named("dw")]).lower()
     [Kernel.StableHlo(name.clone(), forward.mlir), Kernel.StableHlo("${name}_vjp", backward.mlir)]
 }
 
 // The first top-k slot contributes 97 rows to one expert. Permuting the
 // second slots yields groups of 1, 31, 32, 33 and leaves one expert idle.
-priv fn check_expert_tiles(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let c = ExpertProbe { tokens: 97, width: 5, hidden: 7, k: 2, experts: 6 }
+priv fn check_expert_tiles(p: Pjrt, bf16: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let c = ExpertProbe { tokens: 97, width: 5, hidden: 7, k: 2, experts: 6, bf16 }
     let grouped = provide { Trace.Local } { c.program().lower() }
     c.linked = true
     let caller = provide { Trace.Local } { c.program().lower() }
