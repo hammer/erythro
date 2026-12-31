@@ -2,7 +2,7 @@
 
 import unittest
 
-from rankings import compare
+from rankings import compare, compare_initializations
 
 
 def trial(engine, losses):
@@ -35,6 +35,21 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(result["jax"]["possible_winners"], ["gate"])
         self.assertFalse(result["repeated"])
         self.assertEqual(result["worst_grug_loss_missed"], {1: 2, 2: 0, 3: 0})
+
+    def test_mean_hides_a_reversal_with_one_initialization(self):
+        runs = [trial(e, [2, 2.5, 4]) for e in ("jax", "erythro")]
+        for run in runs:
+            for name, row in run.items():
+                row["recipe"] = {"initialization_seeds": [1, 9]}
+                delta = 1 if name == "base" and row["engine"] == "jax" else 0
+                row["trials"] = [
+                    dict(seed=1, loss=row["loss"] + delta, elapsed=1.5),
+                    dict(seed=9, loss=row["loss"] - delta, elapsed=0.5),
+                ]
+        result = compare_initializations(runs)
+        self.assertEqual(result["means"]["reversed"], [])
+        self.assertEqual(result["by_initialization"][1]["reversed"], [["base", "deep"]])
+        self.assertEqual(result["by_initialization"][9]["reversed"], [])
 
     def test_cutoff_ties_keep_both_candidates(self):
         result = compare([trial("jax", [2, 1, 4]), trial("erythro", [1, 1, 3])])

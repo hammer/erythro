@@ -49,6 +49,12 @@ For the [original short sweep](https://github.com/hammer/erythro/issues/9#issuec
 
 Add `--strict-training` before the `--` separator for a second set of logs. This disables XLA excess precision for the training executable while keeping initialization and scoring fixed. Run the comparison separately for each policy. Include a production Grug control, since changing arithmetic can alter its answers too.
 
+### Repeat initialization without paying for compilation again
+
+Add `--extra-init-seed 17 --extra-init-seed 37 --extra-init-seed 59 --extra-init-seed 83` before `--` when the base seed is 31. The first trial uses 31 for initialization and training order. Each additional trial uses an independent initializer key and fresh optimizer state. Every trial trains on the same resident batches. The trainer, scorer, initializer and weight conversion code are reused. Changing the base seed separately also changes training order.
+
+Run `.venv/bin/python rankings.py --by-initialization jax.log erythro.log`. The top-level comparison uses each candidate’s mean loss. The per-initialization comparisons keep matched trials together. The first trial pays for compilation. The later times describe additional initializations of an unchanged architecture. Use separate processes to estimate variation at a fixed seed.
+
 ## Read the comparison
 
 - The clock starts before constructing a candidate. It includes initialization, compilation, placement of state, all training updates, conversion back to Grug and validation. It ends at the host loss. Imports, the Blood build, tokenization, shared batch staging and the input fingerprint are outside it. Charge for those separately when comparing source edits. Keep candidate order fixed to charge first-use setup to the same design.

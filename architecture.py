@@ -90,7 +90,9 @@ def state_projection(params, scan):
     )
 
 
-def run_candidate(engine, options, mesh, data, *, overlap=False, strict_training=False):
+def run_candidate(
+    engine, options, mesh, data, *, overlap=False, strict_training=False, extra_seeds=()
+):
     """Run an independent donated trainer with identical initialization and scoring."""
     if (
         options.runtime_scale
@@ -120,7 +122,11 @@ def run_candidate(engine, options, mesh, data, *, overlap=False, strict_training
         if options.optimizer == "muonh"
         else optimizer_config.build(belay.STEPS)
     )
-    key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
+
+    def init_key(seed):
+        return jax.random.split(jax.random.PRNGKey(seed), 2)[1]
+
+    key = init_key(options.seed)
     initialize = jax.jit(
         lambda k: belay.train.initial_state(m, optimizer=opt, mp=mp, key=k)
     )
@@ -178,72 +184,105 @@ def run_candidate(engine, options, mesh, data, *, overlap=False, strict_training
         step = compile_step(state)
         score_fn = evaluate
 
-    if engine == "jax":
-        leaves, tree = jax.tree.flatten(state)
-        memory = belay.footprint(step.memory_analysis())
-        prepared = perf_counter()
-        for batch in data[: options.steps]:
-            leaves, metrics, _ = step(leaves, batch)
-        jax.block_until_ready((leaves, metrics))
-        trained = perf_counter()
-        model = tree.unflatten(leaves).params
-    else:
-        memory = belay.footprint(step.compiled.get_compiled_memory_stats())
-        # The mapping only aliases initial buffers that are not needed after donation.
+    if engine == "erythro":
         scan = options.scan_layers
-        params = state.params
-        names, restore = state_projection(params, scan)
-        weights = jax.jit(lambda s: belay.named_state(s, scan))(state)
-        slots = {p.name: i for i, p in enumerate(step.inputs)}
-        updates = [
-            (slots[p.name], i) for i, p in enumerate(step.outputs) if p.name in weights
-        ]
-        args = step.place(weights | belay.batch_inputs(first, options.microbatches))
-        jax.block_until_ready(args)
-        prepared = perf_counter()
-        for batch in data[: options.steps]:
-            for index, buf in belay.place_batch(
-                batch, options.microbatches, slots, step
-            ):
-                args[index] = buf
-            result = step.execute(args)
-            for slot, index in updates:
-                args[slot] = result[index]
-        jax.block_until_ready(result)
-        trained = perf_counter()
-        # Shape-only primal avoids retaining a donated buffer during transposition.
-        model = restore(params, {name: args[slots[name]] for name in names})
-    jax.block_until_ready(model)
-    converted = perf_counter()
+        names, restore = state_projection(state.params, scan)
+        project = jax.jit(lambda s: belay.named_state(s, scan))
+        memory = belay.footprint(step.compiled.get_compiled_memory_stats())
+    else:
+        memory = belay.footprint(step.memory_analysis())
 
-    scores = [score_fn(model, batch) for batch in data[options.steps :]]
-    losses = [float(value) for value in scores]
-    score = float(np.mean(losses))
-    end = perf_counter()
-    if not np.isfinite(score):
-        raise ArithmeticError(score)
+    def trial(state, seed, start, initialized):
+        if engine == "jax":
+            leaves, tree = jax.tree.flatten(state)
+            prepared = perf_counter()
+            for batch in data[: options.steps]:
+                leaves, metrics, _ = step(leaves, batch)
+            jax.block_until_ready((leaves, metrics))
+            trained = perf_counter()
+            model = tree.unflatten(leaves).params
+        else:
+            # The mapping only aliases initial buffers that are not needed after donation.
+            params = state.params
+            weights = project(state)
+            slots = {p.name: i for i, p in enumerate(step.inputs)}
+            updates = [
+                (slots[p.name], i)
+                for i, p in enumerate(step.outputs)
+                if p.name in weights
+            ]
+            args = step.place(weights | belay.batch_inputs(first, options.microbatches))
+            jax.block_until_ready(args)
+            prepared = perf_counter()
+            for batch in data[: options.steps]:
+                for index, buf in belay.place_batch(
+                    batch, options.microbatches, slots, step
+                ):
+                    args[index] = buf
+                result = step.execute(args)
+                for slot, index in updates:
+                    args[slot] = result[index]
+            jax.block_until_ready(result)
+            trained = perf_counter()
+            # Shape-only primal avoids retaining a donated buffer during transposition.
+            model = restore(params, {name: args[slots[name]] for name in names})
+        jax.block_until_ready(model)
+        converted = perf_counter()
+
+        scores = [score_fn(model, batch) for batch in data[options.steps :]]
+        losses = [float(value) for value in scores]
+        score = float(np.mean(losses))
+        end = perf_counter()
+        if not np.isfinite(score):
+            raise ArithmeticError(score)
+        return dict(
+            seed=seed,
+            loss=score,
+            validation_losses=losses,
+            init=initialized - start,
+            prepare=prepared - initialized,
+            train=trained - prepared,
+            convert=converted - trained,
+            validate=end - converted,
+            elapsed=end - start,
+        )
+
+    trials = [trial(state, options.seed, start, initialized)]
+    del state
+    if overlap:
+        trials[0]["init"] = None
+    for seed in extra_seeds:
+        begin = perf_counter()
+        fresh = jax.block_until_ready(initialize(init_key(seed)))
+        trials.append(trial(fresh, seed, begin, perf_counter()))
+        del fresh
+
+    def total(field):
+        return sum(t[field] for t in trials)
+
     return dict(
         engine=engine,
         model=config["model"],
         seed=options.seed,
         steps=options.steps,
-        loss=score,
-        validation_losses=losses,
+        loss=total("loss") / len(trials),
+        trials=trials,
         recipe=dict(
             config=config,
             strict_training=strict_training,
+            initialization_seeds=[options.seed, *extra_seeds],
             jax_version=jax.__version__,
             attention=options.attention,
             reference_window_bounds=options.reference_window_bounds,
             device=jax.devices()[0].device_kind,
         ),
         overlap=overlap,
-        init=None if overlap else initialized - start,
-        prepare=prepared - initialized,
-        train=trained - prepared,
-        convert=converted - trained,
-        validate=end - converted,
-        elapsed=end - start,
+        init=None if overlap else total("init"),
+        prepare=total("prepare"),
+        train=total("train"),
+        convert=total("convert"),
+        validate=total("validate"),
+        elapsed=perf_counter() - start,
         bytes_per_device=memory["bytes"],
     )
 
@@ -266,6 +305,13 @@ def main():
         action="store_true",
         help="disable XLA excess precision in the trainer only",
     )
+    p.add_argument(
+        "--extra-init-seed",
+        action="append",
+        type=int,
+        default=[],
+        help="reuse each executable on a fresh initialization and unchanged data, repeatable",
+    )
     p.add_argument("--engine", choices=("jax", "erythro"), required=True)
     p.add_argument(
         "--levanter",
@@ -284,6 +330,8 @@ def main():
     base = belay.parse_args(common)
     if args.validation_batches < 1:
         p.error("--validation-batches must be positive")
+    if len(set([base.seed, *args.extra_init_seed])) != 1 + len(args.extra_init_seed):
+        p.error("initialization seeds must be distinct")
     if base.tiny and args.levanter:
         p.error("use full vocabulary with --levanter")
     source = corpus(args.levanter, 16384, base.seed) if args.levanter else None
@@ -325,6 +373,7 @@ def main():
                 data,
                 overlap=args.overlap,
                 strict_training=args.strict_training,
+                extra_seeds=args.extra_init_seed,
             )
             print(
                 json.dumps(

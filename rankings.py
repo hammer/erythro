@@ -123,11 +123,42 @@ def compare(runs):
     )
 
 
+def compare_initializations(runs):
+    """Pair initializations by seed without mixing them with process repeats."""
+    means = compare(runs)
+    seeds = next(iter(runs[0].values()))["recipe"]["initialization_seeds"]
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("expected distinct model initialization seeds")
+    paired = {seed: [] for seed in seeds}
+    for run in runs:
+        for row in run.values():
+            if [t["seed"] for t in row["trials"]] != seeds:
+                raise ValueError("initialization sets differ")
+        for index, seed in enumerate(seeds):
+            paired[seed].append(
+                {
+                    name: row
+                    | {
+                        "loss": row["trials"][index]["loss"],
+                        "elapsed": row["trials"][index]["elapsed"],
+                    }
+                    for name, row in run.items()
+                }
+            )
+    return dict(
+        means=means,
+        by_initialization={seed: compare(rows) for seed, rows in paired.items()},
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path, nargs="+")
-    print(
-        json.dumps(
-            compare([read_run(path) for path in parser.parse_args().logs]), indent=2
-        )
+    parser.add_argument(
+        "--by-initialization",
+        action="store_true",
+        help="compare the means and each matching seed on the same data separately",
     )
+    args = parser.parse_args()
+    analyze = compare_initializations if args.by_initialization else compare
+    print(json.dumps(analyze([read_run(path) for path in args.logs]), indent=2))
