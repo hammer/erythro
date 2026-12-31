@@ -68,7 +68,7 @@ def citations(answer, source):
     return {"tagged": tagged, "citations": len(references), "unresolved": bad}
 
 
-def telemetry(lines):
+def telemetry(lines, model=MODEL, effort=EFFORT):
     """Count distinct increases of cumulative usage, including cached input."""
     observed = set()
     calls = inputs = outputs = 0
@@ -89,14 +89,14 @@ def telemetry(lines):
         if (new_in, new_out) != (inputs, outputs):
             calls += 1
             inputs, outputs = new_in, new_out
-    if not calls or observed != {(MODEL, EFFORT)}:
+    if not calls or observed != {(model, effort)}:
         raise ValueError("missing counts or incorrect agent configuration")
     return dict(
         calls=calls, mean_input=round(inputs / calls, 2), input=inputs, output=outputs
     )
 
 
-def counters(events):
+def counters(events, model=MODEL, effort=EFFORT):
     with events.open() as stream:
         thread = json.loads(next(stream))["thread_id"]
         if not re.fullmatch("[0-9a-f-]{36}", thread):
@@ -109,7 +109,7 @@ def counters(events):
     if len(paths) != 1:
         raise ValueError("missing or ambiguous transcript")
     with paths[0].open() as stream:
-        result = telemetry(stream)
+        result = telemetry(stream, model, effort)
     if completed and (
         len(completed) != 1
         or any(result[k] != completed[0][k + "_tokens"] for k in ("input", "output"))

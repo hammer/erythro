@@ -1,5 +1,7 @@
 # Compare the effort of answering questions about two source trees
 
+For the full three-arm protocol, see [the ATE suite](SUITE.md).
+
 The [ATE-Bench paper](https://arxiv.org/abs/2605.31463) separates correctness from the effort a coding agent spends on a task. The [experiment log](https://github.com/hammer/erythro/issues/11) records the design, failure cases and measurements. For the separate cost of an MoE operation, use the [execution benchmark](../balance).
 
 ## Reproduce the source comparison
