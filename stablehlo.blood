@@ -111,7 +111,12 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
         .Constraint(x, names) => return "%v$id = sdy.sharding_constraint %v${x.id} ${layout_text(names)} : $result"
         .Bitcast(x) => "bitcast_convert %v${x.id} : (${types[x.id]}) -> $result"
-        .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
+        .Barrier(x, g) => {
+            let s = "%partial$id:2 = stablehlo.optimization_barrier %v${x.id}, %v${g.id} : $result, ${types[g.id]}\n"
+            s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
+            return s
+        }
+        .Remat(x, _, _) | .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
         .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
         .Slice(x, k, start, limit, stride) => {
             let dims = slice_text(k, start, limit, stride, p.equations[x.id].shape)

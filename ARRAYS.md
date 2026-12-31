@@ -32,3 +32,18 @@ Differentiate the step before scanning. Use `step.scan(n).lower()` for local exe
 For a standalone job, every process should enter [`distributed_runtime`](host.py) with the same coordinator address and process count, a distinct rank and its local device IDs, before using JAX devices. In a trainer that already initialized JAX, call `Runtime.global_mesh(backend)` instead. Pass this runtime to `jit` for a partitioned program whose mesh spans all devices. Every process must issue the same sequence of collective operations.
 
 Pass an existing globally sharded array, a NumPy array covering the global shape, or a callable that reads a given global index from local storage. The callback sees only addressable slices. Outputs remain distributed. Use `value.addressable_shards` to consume local results and call `to_host(value)` on every rank when a small global result is needed on all hosts.
+
+## Activation checkpointing
+
+Wrap a pure tensor region with [a checkpoint](remat.blood) to trade backward arithmetic for activation memory.
+
+```blood
+let boundary = checkpoint()
+let hidden = x.dot(up)
+let update = hidden.silu().dot(down)
+let y = boundary.finish(update, [])
+```
+
+Use the returned `y` in the loss. Passing `[hidden]` in place of `[]` retains the first projection. Reverse mode traces a fresh copy of the required operations up to each retained value. An optimization barrier ties those operations to the incoming cotangent. The interface targets a single tensor result and first derivatives. Markers nested inside replayed regions are inlined. Measure compiled memory at the intended shape because XLA schedules the replay.
+
+Run `.venv/bin/python -m unittest test_remat` to compare the output, gradients and XLA temporary allocation on a six-block MLP. For the unrolled decoder, pass `--remat-layers` to [belay.py](belay.py) or set `remat_layers` in the training configuration. The separate `--scan-layers` path already recomputes its body during the reverse loop. Choose one.

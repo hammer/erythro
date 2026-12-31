@@ -34,6 +34,8 @@ pub enum Primitive {
     Reshape(Tensor)
     Bitcast(Tensor)
     Constraint(Tensor, Vec<str>)
+    Remat(Tensor, u64, Vec<Tensor>)
+    Barrier(Tensor, Tensor)
     Reverse(Tensor, u64)
     Slice(Tensor, u64, u64, u64, u64)
     Pad(Tensor, u64, u64, u64, u64)

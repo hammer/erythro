@@ -6,6 +6,7 @@ pub enum Usage { UnknownProgram }
 priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } {
     match name {
         "diff" => differential_probe().vmap(2)?
+        "remat" | "remat-save" | "remat-off" => remat_probe(name)
         "bits" => bitcast_probe().vmap(2)?
         "indexing" => indexing_probe().vmap(2)?.vmap(3)?
         "sconv" => short_conv_probe(.F32)

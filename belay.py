@@ -504,6 +504,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         config["linked_attention"] = True
     if options.scan_layers:
         config["scan_layers"] = True
+    if options.remat_layers:
+        config["remat_layers"] = True
     if options.runtime_scale:
         config["runtime_scale"] = True
     else:
@@ -532,6 +534,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         runtime_scale=options.runtime_scale,
         reused=reuse is not None,
         scan_layers=options.scan_layers,
+        remat_layers=options.remat_layers,
         link_attention=options.link_attention,
         link_loss=options.link_loss,
         link_embedding=options.link_embedding,
@@ -895,7 +898,13 @@ def parse_args(argv=None):
         metavar="DIR",
         help="save step timings, analytic MFU and sampled losses locally after benchmarking",
     )
-    parser.add_argument(
+    layer_mode = parser.add_mutually_exclusive_group()
+    layer_mode.add_argument(
+        "--remat-layers",
+        action="store_true",
+        help="recompute unrolled Erythro layers in backward, incompatible with --scan-layers",
+    )
+    layer_mode.add_argument(
         "--scan-layers",
         action="store_true",
         help="stack Erythro weights and loop through the layers in both directions",

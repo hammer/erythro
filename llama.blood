@@ -23,6 +23,7 @@ priv struct Vanilla {
     mult: Tensor
     backward: DType
     scan: bool
+    remat: bool
     linked: bool
     linked_loss: bool
     linked_embedding: bool
@@ -197,7 +198,12 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         x = output
         bank.depth = 0
     } else {
-        for i in 0..c.layers { x = block(c, mut bank, i, x, allowed, pos, segments) }
+        let remat = match recipe { .Vanilla(config) => config.remat, .Llama => false }
+        for i in 0..c.layers {
+            let boundary = checkpoint()
+            x = block(c, mut bank, i, x, allowed, pos, segments)
+            if remat { x = boundary.finish(x, []) }
+        }
     }
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])

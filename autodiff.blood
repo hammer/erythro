@@ -101,6 +101,8 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         }
         .Broadcast(x, dims) => accumulate(mut grads, x, unbroadcast(g, x, dims))
         .Permute(x, order) => accumulate(mut grads, x, g.permute(inverse(order)))
+        .Remat(x, first, keep) => replay_vjp(mut grads, x, first, keep, g)
+        .Barrier(x, _) => accumulate(mut grads, x, g)
         .Constraint(x, names) => accumulate(mut grads, x, g.constrain(names))
         .Reshape(x) => accumulate(mut grads, x, g.reshape(x.shape()))
         .Reverse(x, dim) => accumulate(mut grads, x, g.flip(dim))
@@ -130,16 +132,21 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
     }
 }
 
-/// Compute a vector-Jacobian product, recording the pullback on the same tape.
-/// The walk ends at the original output even when the cotangent is a new input.
-pub fn vjp(y: Tensor, seed: Tensor, wrt: Vec<Tensor>) -> Vec<Tensor> needs { Trace } {
+priv fn reverse_range(y: Tensor, seed: Tensor, first: u64) -> Vec<Option<Tensor>> needs { Trace } {
     assert y.is_float() && y.shape() == seed.shape() && y.dtype() == seed.dtype()
     let grads: Vec<Option<Tensor>> = Vec.filled(Trace.len(), .None)
     grads[y.id] = .Some(seed)
-    for i in 0..=y.id {
+    for i in 0..=(y.id - first) {
         let x = Tensor { id: y.id - i }
         if grads[x.id] is .Some(g) { pullback(mut grads, x, g) }
     }
+    grads
+}
+
+/// Compute a vector-Jacobian product, recording the pullback on the same tape.
+/// The walk ends at the original output even when the cotangent is a new input.
+pub fn vjp(y: Tensor, seed: Tensor, wrt: Vec<Tensor>) -> Vec<Tensor> needs { Trace } {
+    let grads = reverse_range(y, seed, 0)
     let result: Vec<Tensor> = []
     for x in wrt {
         assert x.is_float()
