@@ -22,7 +22,8 @@ from levanter.grug.sharding import compact_grug_mesh
 from levanter.utils.activation import ActivationFunctionEnum
 
 from check_expert_steps import CAPACITY, predicted_drops
-from experts import routed_mlp
+from check_experts import grug_transport
+from experts import TRANSPORTS, routed_mlp
 from host import DTYPES, Runtime, load_module
 
 
@@ -121,7 +122,7 @@ def check(track, width, tokens_per_device, transport):
         shared_ungated_relu2=s7,
         moe_ungated_relu2=s7,
         moe_ungated_kernel=s7,
-        moe_implementation=transport,
+        moe_implementation=grug_transport(transport),
         capacity_factor=CAPACITY,
         pooled_transport_capacity_factor=CAPACITY,
     )
@@ -189,6 +190,7 @@ def check(track, width, tokens_per_device, transport):
                 experts=experts,
                 k=k,
                 transport=transport,
+                reference=cfg.moe_implementation,
                 drops=drops,
                 errors=errors,
             )
@@ -207,7 +209,7 @@ if __name__ == "__main__":
     parser.add_argument("--tokens-per-device", type=int, default=96)
     parser.add_argument(
         "--implementation",
-        choices=("fixed_pooled_wave_all_to_all", "ragged_all_to_all"),
+        choices=TRANSPORTS,
     )
     args = parser.parse_args()
     if jax.local_device_count() not in (2, 4, 8):

@@ -1,38 +1,27 @@
-"""Compile a sharded Erythro router with Grug's expert bank and custom VJP."""
+"""Link a Blood router and optimizer to a sharded expert bank and its VJP."""
 
 import json
+import math
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-from levanter.grug.grug_moe import moe_mlp
-from levanter.utils.activation import ActivationFunctionEnum
 
 from host import Runtime, emit
 from linker import link_module
+from pooled_experts import pooled_bank
+
+TRANSPORTS = ("pooled", "fixed_pooled_wave_all_to_all", "ragged_all_to_all")
 
 
-def expert_step(mesh, implementation, capacity_factor, activation):
-    """Call the selected transport in both directions, sharing dispatch residuals."""
+def expert_step(bank):
+    """Link the forward pass and its pullback as one typed call."""
 
     def step(x, routes, weights, gate_up, down, cot):
-        def bank(inputs, scales, up_proj, down_proj):
-            y, counts = moe_mlp(
-                inputs,
-                routes,
-                scales,
-                up_proj,
-                down_proj,
-                implementation=implementation,
-                activation=activation,
-                mesh=mesh.abstract_mesh,
-                capacity_factor=capacity_factor,
-                pooled_transport_capacity_factor=capacity_factor,
-                report_capacity_overflow=True,
-            )
-            return y, counts.dropped
+        def routed(inputs, scales, up_proj, down_proj):
+            return bank(inputs, routes, scales, up_proj, down_proj)
 
-        y, backward, dropped = jax.vjp(bank, x, weights, gate_up, down, has_aux=True)
+        y, backward, dropped = jax.vjp(routed, x, weights, gate_up, down, has_aux=True)
         return y, dropped, *backward(cot)
 
     return step
@@ -47,7 +36,7 @@ def routed_mlp(
     k: int,
     width: int,
     hidden: int,
-    implementation: str,
+    implementation: str = "pooled",
     capacity_factor: float = 1.05,
     compute: str = "fp32",
     activation: str = "swiglu",
@@ -56,20 +45,29 @@ def routed_mlp(
 ):
     """Link a routed block, optionally carrying FP32 weights and AdamW moments.
 
+    The pooled transport requires only core dependencies. The named Marin
+    transports load the optional Grug adapter on demand.
+
     Supply an Adam configuration with clip=0, warmup=0 and min_ratio=1
     for a constant learning rate. Leave optimizer unset for the VJP alone.
     """
-    if implementation not in ("fixed_pooled_wave_all_to_all", "ragged_all_to_all"):
+    if implementation not in TRANSPORTS:
         raise ValueError(f"unsupported expert transport {implementation}")
     if devices < 2 or experts % devices or tokens % devices:
         raise ValueError("tokens and experts must divide across at least two devices")
-    if not 0 < k < experts or min(tokens, width, hidden, capacity_factor) <= 0:
+    if (
+        not 0 < k < experts
+        or min(tokens, width, hidden, capacity_factor) <= 0
+        or not math.isfinite(capacity_factor)
+    ):
         raise ValueError("invalid router shape or expert capacity")
+    # The Blood router converts exact counts to FP32, scatters into a
+    # flattened 10,000-bin histogram per expert and returns i32 drop counts.
+    if tokens > 2**24 or experts * 10_000 >= 2**31 or tokens * k >= 2**31:
+        raise ValueError("router counts or histogram exceed the index range")
+    if activation not in ("swiglu", "relu2") or compute not in ("fp32", "bf16"):
+        raise ValueError("use swiglu or relu2 with fp32 or bf16")
     dtype = {"fp32": jnp.float32, "bf16": jnp.bfloat16}[compute]
-    nonlinearity = {
-        "swiglu": ActivationFunctionEnum.silu,
-        "relu2": ActivationFunctionEnum.relu2,
-    }[activation]
     up_width = hidden * 2 if activation == "swiglu" else hidden
     model = dict(
         activation=activation,
@@ -91,7 +89,13 @@ def routed_mlp(
             shape, kind, sharding=NamedSharding(mesh, P("expert"))
         )
 
-    step = expert_step(mesh, implementation, capacity_factor, nonlinearity)
+    if implementation == "pooled":
+        bank = pooled_bank(mesh, capacity_factor, activation)
+    else:
+        from grug_experts import grug_bank
+
+        bank = grug_bank(mesh, implementation, capacity_factor, activation)
+    step = expert_step(bank)
     with jax.set_mesh(mesh):
         lowered = jax.jit(step).lower(
             shard((tokens, expert_width)),

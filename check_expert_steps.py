@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from check_experts import batch, grug_reference
-from experts import routed_mlp
+from check_experts import batch, grug_reference, grug_transport
+from experts import TRANSPORTS, routed_mlp
 from host import Runtime, load_module
 
 CAPACITY = 1.05
@@ -183,6 +183,7 @@ def run(experts, k, transport, activation):
                 activation=activation,
                 assignments=tokens * k,
                 transport=transport,
+                reference=grug_transport(transport),
                 steps=records,
                 replay=replay,
                 max_abs=worst,
@@ -196,7 +197,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--implementation",
-        choices=("ragged_all_to_all", "fixed_pooled_wave_all_to_all"),
+        choices=TRANSPORTS,
         default="fixed_pooled_wave_all_to_all",
     )
     parser.add_argument("--activation", choices=("relu2", "swiglu"), default="relu2")

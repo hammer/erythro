@@ -1,19 +1,58 @@
 # Check the routed expert block
 
-Follow the [Belay installation](BELAY.md#install) to get the pinned Grug source and build Erythro. The checks exercise one block on synthetic batches with 128 experts and four selections per token, then 384 experts and eight selections. Width is 64, hidden width is 32 and each device receives 96 tokens. The [router check](check_router.py) also exercises 4,096-token batches independently.
+The [expert-parallel block](experts.py) runs with just the [core CPU setup](README.md#try-it-on-cpu). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](expert_update.blood) inside the same executable.
 
-Blood selects experts with biased logits, computes normalized sigmoid weights from the original logits and updates the router bias using a distributed histogram. It also computes the input and router gradients through the mixture weights. [The linker](experts.py) imports Grug's dispatch, expert MLP and pullback into the same module. The block returns the pending bias for the next batch. The optional [AdamW update](expert_update.blood) runs inside the same compiled module. The examples use one block and synthetic output gradients. A full training run still needs the surrounding decoder, data and training schedule.
+Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](MOE.md) trains a separate single-device model.
 
-## Run on CPU
+## Run without Marin or Grug
 
 ```sh
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
-.venv/bin/python -m unittest test_router
+.venv/bin/python -m unittest test_router test_expert_parallel
+.venv/bin/python check_experts.py --implementation pooled
+.venv/bin/python check_experts.py --implementation pooled --activation relu2
+```
+
+[The two-device test](test_expert_parallel.py) uses a small FP64 NumPy model, central differences for every input, router and expert matrix entry, and the first AdamW update. It covers a balanced batch and a skewed batch with losses at both transport stages. [The larger checks](check_experts.py) select four of 128 experts and eight of 384. They use width 64, hidden width 32 and 96 tokens per device. The FP32 reference gathers the selected expert weights locally. The distributed implementation keeps the weights sharded. Look for `all_to_all` in the emitted program summary and compare the balanced and overloaded drop counts. Logical CPUs test collective semantics. Use physical devices to measure network performance.
+
+The Python API defaults to `implementation="pooled"`. The comparison scripts retain their existing Marin defaults, so specify the implementation explicitly.
+
+```python
+from experts import routed_mlp
+from host import Runtime, load_module
+
+runtime = Runtime("cpu")
+spec = routed_mlp(
+    runtime, devices=2, tokens=8, experts=4, k=2, width=8, hidden=3,
+    capacity_factor=1.0, optimizer=dict(clip=0, warmup=0, min_ratio=1),
+)
+step = load_module(spec, runtime, strict=True)
+```
+
+See [the test](test_expert_parallel.py) for the initial feeds. Carry forward the returned FP32 weights, moments, step counter and bias. Without an optimizer the block returns gradients and pending bias. The BF16 latent mode adds two shared experts and currently supports just the forward and gradient computation. The BF16 transport sums route derivatives in FP32. A [regression check](test_expert_parallel.py) uses derivatives of 1280, 1.25, −1280 and 1.25. Summing those contributions in BF16 lost half of the correct input gradient of 2.5 on CPU.
+
+### Which assignments survive?
+
+For `T` total tokens, `K` selections, `E` experts, `D` devices and capacity factor `f`, the one-wave implementation applies two limits.
+
+1. Each sender reserves `ceil(f × T × K / D²)` slots per destination. Fill them in local token order, then top-K order within a token. Send the expert IDs and activations in separate all-to-all calls.
+2. Each receiver reserves `ceil(f × T × K / E)` slots per expert. Visit slot zero from every sender before slot one, continuing round-robin. Compute the local batched projections, then return the rows to their original sender. The pullback reverses this traffic.
+
+Buffers are capped at the maximum possible assignments. Each sender can offer at most `T × K / D` rows to one destination. Each expert can see at most `T` rows because a token picks distinct experts. The reported `dropped` count includes both limits. The router normalizes before clipping. A surviving assignment keeps its original weight when another assignment drops. Route counts and the load metric include every attempted assignment. This implementation uses padded buffers and a stable sort. It makes no throughput claim for large GPU runs or equivalence to ragged dispatch.
+
+## Compare with Grug
+
+Follow the [Belay installation](BELAY.md#install) for the pinned Grug checkout. The BF16, trajectory and latent comparisons below pair Erythro’s independent transport with Grug’s fixed pooled reference. Both receive the same input fixtures. Use the [optional adapter](grug_experts.py) to link Marin’s own kernels instead by choosing `fixed_pooled_wave_all_to_all` or `ragged_all_to_all`.
+
+```sh
+export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
+.venv/bin/python check_experts.py --implementation pooled --compute bf16
+.venv/bin/python check_experts.py --implementation pooled --compute bf16 --activation relu2
+.venv/bin/python check_expert_steps.py --implementation pooled
+.venv/bin/python check_latent.py --implementation pooled --track moe
+.venv/bin/python check_latent.py --implementation pooled --track s7
 .venv/bin/python check_router.py
-.venv/bin/python check_experts.py
-.venv/bin/python check_experts.py --activation relu2
 .venv/bin/python check_experts.py --compute bf16 --compare-rounding
-.venv/bin/python check_expert_steps.py
 .venv/bin/python check_experts.py --implementation ragged_all_to_all --lower-only
 unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
 ```

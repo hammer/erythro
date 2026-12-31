@@ -7,21 +7,11 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from experiments.grug.fast_track.model import (
-    GrugModelConfig,
-    MoEMLP,
-    _BATCH_AXES,
-    _small_top_k,
-)
-from experiments.grug.fast_track.router_metrics import reduce_router_stats
 from jax._src.interpreters import mlir
 from jax.sharding import NamedSharding, PartitionSpec as P
 from jaxlib.mlir import ir
-from levanter.grug.grug_moe import MoEExpertMlp
-from levanter.grug.sharding import compact_grug_mesh
-from levanter.utils.activation import ActivationFunctionEnum
 
-from experts import routed_mlp
+from experts import TRANSPORTS, routed_mlp
 from host import Runtime, load_module
 
 
@@ -81,8 +71,26 @@ def dense(feed, keep):
     return dict(routes=ids, output=y, dx=dx, drouter=dr, dgate_up=dg, ddown=dd)
 
 
+def grug_transport(transport):
+    """Match the independent one-wave transport to the corresponding Grug path."""
+    return "fixed_pooled_wave_all_to_all" if transport == "pooled" else transport
+
+
 def grug_reference(k, implementation, capacity, *, strict):
     """Compare reduced precision with the actual Grug block and its reductions."""
+    # Keep FP32 comparisons available with just the core dependencies.
+    from experiments.grug.fast_track.model import (
+        GrugModelConfig,
+        MoEMLP,
+        _BATCH_AXES,
+        _small_top_k,
+    )
+    from experiments.grug.fast_track.router_metrics import reduce_router_stats
+    from levanter.grug.grug_moe import MoEExpertMlp
+    from levanter.grug.sharding import compact_grug_mesh
+    from levanter.utils.activation import ActivationFunctionEnum
+
+    implementation = grug_transport(implementation)
     mesh = compact_grug_mesh(expert_axis_size=jax.local_device_count())
 
     def forward(x, router, gate_up, down, bias, cot):
@@ -255,6 +263,7 @@ def compare(
         k=k,
         tokens=tokens,
         implementation=implementation,
+        all_to_all=source.count("stablehlo.all_to_all"),
         ragged_calls=source.count("ragged_all_to_all"),
         manual=source.count("sdy.manual_computation"),
         capacity=capacity,
@@ -266,6 +275,9 @@ def compare(
         print(json.dumps(report), flush=True)
         return
 
+    report["reference"] = (
+        grug_transport(implementation) if compute == "bf16" else "dense"
+    )
     fn = load_module(spec, runtime, strict=compute == "bf16")
     feed = batch(tokens, experts, k, width, hidden, activation)
     reference = None
@@ -300,7 +312,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--implementation",
-        choices=("fixed_pooled_wave_all_to_all", "ragged_all_to_all"),
+        choices=TRANSPORTS,
         default="fixed_pooled_wave_all_to_all",
     )
     parser.add_argument("--lower-only", action="store_true")
