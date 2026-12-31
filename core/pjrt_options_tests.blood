@@ -1,0 +1,32 @@
+namespace erythro
+
+// Independent fixtures encoded by google.protobuf from the OpenXLA fields
+// in pjrt_options.blood. Verified with jaxlib CompileOptions.ParseFromString
+// and DeviceAssignment.create. Byte order also determines the v1 cache key.
+test "PJRT CPU options explicitly disable excess precision and Shardy" {
+    let expected = std.text.from_hex("1a142001280130014a09080110011a030a01009801003a200a1a786c615f616c6c6f775f6578636573735f707265636973696f6e12021000")?
+    assert compile_options([0], false, strict_options("cpu"))? == expected
+}
+
+test "PJRT Shardy preserves physical order, zero, false and typed overrides across varint boundaries" {
+    let overrides = strict_options("cuda")
+    overrides.insert("precision", .Double(0.125))
+    overrides.insert("bias", .Integer(-400))
+    let text = std.text.join(Vec.filled(256, "x"), "")
+    overrides.insert("description", .Text(text.clone()))
+    let expected = std.text.from_hex("1a1f2001280330014a14080110031a040a0281011a030a01031a030a0100980101")?
+    expected.push_bytes(std.text.from_hex("3a130a0462696173120b18f0fcffffffffffffff013a93020a0b6465736372697074696f6e1283020a8002")?)
+    expected.push_bytes(text)
+    expected.push_bytes(std.text.from_hex("3a160a09707265636973696f6e120921000000000000c03f")?)
+    expected.push_bytes(std.text.from_hex("3a200a1a786c615f616c6c6f775f6578636573735f707265636973696f6e12021000")?)
+    expected.push_bytes(std.text.from_hex("3a1c0a16786c615f6770755f6175746f74756e655f6c6576656c12021800")?)
+    expected.push_bytes(std.text.from_hex("3a1f0a19786c615f6770755f64657465726d696e69737469635f6f707312021001")?)
+    assert compile_options([129, 3, 0], true, overrides)? == expected
+}
+
+test "PJRT rejects duplicate, empty and invalid device assignments before compiling" {
+    let opts = strict_options("cpu")
+    assert (try compile_options([3, 1, 3], true, opts)) is .Err(.InvalidFeed)
+    assert (try compile_options([], true, opts)) is .Err(.InvalidFeed)
+    assert (try compile_options([0, -1], true, opts)) is .Err(.InvalidFeed)
+}

@@ -2,7 +2,7 @@ namespace erythro
 
 // The gate uses a typed handler, aliased column-major inputs and a two-output
 // pullback. The all-ones fixture has exact binary fractions on CPU and CUDA.
-priv fn native_ffi(p: Pjrt, library: str) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn native_ffi(p: Pjrt, library: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for name in ["erythro_gate", "erythro_gate_vjp", "erythro_norm2", "erythro_norm2_vjp"] {
         p.register_ffi(library, name, name)?
     }

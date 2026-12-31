@@ -17,72 +17,6 @@ priv fn wait_event(api: RawApi, event: u64) needs { PjrtLib, std.Unsafe, std.sys
     if status is .Err(e) { fail e }
 }
 
-priv fn read_scalar(api: RawApi, buffer: u64, done: u64) -> f32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    wait_event(api, done)?
-    if buffer == 0 { fail PjrtError.Runtime }
-    let dst = raw_zeros(4)?
-    defer PjrtLib.free(dst)
-    let copy = RawBufferToHostBuffer { src: buffer, dst, dst_size: 4 }
-    check_api_error(api, PjrtLib.api_buffer_to_host_buffer(api.api_buffer_to_host_buffer, mut copy))?
-    wait_event(api, copy.event)?
-    std.ffi.Ptr.from_raw<f32>(dst).read()
-}
-
-priv fn execute_scalar(api: RawApi, executable: u64) -> f32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    let options = raw_zeros(EXECUTE_ALLOCATION)?
-    defer PjrtLib.free(options)
-    std.ffi.MutPtr.from_raw<u64>(options).write(EXECUTE_SIZE)
-
-    // Single device. One empty argument row, one output row pointing to
-    // a single buffer handle, and one device completion event.
-    let rows = raw_zeros(4 * 8)?
-    defer PjrtLib.free(rows)
-    let args = std.ffi.MutPtr.from_raw<u64>(rows)
-    let outputs = args.add(1)
-    let buffer = args.add(2)
-    let event = args.add(3)
-    outputs.write(buffer.raw())
-    let launch = RawLoadedExecutableExecute {
-        executable, options, argument_lists: args.raw(), num_devices: 1,
-        output_lists: outputs.raw(), device_complete_events: event.raw()
-    }
-    check_api_error(api, PjrtLib.api_loaded_executable_execute(api.api_loaded_executable_execute, mut launch))?
-    let answer = try read_scalar(api, buffer.read(), event.read())
-    let d = RawBufferDestroy { buffer: buffer.read() }
-    check_api_error(api, PjrtLib.api_buffer_destroy(api.api_buffer_destroy, mut d))?
-    raw_result(move answer)?
-}
-
-// The same protobuf fields as pjrt_options.h, all single-byte varints here.
-// An empty message makes the pinned CPU plugin abort on zero replicas.
-priv fn single_device_options() -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } {
-    let executable_build_options: u8 = 3
-    let num_replicas: u8 = 4
-    let num_partitions: u8 = 5
-    let build: Vec<u8> = [num_replicas << 3, 1, num_partitions << 3, 1]
-    let length_delimited: u8 = 2
-    let options: Vec<u8> = [(executable_build_options << 3) + length_delimited, build.len().to_u8()]
-    for byte in build { options.push(byte) }
-    std.ffi.CStr.from_bytes(options)?
-}
-
-priv fn compile_scalar(api: RawApi, client: u64, code: std.ffi.CStr, options: std.ffi.CStr) -> f32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    let program = raw_zeros(std.mem.size_of<RawProgram>())?
-    defer PjrtLib.free(program)
-    std.ffi.MutPtr.from_raw<RawProgram>(program).write(RawProgram {
-        code: code.as_ptr(), code_size: code.len(), format: c"mlir".as_ptr(), format_size: 4
-    })
-    let compile = RawClientCompile {
-        client, program, compile_options: options.as_ptr(), compile_options_size: options.len()
-    }
-    check_api_error(api, PjrtLib.api_client_compile(api.api_client_compile, mut compile))?
-    if compile.executable == 0 { fail PjrtError.Runtime }
-    let answer = try execute_scalar(api, compile.executable)
-    let d = RawLoadedExecutableDestroy { executable: compile.executable }
-    check_api_error(api, PjrtLib.api_loaded_executable_destroy(api.api_loaded_executable_destroy, mut d))?
-    raw_result(move answer)?
-}
-
 /// Direct PJRT check of the Erythro gradient of x³ at x = 2.
 pub fn pjrt_derivative(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PjrtError } {
     let graph = provide { Trace.Local } {
@@ -90,12 +24,11 @@ pub fn pjrt_derivative(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, st
         let dx = grad(x.mul(x).mul(x), [x])[0]
         freeze([dx.named("gradient")]).lower()
     }
-    let code = std.ffi.CStr.from_str(graph.mlir)?
-    let options = single_device_options()?
-    let (api, client) = raw_client(path)?
-    let answer = try compile_scalar(api, client, code, options)
-    raw_close(api, client)?
-    let gradient = raw_result(move answer)?
+    let p = open_plugin_path(path, .None, 1)?
+    defer close_pjrt(move p)
+    let program = p.prepare(graph)?
+    let outputs = p.execute(program, Map.new())?
+    let gradient = p.read_f32(get_buffer(outputs, "gradient")?, [])?[0]
     if gradient != 12.0 { fail PjrtError.Runtime }
     std.sys.Stdio.write_out("{\"x\":2,\"gradient\":$gradient}")?
 }

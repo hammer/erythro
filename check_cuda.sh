@@ -25,45 +25,62 @@ if command -v nvidia-smi >/dev/null; then
         echo "nvidia-smi failed. Check the NVIDIA driver and device mounts." >&2
 fi
 
-# CUDA dependencies are loaded lazily, so ldd on the plugin cannot see them.
-# Use the actual loader search path and driver, without creating a PJRT client.
-g++ -std=c++17 -x c++ - -ldl -o "$stage/probe" <<'CPP'
-#include <cstdio>
-#include <dlfcn.h>
-#include <initializer_list>
-
-int main() {
-  int status = 0;
-  for (auto lib : {"./liberythro_pjrt.so", "./pjrt_cuda.so", "libcudart.so.13",
-                   "libcublas.so.13", "libcudnn.so.9", "libnccl.so.2"}) {
-    if (!dlopen(lib, RTLD_NOW | RTLD_LOCAL)) {
-      std::fprintf(stderr, "Cannot load %s: %s\n", lib, dlerror());
-      status = 1;
-    }
-  }
-  if (status)
-    std::fprintf(stderr, "Check the installation and LD_LIBRARY_PATH for CUDA 13, cuDNN 9 and NCCL.\n");
-  auto driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-  if (!driver) {
-    std::fprintf(stderr, "Cannot load NVIDIA driver: %s. Check driver installation or container GPU access.\n", dlerror());
-    return 1;
-  }
-  auto init = reinterpret_cast<int (*)(unsigned)>(dlsym(driver, "cuInit"));
-  auto count = reinterpret_cast<int (*)(int*)>(dlsym(driver, "cuDeviceGetCount"));
-  if (!init || !count) {
-    std::fprintf(stderr, "Missing CUDA driver symbols. Check for stub libraries in LD_LIBRARY_PATH.\n");
-    return 1;
-  }
-  int devices = 0;
-  int error = init(0);
-  if (!error) error = count(&devices);
-  if (error || !devices) {
-    std::fprintf(stderr, "No usable GPU (CUDA error %d). Check driver compatibility, /dev/nvidia* and CUDA_VISIBLE_DEVICES.\n", error);
-    return 1;
-  }
-  std::printf("CUDA devices visible to the driver: %d\n", devices);
-  return status;
+# CUDA dependencies load lazily. Probe the actual loader and driver without
+# creating a PJRT client or reserving accelerator memory.
+git init -q "$stage"
+cat > "$stage/package.blood" <<'BLOOD'
+Package {
+    name: "cuda_check"
+    entry: "cuda_check.main"
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"], linux: Link { libs: ["dl"] } }
 }
-CPP
+BLOOD
+cat > "$stage/main.blood" <<'BLOOD'
+namespace cuda_check
+
+extern service Driver {
+    fn load(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn init(fp: u64, flags: u32) -> i32
+    @indirect fn count(fp: u64, mut devices: i32) -> i32
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.Malformed } {
+    provide { std.Unsafe, Driver } {
+        let status = 0u8
+        for name in [c"./pjrt_cuda.so", c"libcudart.so.13", c"libcublas.so.13", c"libcudnn.so.9", c"libnccl.so.2"] {
+            if Driver.load(name, 2) == 0 {
+                let path = name.to_str()?
+                std.sys.Stdio.eprintln("Cannot load $path")
+                status = 1
+            }
+        }
+        if status != 0 {
+            std.sys.Stdio.eprintln("Check the installation and LD_LIBRARY_PATH for CUDA 13, cuDNN 9 and NCCL.")
+        }
+        let driver = Driver.load(c"libcuda.so.1", 2)
+        if driver == 0 {
+            std.sys.Stdio.eprintln("Cannot load NVIDIA driver libcuda.so.1. Check driver installation or container GPU access.")
+            return 1
+        }
+        let init = Driver.symbol(driver, c"cuInit")
+        let count = Driver.symbol(driver, c"cuDeviceGetCount")
+        if init == 0 || count == 0 {
+            std.sys.Stdio.eprintln("Missing CUDA driver symbols. Check for stub libraries in LD_LIBRARY_PATH.")
+            return 1
+        }
+        let devices = 0i32
+        let error = Driver.init(init, 0)
+        if error == 0 { error = Driver.count(count, mut devices) }
+        if error != 0 || devices < 1 {
+            std.sys.Stdio.eprintln("No usable GPU (CUDA error $error). Check driver compatibility, /dev/nvidia* and CUDA_VISIBLE_DEVICES.")
+            return 1
+        }
+        std.sys.Stdio.eprintln("CUDA devices visible to the driver: $devices")
+        status
+    }
+}
+BLOOD
+(cd "$stage" && blood build --release --offline -o probe)
 "$stage/probe" || status=1
 exit "$status"

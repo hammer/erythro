@@ -1,0 +1,55 @@
+namespace erythro
+
+// Local binary stream for NumPy checks. Each process compiles one trusted
+// module and can run it repeatedly. The artifact fixes every array's size.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArrayConfig {
+    artifact: Artifact
+    backend: str
+    partitions: u64
+}
+
+priv fn read_array(size: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < size {
+        if std.sys.Stdio.read_in_max(mut data, size - data.len())? == 0 {
+            std.sys.Stdio.eprintln("truncated array stream")
+            fail PjrtError.InvalidFeed
+        }
+    }
+    data
+}
+
+priv fn arrays_main(dir: str) needs { std.sys.Stdio, std.mem.Arena, std.Unsafe, PjrtLib } fails { std.sys.IoError, std.json.Bad, std.Malformed, PjrtError } {
+    let header = read_array(8)?
+    let reader = std.bytes.Reader.new(header)
+    let .Some(length) = reader.u64_le() else { fail PjrtError.InvalidFeed }
+    let config = std.json.decode<ArrayConfig>(read_array(length)?.into_str()?)?
+    let p = match config.backend {
+        "cpu" => open_cpu_mesh(dir, config.partitions)?
+        "gpu" => open_cuda_mesh(dir, config.partitions)?
+        _ => fail PjrtError.InvalidFeed
+    }
+    defer close_pjrt(move p)
+    let program = p.prepare(config.artifact)?
+    std.sys.Stdio.write_out("R")?
+    loop {
+        let command = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut command, 1)? == 0 { return }
+        if command.byte(0) != 'X' { fail PjrtError.InvalidFeed }
+        let feed: Map<str, u64> = Map.new()
+        for i in 0..program.inputs.len() {
+            let port = program.inputs[i]
+            let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
+            feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
+        }
+        let results = p.execute(program, feed)?
+        for port in program.outputs {
+            let id = get_buffer(results, port.name)?
+            std.sys.Stdio.write_out(p.read_bytes(id, port.shape, port.dtype)?)?
+        }
+        p.keep(Map.new())?
+        std.sys.Stdio.write_out("R")?
+    }
+}

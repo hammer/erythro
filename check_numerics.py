@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -66,15 +67,18 @@ def run(plugin):
         if plugin:
             from direct import Executable
 
-            return Executable(json.loads(emit(name, recipe)), plugin, strict=False)
+            return workers.enter_context(
+                Executable(json.loads(emit(name, recipe)), plugin)
+            )
         from host import jit
 
         return jit(name, recipe)
 
     check_cases(0, 4, plugin)
-    check_schedule(compile_graph("train", '{"compute":"fp32"}'))
-    spec = '{"compute":"fp32","z_loss":0.2,"model":{"vocab":4}}'
-    check_score(compile_graph("train", spec), compile_graph("score", spec))
+    with ExitStack() as workers:
+        check_schedule(compile_graph("train", '{"compute":"fp32"}'))
+        spec = '{"compute":"fp32","z_loss":0.2,"model":{"vocab":4}}'
+        check_score(compile_graph("train", spec), compile_graph("score", spec))
 
 
 if __name__ == "__main__":

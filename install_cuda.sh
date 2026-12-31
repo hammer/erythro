@@ -14,11 +14,8 @@ if [[ $# != 1 || -z $1 || $(uname -sm) != 'Linux x86_64' ]]; then
     echo "usage: $0 [--check|--with-runtime] DIR (Linux x86-64)" >&2
     exit 2
 fi
+if [[ $action != --check ]]; then mkdir -p -- "$1"; fi
 cd -- "$1"
-if [[ ! -f liberythro_pjrt.so ]]; then
-    echo "Run ./build_native.sh DIR before installing CUDA support" >&2
-    exit 1
-fi
 
 # This wheel provides PJRT 0.122. The CPU header requires at least 0.117.
 wheel=jax_cuda13_pjrt-0.12.2-py3-none-manylinux_2_27_x86_64.whl

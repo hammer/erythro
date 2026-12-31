@@ -79,7 +79,7 @@ priv fn seal_state(mut out: Vec<u8>) {
 }
 
 /// Atomically replace a full training checkpoint after the completed update.
-pub fn save_state(path: str, identity: str, step: u64, p: erythro.Pjrt, train: erythro.PjrtProgram, state: Map<str, u64>) needs { std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError, std.Malformed } {
+pub fn save_state(path: str, identity: str, step: u64, p: erythro.Pjrt, train: erythro.PjrtProgram, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError } {
     let ports = state_ports(train.inputs)?
     if ports.len() != state.len() { fail StorageError.InvalidState }
     let out = state_header(identity, step, ports)?
@@ -151,7 +151,7 @@ priv fn inspect_state(data: [u8], identity: str, ports: Vec<erythro.Port>) -> (u
 }
 
 /// Restore every parameter and optimizer slot into fresh PJRT buffers.
-pub fn load_state(path: str, identity: str, p: erythro.Pjrt, train: erythro.PjrtProgram) -> (u64, Map<str, u64>) needs { std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError, std.Malformed } {
+pub fn load_state(path: str, identity: str, p: erythro.Pjrt, train: erythro.PjrtProgram) -> (u64, Map<str, u64>) needs { std.Unsafe, std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError } {
     let ports = state_ports(train.inputs)?
     let data = read_checkpoint(path, checkpoint_size(identity, ports))?
     let (step, offsets) = inspect_state(data, identity, ports)?

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline integration with the real CPU plugin, adapter and Rill executable.
+# Offline integration with the real CPU plugin and Rill executable.
 set -euo pipefail
 if [[ $# != 1 ]]; then
     echo "usage: $0 DIR (from ./build_native.sh)" >&2
@@ -12,7 +12,6 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bin"
 ln -s "$(type -P false)" "$work/bin/curl"
 export PATH="$work/bin:$PATH"
-cp -- "$source_dir/liberythro_pjrt.so" "$work/"
 plugin=$source_dir/pjrt_cpu.so
 sha=$(sha256sum < "$plugin")
 recipe='{"trial":{"steps":1,"seeds":[31]}}'
@@ -28,8 +27,8 @@ expect_failure() {
 }
 
 "$root/pjrt.sh" install "$work" cpu "$plugin" "${sha%% *}"
-# Neither a corrupt input nor a shared library without the API can displace it.
-other="$work/liberythro_pjrt.so"
+# Both a corrupt input and a non-plugin ELF file must leave the installation intact.
+other=$(type -P true)
 expect_failure "Unexpected SHA256" "$root/pjrt.sh" install "$work" cpu "$other" "${sha%% *}"
 sha=$(sha256sum < "$other")
 expect_failure "GetPjrtApi" "$root/pjrt.sh" install "$work" cpu "$other" "${sha%% *}"
@@ -54,7 +53,6 @@ done
 
 # Refuse unrepresentable paths before staging several gigabytes.
 mkdir "$work/bad path"
-ln -s ../liberythro_pjrt.so "$work/bad path/liberythro_pjrt.so"
 expect_failure "whitespace or colons" "$root/install_cuda.sh" --with-runtime "$work/bad path"
 
 # If available, also test bundled CUDA. A corrupt wheel must fail locally

@@ -36,6 +36,7 @@ jobs:
           blood build rill.main --release -o rill/run
           ./rill/run plan rill/examples/trace.json
           ./build_native.sh "$RUNNER_TEMP/pjrt"
+          test ! -e "$RUNNER_TEMP/pjrt/liberythro_pjrt.so"
           ./check_pjrt_cache.sh "$RUNNER_TEMP/pjrt"
           ./check_plugins.sh "$RUNNER_TEMP/pjrt"
           ./check_core.sh "$RUNNER_TEMP/pjrt"
@@ -56,15 +57,17 @@ jobs:
         run: |
           blood lint
           blood test
-      - name: Build and exercise the direct CPU plugin without JAX
+      - name: Check generated bindings and run the JAX-free array comparisons
         run: |
+          ./pjrt_artifacts.sh --header "$RUNNER_TEMP/pjrt"
           python generate_pjrt.py --check "$RUNNER_TEMP/pjrt/pjrt_c_api.h"
           python -m pip install -r pjrt-requirements.txt
-          plugin=$(python build_pjrt.py --cpu "$RUNNER_TEMP/pjrt")
+          plugin="$RUNNER_TEMP/pjrt/pjrt_cpu.so"
           echo "PLUGIN=$plugin" >> "$GITHUB_ENV"
           python check_direct.py --pjrt-plugin "$plugin"
           python rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
           python rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch
           python -m unittest discover -s benchmarks/ate
           python verify.py --through sweep --pjrt-plugin "$plugin" \
             --control '{"compute":"fp32","model":{"hidden":24}}' \

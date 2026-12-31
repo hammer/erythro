@@ -1,3 +1,2 @@
 numpy==2.3.5
 ml-dtypes==0.5.4
-pybind11==3.0.1

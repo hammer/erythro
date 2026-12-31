@@ -25,7 +25,7 @@ JAX_PLATFORMS=cuda,cpu .venv/bin/python test_ffi.py --cuda-library "$build/libga
 
 ## Register a kernel through PJRT
 
-Build the [native runtime](PJRT.md) and `blood build --release` first. The following example uses XLA headers from the build environment. The Blood process registers the compiled handlers through the [PJRT FFI extension](pjrt_ffi.h) and runs without JAX or Python.
+Build the [native runtime](PJRT.md) and `blood build --release` first. The following example uses XLA headers from the build environment. The Blood process registers the compiled handlers through the [PJRT FFI extension](core/pjrt.blood) and runs without JAX or Python.
 
 ```sh
 include=$(.venv/bin/python -c 'import jax.ffi; print(jax.ffi.include_dir())')

@@ -3,24 +3,39 @@ namespace erythro
 @derive(Copy, Show)
 pub enum PjrtError { Loader, Runtime, InvalidFeed, InvalidTrial }
 
+// A handle is a typed, generation-checked Blood box. Keep all handles
+// reachable from the linear session, even when a caller exits on an error.
+priv struct DeviceBuffer {
+    owner: u64
+    axis: i64
+    shards: Vec<u64>
+}
+
+priv struct Pool {
+    buffers: Vec<u64> = []
+    programs: Vec<u64> = []
+    pending: Map<u64, PendingStep> = Map.new()
+    next: u64 = 1
+    custom: bool = false
+}
+
 pub linear struct Pjrt {
-    priv library: u64
+    priv api: RawApi
     priv client: u64
-    priv reason: u64
-    priv close: u64
-    priv compile: u64
-    priv put: u64
-    priv read: u64
-    priv validate: u64
-    priv submit_fn: u64
-    priv wait_fn: u64
-    priv register_fn: u64
-    priv peaks_fn: u64
-    priv retain: u64
+    priv session: u64
+    priv devices: Vec<u64>
+    priv platform: str
+    priv plugin: str
+    priv staging: u64
+    priv pool: std.sync.Mutex<Pool>
 }
 
 pub struct PjrtProgram {
-    priv id: u64
+    priv owner: u64
+    priv executable: u64
+    priv partitions: u64
+    priv input_axes: Vec<i64>
+    priv output_axes: Vec<i64>
     inputs: Vec<Port>
     outputs: Vec<Port>
 }
@@ -34,218 +49,139 @@ priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { PjrtLib, std.sys.Std
     fp
 }
 
-priv fn pjrt_check(id: u64, error: u64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    if id == 0 {
-        std.sys.Stdio.eprintln(PjrtLib.reason(error).to_str()?)
-        fail PjrtError.Runtime
+priv fn destroy_loaded(api: RawApi, loaded: u64) needs { PjrtLib, std.sys.Stdio } {
+    let d = RawLoadedExecutableDestroy { executable: loaded }
+    let error = PjrtLib.api_loaded_executable_destroy(api.api_loaded_executable_destroy, mut d)
+    if error != 0 {
+        std.sys.Stdio.eprintln("PJRT executable destruction failed")
+        let release = RawErrorDestroy { error }
+        PjrtLib.api_error_destroy(api.api_error_destroy, mut release)
     }
-    id
 }
 
-/// Open the versioned adapter and its CPU plugin from a trusted installation.
-/// The caller must consume the linear client with close_pjrt, normally via defer.
-pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+priv fn release_client(api: RawApi, client: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
+    if (try raw_close(api, client)) is .Err(_) { std.sys.Stdio.eprintln("PJRT client destruction failed") }
+}
+
+priv fn open_plugin(dir: str, backend: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    if dir.is_empty() { fail PjrtError.Loader }
+    open_plugin_path("$dir/pjrt_$backend.so", .Some(backend.clone()), partitions)?
+}
+
+// A probe accepts an arbitrary plugin filename and runs on its first device.
+// Training additionally checks the requested backend and visible topology.
+priv fn open_plugin_path(plugin: str, expected: Option<str>, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    if plugin.is_empty() || partitions == 0 || partitions > 1024 { fail PjrtError.Loader }
+    let mode = if PjrtLib.env(c"ERYTHRO_PJRT_TRANSFER") is .Some(value) { value.to_str()? } else { "copy" }
+    if !(mode is "pinned" | "copy" | "") {
+        std.sys.Stdio.eprintln("ERYTHRO_PJRT_TRANSFER must be pinned or copy")
+        fail PjrtError.InvalidTrial
+    }
+    let logical = if expected is .Some("cpu") { partitions } else { 1u64 }
+    let (api, client) = raw_client(plugin, logical)?
+    errdefer release_client(api, client)
+    let info = inspect_client(api, client)?
+    if expected is .Some(backend) {
+        if info.platform != backend && !(backend == "cuda" && info.platform == "gpu") {
+            std.sys.Stdio.eprintln("expected $backend PJRT, got ${info.platform}")
+            fail PjrtError.Loader
+        }
+    }
+    if info.devices < partitions || (expected is .Some(_) && info.platform != "cpu" && info.devices != partitions) {
+        std.sys.Stdio.eprintln("select exactly as many visible devices as training partitions")
+        fail PjrtError.InvalidTrial
+    }
+    let a = RawClientAddressableDevices { client }
+    check_api_error(api, PjrtLib.api_client_addressable_devices(api.api_client_addressable_devices, mut a))?
+    let addresses = std.ffi.Ptr.from_raw<u64>(a.addressable_devices)
+    let devices = [addresses.read_at(i) for i in 0..partitions]
+    let staging = if mode == "pinned" { raw_zeros(16)? } else { 0u64 }
+    let session = std.hot.box_new(client)
+    Pjrt { api, client, session, devices, platform: info.platform, plugin: plugin.clone(), staging, pool: std.sync.Mutex.new(Pool {}) }
+}
+
+pub fn open_cpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, "cpu", partitions)?
+}
+
+pub fn open_cuda_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, "cuda", partitions)?
+}
+
+pub fn open_rocm_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, "rocm", partitions)?
+}
+
+pub fn open_tpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, "tpu", partitions)?
+}
+
+pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
     open_cpu_mesh(dir, 1)?
 }
 
-/// Create logical CPU devices for one local PJRT mesh.
-pub fn open_cpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep2_open", "pjrt_cpu.so", partitions)?
-}
-
-/// Require one visible CUDA device. The CPU plugin cannot satisfy this request.
-pub fn open_cuda_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+pub fn open_cuda_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
     open_cuda_mesh(dir, 1)?
 }
 
-/// Use all visible GPUs and require one per partition.
-pub fn open_cuda_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep2_open_cuda", "pjrt_cuda.so", partitions)?
+priv fn release_buffer(api: RawApi, id: u64) needs { PjrtLib, std.sys.Stdio } {
+    let buffer = std.hot.box_into_inner<DeviceBuffer>(id)
+    destroy_shards(api, buffer.shards)
 }
 
-pub fn open_rocm_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep2_open_rocm", "pjrt_rocm.so", partitions)?
+/// Release in-flight work before its executable, client and host staging area.
+pub fn close_pjrt(move p: Pjrt) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
+    match p {
+        Pjrt { api, client, session, pool, staging, .. } => {
+            let state = pool.into_inner()
+            for step in state.pending.values_view() { discard_step(api, step) }
+            for id in state.buffers { release_buffer(api, id) }
+            for loaded in state.programs { destroy_loaded(api, loaded) }
+            if staging != 0 {
+                if (try release_staging(api, client, staging)) is .Err(_) { std.sys.Stdio.eprintln("PJRT DMA unmap failed") }
+                PjrtLib.free(staging)
+            }
+            release_client(api, client)
+            std.hot.box_drop<u64>(session)
+        }
+    }
 }
 
-pub fn open_tpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep2_open_tpu", "pjrt_tpu.so", partitions)?
-}
-
-/// Register an exported typed XLA FFI handler before compiling a custom call.
-pub fn Pjrt.register_ffi(p: Pjrt, library: str, name: str, target: str) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let _ = pjrt_check(PjrtLib.register_ffi(p.register_fn, p.client, library, name, target), p.reason)?
-}
-
-priv fn open_plugin(dir: str, entry: std.ffi.CStr, plugin: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    if dir.is_empty() { fail PjrtError.Loader }
-    let path = "$dir/liberythro_pjrt.so"
-    // RTLD_NOW resolves the adapter before we open a client.
-    let lib = PjrtLib.load(std.ffi.CStr.from_str(path)?, 2)
+pub fn Pjrt.register_ffi(p: Pjrt, library: str, name: str, target: str) needs { PjrtLib, std.sys.Stdio, std.Unsafe, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    if p.api.api_ffi_register_handler == 0 || library.is_empty() || name.is_empty() || target.is_empty() {
+        std.sys.Stdio.eprintln("expected PJRT FFI extension, library, symbol and target")
+        fail PjrtError.Loader
+    }
+    let backend = match p.platform { "cpu" => "Host", "cuda" | "gpu" => "CUDA", "rocm" => "ROCM", _ => p.platform.clone() }
+    let lib = PjrtLib.load(std.ffi.CStr.from_str(library)?, 2)
     if lib == 0 {
         if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
         fail PjrtError.Loader
     }
+    // XLA keeps the handler for the lifetime of the process.
     errdefer PjrtLib.unload(lib)
-    let open = symbol(lib, entry)?
-    let reason = symbol(lib, c"ep2_error")?
-    let close = symbol(lib, c"ep2_close")?
-    let compile = symbol(lib, c"ep2_compile")?
-    let put = symbol(lib, c"ep2_put")?
-    let read = symbol(lib, c"ep2_read")?
-    let validate = symbol(lib, c"ep2_validate")?
-    let submit_fn = symbol(lib, c"ep2_submit")?
-    let wait_fn = symbol(lib, c"ep2_wait")?
-    let peaks_fn = symbol(lib, c"ep2_peaks")?
-    let register_fn = symbol(lib, c"ep2_register")?
-    let retain = symbol(lib, c"ep2_retain")?
-    let client = pjrt_check(PjrtLib.open(open, "$dir/$plugin", partitions), reason)?
-    Pjrt { library: lib, client, reason, close, compile, put, read, validate, submit_fn, wait_fn, register_fn, peaks_fn, retain }
-}
-
-pub fn close_pjrt(move p: Pjrt) needs { PjrtLib } {
-    match p {
-        Pjrt { library, client, close, .. } => {
-            PjrtLib.close(close, client)
-            let _ = PjrtLib.unload(library)
-        }
+    let handler = symbol(lib, std.ffi.CStr.from_str(name)?)?
+    let a = RawFfiRegisterHandler {
+        target_name: std.ffi.CStr.from_str(target)?.as_ptr(), target_name_size: target.len(),
+        handler, platform_name: std.ffi.CStr.from_str(backend)?.as_ptr(), platform_name_size: backend.len()
     }
+    check_api_error(p.api, PjrtLib.api_ffi_register_handler(p.api.api_ffi_register_handler, mut a))?
+    p.pool.with { mut state => state.custom = true }
 }
 
-// The C adapter uses -1 for replicated values and a zero-based dimension
-// for an even split. A single local mesh axis can occur at most once per port.
-priv fn pjrt_axes(ports: Vec<Port>, axes: Vec<Axis>) -> Vec<i64> fails { PjrtError } {
-    let result: Vec<i64> = []
-    for port in ports {
-        let dim = -1i64
-        for i in 0..port.axes.len() {
-            if port.axes[i].is_empty() { continue }
-            if axes.is_empty() || port.axes[i] != axes[0].name || dim != -1 || port.axes.len() != port.shape.len() {
-                fail PjrtError.InvalidFeed
-            }
-            dim = i.to_i64()
-        }
-        result.push(dim)
+pub fn Pjrt.peak_bytes(p: Pjrt, count: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if p.devices.len() != count || p.api.api_device_memory_stats == 0 { fail PjrtError.Runtime }
+    let peaks: Vec<u64> = []
+    for device in p.devices {
+        let a = RawDeviceMemoryStats { device }
+        check_api_error(p.api, PjrtLib.api_device_memory_stats(p.api.api_device_memory_stats, mut a))?
+        if !a.peak_bytes_in_use_is_set || a.peak_bytes_in_use < 0 { fail PjrtError.Runtime }
+        peaks.push(a.peak_bytes_in_use.to_u64())
     }
-    result
-}
-
-pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    if a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size == 0) {
-        std.sys.Stdio.eprintln("direct PJRT supports one local mesh axis")
-        fail PjrtError.InvalidFeed
-    }
-    let mesh = if a.mesh.is_empty() { 0u64 } else { a.mesh[0].size }
-    let inputs = pjrt_axes(a.inputs, a.mesh)?
-    let outputs = pjrt_axes(a.outputs, a.mesh)?
-    let id = pjrt_check(PjrtLib.compile(p.compile, p.client, a.mlir, mesh, inputs, outputs), p.reason)?
-    PjrtProgram { id, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
-}
-
-pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    p.put_f32_axis(shape, data, -1)?
-}
-
-pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    p.put_i32_axis(shape, data, -1)?
-}
-
-/// Split a global row-major tensor along one dimension, or replicate with -1.
-pub fn Pjrt.put_f32_axis(p: Pjrt, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    pjrt_check(PjrtLib.put_f32(p.put, p.client, axis, "f32", shape, data), p.reason)?
-}
-
-pub fn Pjrt.put_i32_axis(p: Pjrt, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    pjrt_check(PjrtLib.put_i32(p.put, p.client, axis, "i32", shape, data), p.reason)?
-}
-
-pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let data: Vec<f32> = Vec.filled(volume(shape), 0.0)
-    let _ = pjrt_check(PjrtLib.read_f32(p.read, p.client, id, "f32", shape, mut data), p.reason)?
-    data
-}
-
-pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let data: Vec<i32> = Vec.filled(volume(shape), 0)
-    let _ = pjrt_check(PjrtLib.read_i32(p.read, p.client, id, "i32", shape, mut data), p.reason)?
-    data
-}
-
-/// Check a live buffer's type and shape before using it in a feed.
-pub fn Pjrt.matches_buffer(p: Pjrt, id: u64, dtype: str, shape: Vec<u64>) -> bool needs { PjrtLib } {
-    PjrtLib.validate(p.validate, p.client, id, dtype, shape) != 0
-}
-
-priv fn check_port(p: Pjrt, id: u64, port: Port) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let ok = PjrtLib.validate(p.validate, p.client, id, port.dtype, port.shape)
-    if ok == 0 { std.sys.Stdio.eprintln("invalid buffer for ${port.name}") }
-    let _ = pjrt_check(ok, p.reason)?
-}
-
-/// Dispatch by port name. Keep only the returned state after a donated update.
-pub fn Pjrt.execute(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Map<str, u64> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let pending = p.submit(program, feed)?
-    p.finish(move pending)?
-}
-
-pub linear struct Launch {
-    priv event: u64
-    priv outputs: Vec<Port>
-}
-
-/// Submit all partitions and leave completion events owned by this session.
-pub fn Pjrt.submit(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Launch needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let inputs: Vec<u64> = []
-    for port in program.inputs {
-        let .Some(id) = feed.lookup(port.name) else {
-            std.sys.Stdio.eprintln("missing buffer for ${port.name}")
-            fail PjrtError.InvalidFeed
-        }
-        check_port(p, id, port)?
-        inputs.push(id)
-    }
-    if feed.len() != inputs.len() {
-        std.sys.Stdio.eprintln("extra PJRT input buffers")
-        fail PjrtError.InvalidFeed
-    }
-    let event = pjrt_check(PjrtLib.submit(p.submit_fn, p.client, program.id, inputs), p.reason)?
-    Launch { event, outputs: program.outputs.clone() }
-}
-
-/// Consume the launch exactly once, then validate the ready output buffers.
-pub fn Pjrt.finish(p: Pjrt, move pending: Launch) -> Map<str, u64> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    match pending {
-        Launch { event, outputs } => {
-            let ids: Vec<u64> = Vec.filled(outputs.len(), 0)
-            let _ = pjrt_check(PjrtLib.wait(p.wait_fn, p.client, event, mut ids), p.reason)?
-            let results: Map<str, u64> = Map.new()
-            for i in 0..ids.len() {
-                let port = outputs[i]
-                check_port(p, ids[i], port)?
-                results.insert(port.name.clone(), ids[i])
-            }
-            results
-        }
-    }
-}
-
-/// Bound resident memory by releasing all buffers outside the live set.
-pub fn Pjrt.keep(p: Pjrt, live: Map<str, u64>) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let ids: Vec<u64> = []
-    for key in live.keys_view() {
-        let .Some(id) = live.lookup(key) else { assert false }
-        ids.push(id)
-    }
-    let _ = pjrt_check(PjrtLib.retain(p.retain, p.client, ids), p.reason)?
+    peaks
 }
 
 pub fn get_buffer(feed: Map<str, u64>, name: str) -> u64 fails { PjrtError } {
     let .Some(id) = feed.lookup(name) else { fail PjrtError.InvalidFeed }
     id
-}
-
-/// Allocator high-water mark for each device over the lifetime of this client.
-pub fn Pjrt.peak_bytes(p: Pjrt, count: u64) -> Vec<u64> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    let bytes: Vec<u64> = Vec.filled(count, 0)
-    let _ = pjrt_check(PjrtLib.peaks(p.peaks_fn, p.client, mut bytes), p.reason)?
-    bytes
 }

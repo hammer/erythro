@@ -60,14 +60,6 @@ def check_seed(seed, plugin=None):
         rows=r, width=w, channels=c, batch=b, offset=offset, bf16=bool(seed % 2)
     )
     probe = json.loads(emit("properties", json.dumps(config)))
-    if plugin:
-        from direct import Executable
-
-        program = Executable(probe["artifact"], plugin)
-    else:
-        from host import Runtime, load_module
-
-        program = load_module(probe["artifact"], Runtime(backend="cpu"), strict=True)
     # Even if every scatter hits one slot, 8 rows × 12 columns × 2 fits BF16 exactly.
     dtype = bfloat16 if config["bf16"] else np.float32
     feed = {
@@ -85,7 +77,16 @@ def check_seed(seed, plugin=None):
     # Guarantee collisions and a padding read even in the smallest case.
     feed["rows"][:, 1] = feed["rows"][:, 0]
     feed["indices"][:, :, :3] = [1, 1, 0]
-    got = {name: np.asarray(value) for name, value in program(feed).items()}
+    if plugin:
+        from direct import Executable
+
+        with Executable(probe["artifact"], plugin) as program:
+            got = program(feed)
+    else:
+        from host import Runtime, load_module
+
+        program = load_module(probe["artifact"], Runtime(backend="cpu"), strict=True)
+        got = {name: np.asarray(value) for name, value in program(feed).items()}
     for lane in range(b):
         item = {key: val[lane] for key, val in feed.items()}
         layout = _layout(

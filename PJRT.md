@@ -1,10 +1,10 @@
 # Run Erythro from Blood through PJRT
 
-A Blood executable can trace a decoder, initialize its parameters, train it and score a held-out batch on a single host. The native CPU runner and [Rill](rill/README.md#local-data-parallelism) can split training batches across a local device mesh. Training uses the [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through a [C++ adapter](pjrt_blood.cc). The plugin supplies XLA. The native runner needs no Python, NumPy, JAX, Marin or Grug.
+Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](core/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Erythro C++ runtime.
 
 ## Build and run on Linux x86-64
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, g++, OpenSSL development files (`libssl-dev` on Ubuntu), Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18 for linking, Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
 
 ```sh
 blood check && blood test && blood build --release
@@ -13,9 +13,9 @@ blood check && blood test && blood build --release
 ./erythro native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
 ```
 
-[The installer](pjrt_artifacts.sh) verifies the SHA-256 digests of the OpenXLA header and [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before compiling or extracting anything. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/erythro/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./check_pjrt_cache.sh .pjrt`.
+[The installer](pjrt_artifacts.sh) verifies the SHA-256 digests of the [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before extracting the plugin. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/erythro/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./check_pjrt_cache.sh .pjrt`.
 
-Rebuild the Blood executables and C++ adapter together when upgrading. The mesh interface uses `ep2_*` symbols. Rebuild the optional Python extension too. Use a trusted directory because both shared libraries execute in the calling process. Graph-only commands and ordinary Blood tests work without the plugin.
+The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted directory because the plugin executes native code. See [other backends](PLUGINS.md) for CUDA and experimental ROCm and TPU support. Graph-only commands and ordinary Blood tests work offline without plugins.
 
 `native-check` executes the [Blood numerical checks](native.blood). They cover first and second derivatives, top-1 and top-2 routing, ties, expert counts, FP32 accumulation of a repeated-index BF16 embedding gradient, and rejection of stale or mismatched buffers.
 
@@ -37,7 +37,7 @@ The first JSON argument is a [Training](rill/model/training.blood) recipe. Inspe
 
 ## Reuse compiled programs
 
-For repeated trials with the same graph, set a private directory for the [executable cache](pjrt_executables.h). This is separate from the download cache. Try two invocations in the same shell.
+For repeated trials with the same graph, set a private directory for the [executable cache](core/pjrt_cache.blood). This option uses the OpenSSL 3 runtime library (`libcrypto.so.3`). The executable cache is separate from the download cache. Try two invocations in the same shell.
 
 ```sh
 export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
@@ -51,15 +51,16 @@ Executables contain native code. Use a trusted per-host directory owned by you w
 
 ## Call the plugin directly
 
-The [generator](generate_pjrt.py) reads the pinned header and [adapter signatures](pjrt_blood.cc), checks C layouts and emits [Blood bindings](core/pjrt_bindings.blood) and [C++ argument helpers](pjrt_args.h). Regeneration needs Python and a compiler. The generated files ship in the repository.
+The [generator](generate_pjrt.py) uses Clang and the verified C header to measure C layouts and generate [Blood declarations](core/pjrt_bindings.blood). Only maintainers updating the bindings need Python, the C++ compiler and the header. To check for drift, run
 
 ```sh
+./pjrt_artifacts.sh --header .pjrt
 python generate_pjrt.py --check .pjrt/pjrt_c_api.h
 ./erythro pjrt-probe .pjrt/pjrt_cpu.so
 ./erythro pjrt-derivative .pjrt/pjrt_cpu.so
 ```
 
-The two Blood commands load a plugin directly. The [derivative example](core/pjrt_derivative.blood) compiles the derivative of x³ at 2, waits for execution and the host copy, then checks that the result is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. These examples exercise a subset of the C API. The training adapter still manages device buffers, multi-device launches and error cleanup.
+The two Blood commands load the plugin directly. The [derivative example](core/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./erythro native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
 
 ## Use PJRT in a Blood workload
 
@@ -77,11 +78,11 @@ let .Some(loss) = result.lookup("loss") else { fail PjrtError.InvalidFeed }
 assert p.read_f32(loss, [])? == [9.0]
 ```
 
-Blood checks names, shapes and dtypes at dispatch. Host transfers support contiguous FP32 and signed int32 slices. BF16 computation stays inside the graph. The [shared runtime](pjrt_core.h) owns PJRT objects and waits on completion events. Keep a client on its opening thread. After a donated update take the **returned** state and call `p.keep(state)?` to release every other buffer in that client. Closing the client releases remaining buffers and programs. A scanned stack is unstacked on the host at scoring time.
+Blood checks names, shapes and dtypes at dispatch. [Host transfers](core/pjrt_transfers.blood) support FP32 and signed int32 slices and native-endian bytes for all port types. The [runtime](core/pjrt_execution.blood) waits on completion events. Keep each client on its opening thread. After a donated update take the **returned** state and call `p.keep(state)?` to release the remaining buffers in that client. Closing the linear client drains launches and releases buffers and programs. Individual buffer handles are checked at runtime.
 
 ### Compile and run on several devices
 
-Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](pjrt_options.h) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](test_pjrt_options.py) decodes them with jaxlib.
+Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](core/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](core/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
 
 For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](rill/model/native_trial.blood) handles this for a [data-parallel recipe](rill/examples/mesh.json).
 
@@ -97,20 +98,21 @@ It compares three losses and exact expert counts across dense, donated MoE, scan
 
 ## Optional Python host without JAX
 
-Use this entry point for the existing paired sweep and full buffer comparisons. It uses NumPy for host arrays, [pybind11](pjrt.cc) for the same PJRT runtime and [direct.py](direct.py) for named dispatch. Install Python 3.12 with development headers and uv alongside the build tools above.
+For numerical comparisons, [direct.py](direct.py) starts one [Blood process](arrays.blood) per trusted graph and streams contiguous NumPy arrays through its pipes. Results return to host memory after every call. For timing or device-resident training, use Rill. Install Python 3.12 and uv to run the comparison.
 
 ```sh
 uv venv --python 3.12 .venv-pjrt
 uv pip install --python .venv-pjrt/bin/python -r pjrt-requirements.txt
 source .venv-pjrt/bin/activate
 blood check && blood build --release
-plugin=$(python build_pjrt.py --cpu .pjrt)
+./build_native.sh .pjrt
+plugin=$PWD/.pjrt/pjrt_cpu.so
 python check_direct.py --pjrt-plugin "$plugin"
 ```
 
-The [Python build](build_pjrt.py) shares the verified header and plugin with the Blood build. Keep the printed plugin path for later runs. For an offline binding build with the pinned header already present, omit `--cpu` and supply a compatible plugin path at runtime.
+Use `with Executable(spec, plugin) as program:` to close the worker when the comparison ends.
 
-[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It also runs an eight-partition MoE, checks a split recurrence and its derivatives, and tests types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every training and scoring output against single-device jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment) with the same Python ABI.
+[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It also runs an eight-partition MoE, checks a split recurrence and its derivatives, and tests types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every training and scoring output against single-device jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment).
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python check_direct.py --pjrt-plugin "$plugin" --compare-jax
@@ -136,6 +138,6 @@ The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on th
 ## Runtime boundaries
 
 - The Erythro native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. Training replicates the state. We validated data parallelism on logical CPU devices and up to eight H100s on a single host.
-- For Python trials, read results with `np.asarray(value)`. The same donation and lifetime rules apply.
+- Python checks return host arrays. They include interprocess transfers and full result materialization.
 - The direct runner uses built-in Blood kernels. The optional [reference kernels](reference_kernels.py), [distributed expert block](EXPERTS.md) and existing [fused Belay comparison](BELAY.md) still use JAX. Only the last of these requires Grug.
 - A different plugin can mean a different XLA build. Timing this path measures the installed runtimes end to end. It cannot isolate the cost of Python dispatch or predict the runtime of a production GPU job.

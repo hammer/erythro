@@ -1,0 +1,240 @@
+namespace erythro
+
+// Linux open(2) flags for the x86-64 ABI checked by generate_pjrt.py.
+priv const CACHE_CLOEXEC: i32 = 0x80000
+priv const CACHE_NOFOLLOW: i32 = 0x20000
+priv const CACHE_CREATE: i32 = 0x40
+priv const CACHE_EXCL: i32 = 0x80
+priv const CACHE_ENOENT: i32 = 2
+priv const CACHE_EINTR: i32 = 4
+priv const CACHE_EEXIST: i32 = 17
+priv const CACHE_HEADER: u64 = 128
+
+priv fn cache_errno() -> i32 needs { PjrtLib, std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(PjrtLib.errno_location()).read()
+}
+
+priv fn cache_digest(sha: u64, data: u64, size: u64) -> str needs { PjrtLib } fails { PjrtError } {
+    let result: Vec<u8> = Vec.filled(32, 0)
+    if PjrtLib.sha256(sha, data, size, mut result) == 0 { fail PjrtError.Runtime }
+    std.text.to_hex(result)
+}
+
+priv fn cache_hash_text(sha: u64, text: str) -> str needs { PjrtLib, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    let c = std.ffi.CStr.from_str(text)?
+    cache_digest(sha, c.as_ptr(), text.len())?
+}
+
+priv fn cache_field(mut target: str, value: str) {
+    target.push("${value.len()}:$value")
+}
+
+// Resolve symlinks before identifying the plugin. The ABI generator supplies
+// sizeof(struct stat) and each field offset from the host's C headers.
+priv fn plugin_identity(plugin: str) -> str needs { PjrtLib, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    let path = std.ffi.CStr.from_str(plugin)?
+    let .Some(real) = PjrtLib.realpath(path, 0) else { fail PjrtError.Runtime }
+    let address = real.as_ptr()
+    defer PjrtLib.free(address)
+    let st = raw_zeros(STAT_ALLOCATION)?
+    defer PjrtLib.free(st)
+    if PjrtLib.lstat(real, st) != 0 { fail PjrtError.Runtime }
+    let dev = std.ffi.Ptr.from_raw<u64>(st + STAT_DEV).read()
+    let ino = std.ffi.Ptr.from_raw<u64>(st + STAT_INO).read()
+    let size = std.ffi.Ptr.from_raw<i64>(st + STAT_SIZE).read()
+    let sec = std.ffi.Ptr.from_raw<i64>(st + STAT_CTIM_SEC).read()
+    let nsec = std.ffi.Ptr.from_raw<i64>(st + STAT_CTIM_NSEC).read()
+    "${real.to_str()?}:$dev:$ino:$size:$sec:$nsec"
+}
+
+priv fn cache_read(fd: i32, ptr: u64, size: u64) -> u64 needs { PjrtLib, std.Unsafe } fails { PjrtError } {
+    loop {
+        let n = PjrtLib.file_read(fd, ptr, size)
+        if n >= 0 { return n.to_u64() }
+        if cache_errno() != CACHE_EINTR { fail PjrtError.Runtime }
+    }
+}
+
+// /proc files report zero st_size. Read through the first record only.
+priv fn cache_cpu_fields(mut target: str) needs { PjrtLib, std.Unsafe } fails { PjrtError } {
+    let fd = PjrtLib.file_open(c"/proc/cpuinfo", CACHE_CLOEXEC, 0)
+    if fd < 0 { return }
+    defer PjrtLib.file_close(fd)
+    let buf = raw_zeros(4096)?
+    defer PjrtLib.free(buf)
+    let record = ""
+    while !record.contains("\n\n") {
+        let n = cache_read(fd, buf, 4096)?
+        if n == 0 { break }
+        record.push(pjrt_string(buf, n)?)
+    }
+    for line in record.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("model name") || line.starts_with("flags") || line.starts_with("microcode") {
+            cache_field(mut target, line)
+        }
+    }
+}
+
+// Keep the v1 key and payload format shared with existing PJRT installations.
+priv fn cache_key(api: RawApi, args: RawClientCompile, devices: Vec<u64>, plugin: str, sha: u64) -> str needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let target = "erythro-pjrt-v1"
+    cache_field(mut target, plugin_identity(plugin)?)
+    let version = RawClientPlatformVersion { client: args.client }
+    check_api_error(api, PjrtLib.api_client_platform_version(api.api_client_platform_version, mut version))?
+    cache_field(mut target, pjrt_string(version.platform_version, version.platform_version_size)?)
+    for device in devices {
+        let kind = RawDeviceDescriptionKind { device_description: device_description(api, device)? }
+        check_api_error(api, PjrtLib.api_device_description_kind(api.api_device_description_kind, mut kind))?
+        cache_field(mut target, pjrt_string(kind.device_kind, kind.device_kind_size)?)
+    }
+    cache_cpu_fields(mut target)?
+    for name in [c"XLA_FLAGS", c"CUDA_VISIBLE_DEVICES", c"ROCR_VISIBLE_DEVICES", c"LD_LIBRARY_PATH", c"NVIDIA_TF32_OVERRIDE", c"PJRT_DEVICE"] {
+        let value = if PjrtLib.env(name) is .Some(v) { v.to_str()? } else { "" }
+        cache_field(mut target, value)
+    }
+    let program = std.ffi.Ptr.from_raw<RawProgram>(args.program).read()
+    let id = cache_hash_text(sha, target)?
+    id.push(cache_digest(sha, program.code, program.code_size)?)
+    id.push(cache_digest(sha, args.compile_options, args.compile_options_size)?)
+    cache_hash_text(sha, id)?
+}
+
+// Cached executables are native code. A checksum detects damage. Trust
+// comes from using a private, owner-only directory and rejecting symlinks.
+priv fn cache_lock(dir: std.ffi.CStr, lock: std.ffi.CStr) -> i32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if PjrtLib.mkdir(dir, 448) != 0 && cache_errno() != CACHE_EEXIST {
+        std.sys.Stdio.eprintln("could not create ERYTHRO_PJRT_CACHE_DIR")
+        fail PjrtError.Runtime
+    }
+    let st = raw_zeros(STAT_ALLOCATION)?
+    defer PjrtLib.free(st)
+    if PjrtLib.lstat(dir, st) != 0 { fail PjrtError.Runtime }
+    let mode = std.ffi.Ptr.from_raw<u32>(st + STAT_MODE).read()
+    let owner = std.ffi.Ptr.from_raw<u32>(st + STAT_UID).read()
+    if (mode & 0xf000) != 0x4000 || owner != PjrtLib.geteuid() || (mode & 63) != 0 {
+        std.sys.Stdio.eprintln("ERYTHRO_PJRT_CACHE_DIR must be a trusted private directory (chmod 700)")
+        fail PjrtError.Runtime
+    }
+    let fd = PjrtLib.file_open(lock, CACHE_CLOEXEC | CACHE_NOFOLLOW | CACHE_CREATE | 2, 384)
+    if fd < 0 { fail PjrtError.Runtime }
+    errdefer PjrtLib.file_close(fd)
+    while PjrtLib.flock(fd, 2) != 0 {
+        if cache_errno() != CACHE_EINTR { fail PjrtError.Runtime }
+    }
+    fd
+}
+
+priv fn cache_load(api: RawApi, client: u64, path: std.ffi.CStr, key: str, sha: u64) -> Option<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let st = raw_zeros(STAT_ALLOCATION)?
+    defer PjrtLib.free(st)
+    if PjrtLib.lstat(path, st) != 0 {
+        if cache_errno() == CACHE_ENOENT { return .None }
+        fail PjrtError.Runtime
+    }
+    let mode = std.ffi.Ptr.from_raw<u32>(st + STAT_MODE).read()
+    let size = std.ffi.Ptr.from_raw<i64>(st + STAT_SIZE).read()
+    let damage = "damaged PJRT executable cache entry, remove ${path.to_str()?}"
+    if (mode & 0xf000) != 0x8000 || size <= CACHE_HEADER.to_i64() {
+        std.sys.Stdio.eprintln(damage)
+        fail PjrtError.Runtime
+    }
+    let fd = PjrtLib.file_open(path, CACHE_NOFOLLOW | CACHE_CLOEXEC, 0)
+    if fd < 0 { fail PjrtError.Runtime }
+    defer PjrtLib.file_close(fd)
+    let bytes = raw_zeros(size.to_u64())?
+    defer PjrtLib.free(bytes)
+    let pos = 0u64
+    while pos < size.to_u64() {
+        let n = cache_read(fd, bytes + pos, size.to_u64() - pos)?
+        if n == 0 {
+            std.sys.Stdio.eprintln(damage)
+            fail PjrtError.Runtime
+        }
+        pos += n
+    }
+    let payload = bytes + CACHE_HEADER
+    let count = pos - CACHE_HEADER
+    let header = "$key${cache_digest(sha, payload, count)?}"
+    let data = std.ffi.Ptr.from_raw<u8>(bytes)
+    for i in 0..CACHE_HEADER {
+        if data.read_at(i) != header.byte(i) {
+            std.sys.Stdio.eprintln(damage)
+            fail PjrtError.Runtime
+        }
+    }
+    let load = RawExecutableDeserializeAndLoad { client, serialized_executable: payload, serialized_executable_size: count }
+    check_api_error(api, PjrtLib.api_executable_deserialize_and_load(api.api_executable_deserialize_and_load, mut load))?
+    if load.loaded_executable == 0 { fail PjrtError.Runtime }
+    std.sys.Stdio.eprintln("PJRT cache hit $key")
+    .Some(load.loaded_executable)
+}
+
+priv fn cache_write(fd: i32, data: u64, size: u64) needs { PjrtLib, std.Unsafe } fails { PjrtError } {
+    let pos = 0u64
+    while pos < size {
+        let n = PjrtLib.file_write(fd, data + pos, size - pos)
+        if n < 0 && cache_errno() == CACHE_EINTR { continue }
+        if n <= 0 { fail PjrtError.Runtime }
+        pos += n.to_u64()
+    }
+}
+
+priv fn cache_store(api: RawApi, loaded: u64, path: std.ffi.CStr, key: str, sha: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    let executable = get_executable(api, loaded)?
+    defer destroy_executable(api, executable)
+    let s = RawExecutableSerialize { executable }
+    check_api_error(api, PjrtLib.api_executable_serialize(api.api_executable_serialize, mut s))?
+    if s.serialized_executable_deleter == 0 { fail PjrtError.Runtime }
+    defer PjrtLib.delete_serialized(s.serialized_executable_deleter, s.serialized_executable)
+    if s.serialized_bytes_size == 0 || s.serialized_bytes == 0 {
+        std.sys.Stdio.eprintln("PJRT returned empty executable")
+        fail PjrtError.Runtime
+    }
+    let checksum = cache_digest(sha, s.serialized_bytes, s.serialized_bytes_size)?
+    let header = std.ffi.CStr.from_str("$key$checksum")?
+    let tmp = std.ffi.CStr.from_str("${path.to_str()?}.tmp")?
+    // A previous writer may have died before the atomic rename.
+    if PjrtLib.unlink(tmp) != 0 && cache_errno() != CACHE_ENOENT { fail PjrtError.Runtime }
+    let fd = PjrtLib.file_open(tmp, CACHE_CLOEXEC | CACHE_NOFOLLOW | CACHE_CREATE | CACHE_EXCL | 1, 384)
+    if fd < 0 { fail PjrtError.Runtime }
+    errdefer PjrtLib.unlink(tmp)
+    let wrote = try {
+        cache_write(fd, header.as_ptr(), CACHE_HEADER)?
+        cache_write(fd, s.serialized_bytes, s.serialized_bytes_size)?
+    }
+    let closed = PjrtLib.file_close(fd)
+    if wrote is .Err(e) { fail e }
+    if closed != 0 || PjrtLib.rename(tmp, path) != 0 { fail PjrtError.Runtime }
+    std.sys.Stdio.eprintln("PJRT cache stored $key")
+}
+
+priv fn compile_fresh(api: RawApi, mut args: RawClientCompile) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    check_api_error(api, PjrtLib.api_client_compile(api.api_client_compile, mut args))?
+    if args.executable == 0 { fail PjrtError.Runtime }
+    args.executable
+}
+
+priv fn compile_cached(api: RawApi, mut args: RawClientCompile, devices: Vec<u64>, plugin: str, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    // A registered handler may change independently of the plugin and graph.
+    if custom { return compile_fresh(api, mut args)? }
+    let .Some(dir) = PjrtLib.env(c"ERYTHRO_PJRT_CACHE_DIR") else { return compile_fresh(api, mut args)? }
+    if dir.len() == 0 { return compile_fresh(api, mut args)? }
+    let lib = PjrtLib.load(c"libcrypto.so.3", 2)
+    if lib == 0 {
+        std.sys.Stdio.eprintln("the PJRT executable cache requires libcrypto.so.3")
+        fail PjrtError.Loader
+    }
+    defer PjrtLib.unload(lib)
+    let sha = symbol(lib, c"SHA256")?
+    let key = cache_key(api, args, devices, plugin, sha)?
+    let path = "${dir.to_str()?}/$key.pjrt"
+    let file = std.ffi.CStr.from_str(path)?
+    let lock = cache_lock(dir, std.ffi.CStr.from_str("$path.lock")?)?
+    defer PjrtLib.file_close(lock)
+    if cache_load(api, args.client, file, key, sha)? is .Some(found) { return found }
+    let loaded = compile_fresh(api, mut args)?
+    errdefer destroy_loaded(api, loaded)
+    cache_store(api, loaded, file, key, sha)?
+    loaded
+}

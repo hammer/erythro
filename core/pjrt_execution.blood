@@ -1,0 +1,170 @@
+namespace erythro
+
+priv struct PendingStep {
+    events: Vec<u64>
+    buffers: Vec<Vec<u64>>
+    ports: Vec<Port>
+    axes: Vec<i64>
+}
+
+pub linear struct Launch {
+    priv owner: u64
+    priv ticket: u64
+}
+
+priv fn pjrt_axes(ports: Vec<Port>, axes: Vec<Axis>) -> Vec<i64> fails { PjrtError } {
+    let result: Vec<i64> = []
+    for port in ports {
+        let dim = -1i64
+        for i in 0..port.axes.len() {
+            if port.axes[i].is_empty() { continue }
+            if axes.is_empty() || port.axes[i] != axes[0].name || dim != -1 || port.axes.len() != port.shape.len() {
+                fail PjrtError.InvalidFeed
+            }
+            dim = i.to_i64()
+        }
+        result.push(dim)
+    }
+    result
+}
+
+pub fn PjrtProgram.input_axis(program: PjrtProgram, i: u64) -> i64 {
+    program.input_axes[i]
+}
+
+pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let input_axes = pjrt_axes(a.inputs, a.mesh)?
+    let output_axes = pjrt_axes(a.outputs, a.mesh)?
+    let partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
+    let custom = p.pool.with { mut state => state.custom }
+    let executable = compile_pjrt(p.api, p.client, p.devices, p.platform, p.plugin, a, custom)?
+    p.pool.with { mut state => state.programs.push(executable) }
+    PjrtProgram { owner: p.session, executable, partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
+}
+
+priv fn release_outputs(api: RawApi, buffers: Vec<Vec<u64>>) needs { PjrtLib, std.sys.Stdio } {
+    for shards in buffers { destroy_shards(api, shards) }
+}
+
+// Even if one device fails, wait for the others and release their events.
+priv fn wait_all(api: RawApi, events: Vec<u64>) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let bad = false
+    for event in events {
+        if event != 0 && (try wait_event(api, event)) is .Err(_) { bad = true }
+    }
+    if bad { fail PjrtError.Runtime }
+}
+
+priv fn discard_step(api: RawApi, step: PendingStep) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
+    if (try wait_all(api, step.events)) is .Err(_) { std.sys.Stdio.eprintln("failed to drain PJRT step") }
+    release_outputs(api, step.buffers)
+}
+
+// The plugin expects a row of pointers per device, followed by contiguous
+// handles. Ownership of the output handles transfers to PendingStep.
+priv fn pjrt_rows(address: u64, count: u64, columns: u64) needs { std.Unsafe } {
+    let table = std.ffi.MutPtr.from_raw<u64>(address)
+    for i in 0..count {
+        table.add(i).write(if columns == 0 { 0u64 } else { table.add(count + i * columns).raw() })
+    }
+}
+
+priv fn launch_step(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> PendingStep needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let n = program.partitions
+    let ni = program.input_axes.len()
+    let no = program.output_axes.len()
+    if p.session != program.owner || ni != feed.len() || ni != program.inputs.len() || no != program.outputs.len() {
+        fail PjrtError.InvalidFeed
+    }
+    let address = raw_zeros(EXECUTE_ALLOCATION + 8 * (ni + n * (ni + no + 3)))?
+    defer PjrtLib.free(address)
+    let options = std.ffi.MutPtr.from_raw<u64>(address)
+    options.write(EXECUTE_SIZE)
+    let shared = std.ffi.MutPtr.from_raw<u64>(address + EXECUTE_ALLOCATION)
+    let args = shared.add(ni)
+    let results = args.add(n * (ni + 1))
+    let done = results.add(n * (no + 1))
+    pjrt_rows(args.raw(), n, ni)
+    pjrt_rows(results.raw(), n, no)
+    let seen: Map<u64, u64> = Map.new()
+    let protect = Vec.filled<bool>(ni, false)
+    for i in 0..ni {
+        let port = program.inputs[i]
+        let id = get_buffer(feed, port.name)?
+        let b = device_buffer(p, id)?
+        if b.axis != program.input_axes[i] || b.shards.len() < n || (b.axis >= 0 && b.shards.len() != n) {
+            std.sys.Stdio.eprintln("wrong sharding for ${port.name}")
+            fail PjrtError.InvalidFeed
+        }
+        validate_pjrt(p.api, b.shards, port.shape, b.axis, port.dtype)?
+        for d in 0..n { args.add(n + d * ni + i).write(b.shards[d]) }
+        // A scorer uses replica zero. It must leave all replicas intact.
+        if n != b.shards.len() { protect[i] = true }
+        if seen.lookup(id) is .Some(previous) {
+            protect[previous] = true
+            protect[i] = true
+        }
+        seen.insert(id, i)
+    }
+    let count = 0u64
+    for i in 0..ni {
+        if protect[i] {
+            shared.add(count).write(i)
+            count += 1
+        }
+    }
+    if count != 0 {
+        std.ffi.MutPtr.from_raw<u64>(address + EXECUTE_NON_DONATABLE).write(shared.raw())
+        std.ffi.MutPtr.from_raw<u64>(address + EXECUTE_NUM_NON_DONATABLE).write(count)
+    }
+    let a = RawLoadedExecutableExecute {
+        executable: program.executable, options: address, argument_lists: args.raw(),
+        num_devices: n, num_args: ni, output_lists: results.raw(), device_complete_events: done.raw()
+    }
+    check_api_error(p.api, PjrtLib.api_loaded_executable_execute(p.api.api_loaded_executable_execute, mut a))?
+    let buffers: Vec<Vec<u64>> = []
+    for i in 0..no { buffers.push([results.add(n + d * no + i).read() for d in 0..n]) }
+    PendingStep { events: [done.add(d).read() for d in 0..n], buffers, ports: program.outputs.clone(), axes: program.output_axes.clone() }
+}
+
+pub fn Pjrt.submit(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Launch needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let step = launch_step(p, program, feed)?
+    let ticket = p.pool.with { mut state =>
+        let id = state.next
+        state.next += 1
+        state.pending.insert(id, step.clone())
+        id
+    }
+    Launch { owner: p.session, ticket }
+}
+
+priv fn check_step(api: RawApi, step: PendingStep) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    errdefer release_outputs(api, step.buffers)
+    wait_all(api, step.events)?
+    for i in 0..step.ports.len() {
+        let port = step.ports[i]
+        validate_pjrt(api, step.buffers[i], port.shape, step.axes[i], port.dtype)?
+    }
+}
+
+/// Only the session that submitted the launch may consume its results.
+pub fn Pjrt.finish(p: Pjrt, move pending: Launch) -> Map<str, u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    match pending {
+        Launch { owner, ticket } => {
+            if owner != p.session { fail PjrtError.InvalidFeed }
+            let ready = p.pool.with { mut state => state.pending.remove(ticket) }
+            let .Some(step) = ready else { fail PjrtError.InvalidFeed }
+            check_step(p.api, step)?
+            let outputs: Map<str, u64> = Map.new()
+            for i in 0..step.ports.len() {
+                outputs.insert(step.ports[i].name.clone(), save_device_buffer(p, step.buffers[i].clone(), step.axes[i]))
+            }
+            outputs
+        }
+    }
+}
+
+pub fn Pjrt.execute(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Map<str, u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let pending = p.submit(program, feed)?
+    p.finish(move pending)?
+}

@@ -1,6 +1,38 @@
 namespace erythro
 
-priv fn native_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    // Reuse a single compiled graph, including after a rejected feed.
+    provide { Trace.Local } {
+        let x = input("x", [3], .F32)
+        let graph = freeze([x.mul(x).named("x")])
+        graph.donate = true
+        let square = p.prepare(graph.lower())?
+        let bad: Map<str, u64> = Map.new()
+        bad.insert("x", p.put_i32([3], [1, 2, 3])?)
+        assert (try p.execute(square, bad)) is .Err(_)
+        let feed: Map<str, u64> = Map.new()
+        let first = p.put_f32([3], [2.0, -3.0, 4.0])?
+        feed.insert("x", first)
+        let pending = p.submit(square, feed)?
+        let second = p.put_f32([3], [-1.0, 0.5, 0.0]) catch {
+            err => {
+                let _ = p.finish(move pending)?
+                fail err
+            }
+        }
+        let one = p.finish(move pending)?
+        assert p.read_f32(get_buffer(one, "x")?, [3])? == [4.0, 9.0, 16.0]
+        assert !p.matches_buffer(first, "f32", [3])
+        feed.insert("x", second)
+        let two = p.execute(square, feed)?
+        assert p.read_f32(get_buffer(two, "x")?, [3])? == [1.0, 0.25, 0.0]
+        let ints = p.put_i32([2, 2], [-1, 0, 2, 3])?
+        assert p.read_i32(ints, [2, 2])? == [-1, 0, 2, 3]
+        p.keep(Map.new())?
+        let replacement = p.put_i32([2, 2], [1, 0, -2, 3])?
+        assert p.matches_buffer(replacement, "i32", [2, 2])
+        assert !p.matches_buffer(ints, "i32", [2, 2])
+    }
     // At x=0 the loss is 9 and the Hessian applied to ones is 2 * 3.
     provide { Trace.Local } {
         let program = p.prepare(differential_probe().lower())?
@@ -58,7 +90,7 @@ priv fn native_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError
     }
 }
 
-priv fn native_main(name: str) needs { std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, std.Malformed, std.json.Bad, std.sys.IoError } {
+priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, std.Malformed, std.json.Bad, std.sys.IoError } {
     let .Some(dir) = std.sys.Env.arg(1) else {
         std.sys.Stdio.eprintln("expected a trusted PJRT installation directory")
         fail PjrtError.Loader

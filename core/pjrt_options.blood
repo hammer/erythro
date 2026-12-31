@@ -1,0 +1,180 @@
+namespace erythro
+
+// OpenXLA's CompileOptionsProto, ExecutableBuildOptionsProto and
+// DeviceAssignmentProto at 571b44e57674194ab441648fa3feb3f43e43ef2a.
+// xla/pjrt/proto/compile_options.proto and xla/xla_data.proto.
+priv fn proto_varint(mut out: Vec<u8>, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+priv fn proto_integer(mut out: Vec<u8>, field: u64, value: u64) {
+    proto_varint(mut out, field << 3)
+    proto_varint(mut out, value)
+}
+
+priv fn proto_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
+    proto_varint(mut out, (field << 3) | 2)
+    proto_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv enum PjrtOverride { Text(str), Flag(bool), Integer(i64), Double(f64) }
+
+priv fn strict_options(platform: str) -> Map<str, PjrtOverride> {
+    let options: Map<str, PjrtOverride> = Map.new()
+    options.insert("xla_allow_excess_precision", .Flag(false))
+    if platform is "cuda" | "gpu" {
+        options.insert("xla_gpu_autotune_level", .Integer(0))
+        options.insert("xla_gpu_deterministic_ops", .Flag(true))
+    }
+    options
+}
+
+// OptionOverrideProto is a oneof. Preserve explicit false and zero.
+priv fn override_entry(name: str, option: PjrtOverride) -> Vec<u8> {
+    let value: Vec<u8> = []
+    match option {
+        .Text(s) => proto_bytes(mut value, 1, s)
+        .Flag(b) => proto_integer(mut value, 2, if b { 1 } else { 0 })
+        .Integer(i) => proto_integer(mut value, 3, i.cast_unsigned())
+        .Double(x) => {
+            proto_varint(mut value, (4u64 << 3) | 1)
+            value.push_u64_le(x.to_bits())
+        }
+    }
+    let entry: Vec<u8> = []
+    proto_bytes(mut entry, 1, name)
+    proto_bytes(mut entry, 2, value)
+    entry
+}
+
+priv fn compile_options(ids: Vec<i32>, shardy: bool, overrides: Map<str, PjrtOverride>) -> Vec<u8> fails { PjrtError } {
+    if ids.is_empty() || ids.len() > 2147483647 { fail PjrtError.InvalidFeed }
+    let assignment: Vec<u8> = []
+    proto_integer(mut assignment, 1, 1)
+    proto_integer(mut assignment, 2, ids.len())
+    let seen: Set<i32> = Set.new()
+    for id in ids {
+        if id < 0 || !seen.insert(id) { fail PjrtError.InvalidFeed }
+        let replicas: Vec<u8> = []
+        let computation: Vec<u8> = []
+        proto_varint(mut replicas, id.to_u64())
+        proto_bytes(mut computation, 1, replicas)
+        proto_bytes(mut assignment, 3, computation)
+    }
+    let build: Vec<u8> = []
+    proto_integer(mut build, 4, 1) // num_replicas
+    proto_integer(mut build, 5, ids.len()) // num_partitions
+    proto_integer(mut build, 6, 1) // use_spmd_partitioning
+    proto_bytes(mut build, 9, assignment)
+    proto_integer(mut build, 19, if shardy { 1 } else { 0 })
+    let options: Vec<u8> = []
+    proto_bytes(mut options, 3, build)
+    // Match std::map order for shared cache keys across frontends.
+    let names = overrides.keys_view().to_vec()
+    names.sort()
+    for name in names {
+        let .Some(value) = overrides.lookup(name) else { assert false }
+        proto_bytes(mut options, 7, override_entry(name, value))
+    }
+    options
+}
+
+priv fn device_description(api: RawApi, device: u64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let query = RawDeviceGetDescription { device }
+    check_api_error(api, PjrtLib.api_device_get_description(api.api_device_get_description, mut query))?
+    if query.device_description == 0 { fail PjrtError.Runtime }
+    query.device_description
+}
+
+priv fn get_executable(api: RawApi, loaded: u64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let get = RawLoadedExecutableGetExecutable { loaded_executable: loaded }
+    check_api_error(api, PjrtLib.api_loaded_executable_get_executable(api.api_loaded_executable_get_executable, mut get))?
+    if get.executable == 0 { fail PjrtError.Runtime }
+    get.executable
+}
+
+priv fn destroy_executable(api: RawApi, executable: u64) needs { PjrtLib, std.sys.Stdio } {
+    let destroy = RawExecutableDestroy { executable }
+    let error = PjrtLib.api_executable_destroy(api.api_executable_destroy, mut destroy)
+    if error != 0 {
+        let d = RawErrorDestroy { error }
+        PjrtLib.api_error_destroy(api.api_error_destroy, mut d)
+        std.sys.Stdio.eprintln("PJRT executable cleanup failed")
+    }
+}
+
+// An oversized result table is harmless, but a short one would let the
+// plugin write past its allocation. Check both cold and cached executables.
+priv fn check_executable(api: RawApi, loaded: u64, devices: Vec<u64>, count: u64, results: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if loaded == 0 { fail PjrtError.Runtime }
+    let d = RawLoadedExecutableAddressableDevices { executable: loaded }
+    check_api_error(api, PjrtLib.api_loaded_executable_addressable_devices(api.api_loaded_executable_addressable_devices, mut d))?
+    if d.num_addressable_devices != count || d.addressable_devices == 0 {
+        std.sys.Stdio.eprintln("compiled PJRT device count differs from the assignment")
+        fail PjrtError.Runtime
+    }
+    let table = std.ffi.Ptr.from_raw<u64>(d.addressable_devices)
+    for i in 0..count {
+        if table.read_at(i) != devices[i] {
+            std.sys.Stdio.eprintln("compiled PJRT device order differs from the assignment")
+            fail PjrtError.Runtime
+        }
+    }
+    let executable = get_executable(api, loaded)?
+    defer destroy_executable(api, executable)
+    let n = RawExecutableNumOutputs { executable }
+    check_api_error(api, PjrtLib.api_executable_num_outputs(api.api_executable_num_outputs, mut n))?
+    if n.num_outputs != results {
+        std.sys.Stdio.eprintln("wrong number of PJRT results")
+        fail PjrtError.InvalidFeed
+    }
+}
+
+// PJRT's program and options are binary (pointer, length) pairs. They may
+// contain NULs. Keep their C storage alive until the synchronous compile ends.
+priv fn pjrt_bytes(data: [u8]) -> u64 needs { PjrtLib } fails { PjrtError } {
+    let ptr = raw_zeros(data.len())?
+    let _ = PjrtLib.copy_from_bytes(ptr, data, data.len())
+    ptr
+}
+
+priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, platform: str, plugin: str, a: Artifact, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if devices.is_empty() || a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size != devices.len()) {
+        std.sys.Stdio.eprintln("PJRT program mesh does not match client")
+        fail PjrtError.InvalidFeed
+    }
+    if a.mlir.contains(r#"__cudnn$fmha"#) && !(platform is "cuda" | "gpu") {
+        std.sys.Stdio.eprintln("cuDNN FMHA requires the CUDA PJRT plugin")
+        fail PjrtError.InvalidFeed
+    }
+    // The unsharded scorer runs on the first device of a data-parallel client.
+    let shardy = !a.mesh.is_empty()
+    let count = if shardy { devices.len() } else { 1 }
+    let ids: Vec<i32> = []
+    for i in 0..count {
+        let id = RawDeviceDescriptionId { device_description: device_description(api, devices[i])? }
+        check_api_error(api, PjrtLib.api_device_description_id(api.api_device_description_id, mut id))?
+        ids.push(id.id)
+    }
+    let options = compile_options(ids, shardy, strict_options(platform))?
+    let code = pjrt_bytes(a.mlir)?
+    defer PjrtLib.free(code)
+    let encoded = pjrt_bytes(options)?
+    defer PjrtLib.free(encoded)
+    let program = raw_zeros(std.mem.size_of<RawProgram>())?
+    defer PjrtLib.free(program)
+    std.ffi.MutPtr.from_raw<RawProgram>(program).write(RawProgram {
+        code, code_size: a.mlir.len(), format: c"mlir".as_ptr(), format_size: 4
+    })
+    let args = RawClientCompile { client, program, compile_options: encoded, compile_options_size: options.len() }
+    let loaded = compile_cached(api, mut args, devices, plugin, custom)?
+    errdefer destroy_loaded(api, loaded)
+    check_executable(api, loaded, devices, count, a.outputs.len())?
+    loaded
+}

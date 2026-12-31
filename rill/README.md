@@ -38,7 +38,7 @@ export XLA_FLAGS="--xla_gpu_cuda_data_dir=/usr/local/cuda"
 
 The check verifies the wheel and extracted plugin, probes the driver and shared libraries, and looks for `ptxas` and `libdevice`. Run it on the training host. See [installation and caching](../PJRT.md#build-and-run-on-linux-x86-64) for offline use.
 
-The default recipe requires one visible GPU. The adapter requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
+The default recipe requires one visible GPU. Blood requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
 
 ## Local data parallelism
 

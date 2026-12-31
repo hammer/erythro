@@ -1,0 +1,103 @@
+namespace erythro
+
+priv fn save_device_buffer(p: Pjrt, move shards: Vec<u64>, axis: i64) -> u64 {
+    let id = std.hot.box_new(DeviceBuffer { owner: p.session, axis, shards })
+    p.pool.with { mut state => state.buffers.push(id) }
+    id
+}
+
+priv fn device_buffer(p: Pjrt, id: u64) -> DeviceBuffer fails { PjrtError } {
+    let .Some(buffer) = std.hot.try_with_box<DeviceBuffer, DeviceBuffer>(id, |b| b.clone()) else { fail PjrtError.InvalidFeed }
+    if buffer.owner != p.session { fail PjrtError.InvalidFeed }
+    buffer
+}
+
+pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    p.put_f32_axis(shape, data, -1)?
+}
+
+pub fn Pjrt.put_f32_axis(p: Pjrt, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
+    let addr = raw_zeros(data.len() * 4)?
+    defer PjrtLib.free(addr)
+    let _ = PjrtLib.copy_in_f32(addr, data, data.len() * 4)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, [n for n in shape], axis, addr, "f32", p.staging)?, axis)
+}
+
+pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    let n = pjrt_size(shape)?
+    let addr = raw_zeros(n * 4)?
+    defer PjrtLib.free(addr)
+    download_pjrt(p.api, p.client, b.shards, shape, b.axis, addr, "f32", p.staging)?
+    let data = Vec.filled<f32>(n, 0.0)
+    let _ = PjrtLib.copy_out_f32(mut data, addr, n * 4)
+    data
+}
+
+pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    p.put_i32_axis(shape, data, -1)?
+}
+
+pub fn Pjrt.put_i32_axis(p: Pjrt, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
+    let addr = raw_zeros(data.len() * 4)?
+    defer PjrtLib.free(addr)
+    let _ = PjrtLib.copy_in_i32(addr, data, data.len() * 4)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, [n for n in shape], axis, addr, "i32", p.staging)?, axis)
+}
+
+pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    let n = pjrt_size(shape)?
+    let addr = raw_zeros(n * 4)?
+    defer PjrtLib.free(addr)
+    download_pjrt(p.api, p.client, b.shards, shape, b.axis, addr, "i32", p.staging)?
+    let data = Vec.filled<i32>(n, 0)
+    let _ = PjrtLib.copy_out_i32(mut data, addr, n * 4)
+    data
+}
+
+/// Upload contiguous native-endian elements in the specified port type.
+pub fn Pjrt.put_bytes(p: Pjrt, shape: Vec<u64>, data: [u8], axis: i64, dtype: str) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if pjrt_byte_count(shape, dtype)? != data.len() { fail PjrtError.InvalidFeed }
+    let addr = pjrt_bytes(data)?
+    defer PjrtLib.free(addr)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, shape, axis, addr, dtype, p.staging)?, axis)
+}
+
+pub fn Pjrt.read_bytes(p: Pjrt, id: u64, shape: Vec<u64>, dtype: str) -> Vec<u8> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    let n = pjrt_byte_count(shape, dtype)?
+    let addr = raw_zeros(n)?
+    defer PjrtLib.free(addr)
+    download_pjrt(p.api, p.client, b.shards, shape, b.axis, addr, dtype, p.staging)?
+    let data = Vec.filled<u8>(n, 0)
+    let _ = PjrtLib.copy_to_bytes(mut data, addr, n)
+    data
+}
+
+pub fn Pjrt.matches_buffer(p: Pjrt, id: u64, dtype: str, shape: Vec<u64>) -> bool needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
+    let .Ok(b) = try device_buffer(p, id) else { return false }
+    (try validate_pjrt(p.api, b.shards, shape, b.axis, dtype)) is .Ok(_)
+}
+
+/// Check the entire new live set before releasing any previous buffers.
+pub fn Pjrt.keep(p: Pjrt, live: Map<str, u64>) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let keep: Map<u64, bool> = Map.new()
+    for id in live.values_view() {
+        let b = device_buffer(p, id)?
+        for shard in b.shards { require_live_shard(p.api, shard)? }
+        keep.insert(id, true)
+    }
+    let released = p.pool.with { mut state =>
+        let drop: Vec<u64> = []
+        let retained: Vec<u64> = []
+        for id in state.buffers {
+            if keep.lookup(id) is .Some(_) { retained.push(id) } else { drop.push(id) }
+        }
+        state.buffers = move retained
+        drop
+    }
+    for id in released { release_buffer(p.api, id) }
+}

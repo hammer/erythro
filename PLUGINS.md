@@ -14,7 +14,7 @@ blood build rill.main --release -o rill/run
 ./pjrt.sh run .pjrt cpu compare rill/examples/compare.json
 ```
 
-The CPU install runs `./build_native.sh .pjrt` and builds the adapter shared by every backend. Rebuild it when updating Rill. Use a separate directory for each independent installation.
+The CPU install runs `./build_native.sh .pjrt`. It checks the CPU archive digest and publishes `pjrt_cpu.so`. Blood loads the plugin directly. You can install any backend in an empty directory, with no C++ compilation or header download. Only developers regenerating the bindings need `./pjrt_artifacts.sh --header .pjrt`.
 
 `list` reports plugins, visibility hints and paths. It checks device files, visibility variables and, for NVIDIA, optionally `nvidia-smi`. It does not open a PJRT client. `auto` prefers one visible accelerator backend and otherwise chooses CPU. If multiple accelerator backends look available, choose one explicitly. For scheduled jobs, name the backend so missing devices fail the job. Once selected, a backend failure stops the trial.
 
@@ -35,13 +35,13 @@ Keep at least 8 GB free for a fresh install and its download cache. The [CUDA lo
 
 The launcher and `--check` set `PATH`, `LD_LIBRARY_PATH` and the XLA CUDA data directory for their own processes. Use an installation path without spaces or colons and remove any existing `--xla_gpu_cuda_data_dir` from `XLA_FLAGS`. Direct invocations of `rill/run` use your shell's environment. To return to system CUDA, unlink only the `.pjrt/cuda-runtime` symlink.
 
-The host still needs a [compatible NVIDIA driver and GPU](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu). Staging works on a CPU host. Run `--check` on the GPU host to verify the pinned plugin, bundled files, loader paths and driver access.
+The host still needs a [compatible NVIDIA driver and GPU](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu). Staging works on a CPU host. Run `--check` on the GPU host to verify the pinned plugin, bundled files, loader paths and driver access. It uses Git and Blood to build a temporary driver probe offline. The probe calls `cuInit` and `cuDeviceGetCount` without opening a PJRT client.
 
 ## AMD and TPU
 
 These are experimental single-host paths. The pins follow [JAX 0.12.2's platform packages](https://pypi.org/pypi/jax/0.12.2/json). The installer extracts the native library without invoking any Python package code.
 
-| Backend | Command after CPU setup | Host requirements |
+| Backend | Install command | Host requirements |
 | --- | --- | --- |
 | AMD | `./pjrt.sh install .pjrt rocm` | [ROCm 7 PJRT](https://pypi.org/project/jax-rocm7-pjrt/0.12.2/) needs compatible ROCm libraries, including RCCL, MIOpen and the profiler SDK, on the loader path. |
 | TPU | `./pjrt.sh install .pjrt tpu` | [libtpu 0.0.55](https://pypi.org/project/libtpu/0.0.55/) requires a configured TPU host. Use explicit selection if the device files are hidden. |
@@ -58,6 +58,6 @@ To supply your own plugin, get its digest from a trusted source and run
 ./pjrt.sh install .pjrt rocm /path/to/plugin.so "$SHA256"
 ```
 
-Use a shared library for any backend or a wheel containing one `xla_cuda_plugin.so`, `xla_rocm_plugin.so` or `libtpu.so` for that platform. The installer checks the supplied file's digest and the plugin's `GetPjrtApi` export before replacing the installed file. The adapter checks ABI and platform at runtime. The CUDA `--check` command is specific to the pinned CUDA release.
+Use a shared library for any backend or a wheel containing one `xla_cuda_plugin.so`, `xla_rocm_plugin.so` or `libtpu.so` for that platform. The installer checks the supplied file's digest and the plugin's `GetPjrtApi` export before replacing the installed file. Blood checks the PJRT ABI and platform at runtime. The CUDA `--check` command is specific to the pinned CUDA release.
 
-Run `./check_plugins.sh .pjrt` for offline CPU training and backend rejection tests. If CUDA artifacts are present, it also tests rejection of a damaged runtime wheel and checks bundled toolkit paths. Run `./check_pjrt_cache.sh .pjrt` for concurrent installer checks.
+Run `./check_core.sh .pjrt` to verify gradients and round-trip all supported element types across two logical CPU devices in a fresh Blood package. Run `./check_plugins.sh .pjrt` for offline CPU training and backend rejection tests. If CUDA artifacts are present, it also tests rejection of a damaged runtime wheel and checks bundled toolkit paths. Run `./check_pjrt_cache.sh .pjrt` for concurrent installer checks.

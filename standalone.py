@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+from contextlib import ExitStack
 from pathlib import Path
 from time import perf_counter
 
@@ -117,7 +118,7 @@ def batch(tokens, microbatches=1, *, segments=True):
     return feed
 
 
-def programs(config, spec, backend, plugin):
+def programs(config, spec, backend, plugin, *, workers=None):
     """Build a pair of training and scoring executables for one runtime."""
     linked = any(
         config[k] for k in ("linked_attention", "linked_loss", "linked_embedding")
@@ -131,13 +132,18 @@ def programs(config, spec, backend, plugin):
 
         if config["fsdp"]:
             raise ValueError("the direct scorer requires replicated model state")
-        step = Executable(json.loads(emit("train", spec)), plugin, backend=backend)
-        # Compile the unsharded scorer on replica zero of the same PJRT client.
-        score = Executable(
-            json.loads(emit("score", spec)),
-            plugin,
-            backend=backend,
-            partitions=step.program.partitions,
+        if workers is None:
+            raise ValueError("direct programs need a worker ExitStack")
+        step = workers.enter_context(
+            Executable(json.loads(emit("train", spec)), plugin, backend=backend)
+        )
+        score = workers.enter_context(
+            Executable(
+                json.loads(emit("score", spec)),
+                plugin,
+                backend=backend,
+                partitions=step.partitions,
+            )
         )
         return step, score
 
@@ -168,46 +174,47 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugi
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("supply distinct initialization seeds")
     train, test = examples(config, steps, data_seed, files)
-    step, score = programs(config, spec, backend, plugin)
-    scan = config["scan_layers"]
-    segments = not config["cudnn_attention"]
-    validation = batch(test, segments=segments)
-    prepared = perf_counter()
-    trials = []
-    for seed in seeds:
-        begin = perf_counter()
-        state = initial_state(step, seed, scan)
-        initial = float(score(parameters(state, scan) | validation)["loss"])
-        for tokens in train:
-            result = step(
-                state | batch(tokens, config["microbatches"], segments=segments)
+    with ExitStack() as workers:
+        step, score = programs(config, spec, backend, plugin, workers=workers)
+        scan = config["scan_layers"]
+        segments = not config["cudnn_attention"]
+        validation = batch(test, segments=segments)
+        prepared = perf_counter()
+        trials = []
+        for seed in seeds:
+            begin = perf_counter()
+            state = initial_state(step, seed, scan)
+            initial = float(score(parameters(state, scan) | validation)["loss"])
+            for tokens in train:
+                result = step(
+                    state | batch(tokens, config["microbatches"], segments=segments)
+                )
+                state = {name: result[name] for name in state}
+            scored = score(parameters(state, scan) | validation)
+            final = float(scored["loss"])
+            counts = {
+                k: np.asarray(v).tolist()
+                for k, v in scored.items()
+                if k.endswith(".counts")
+            }
+            last = float(result["loss"])
+            if (
+                not all(map(math.isfinite, (initial, final, last)))
+                or float(state["step"]) != steps
+            ):
+                raise ArithmeticError(
+                    f"nonfinite loss or incorrect step for initialization {seed}"
+                )
+            trials.append(
+                dict(
+                    seed=seed,
+                    initial_loss=initial,
+                    loss=final,
+                    last_train_loss=last,
+                    seconds=perf_counter() - begin,
+                    **({"expert_counts": counts} if counts else {}),
+                )
             )
-            state = {name: result[name] for name in state}
-        scored = score(parameters(state, scan) | validation)
-        final = float(scored["loss"])
-        counts = {
-            k: np.asarray(v).tolist()
-            for k, v in scored.items()
-            if k.endswith(".counts")
-        }
-        last = float(result["loss"])
-        if (
-            not all(map(math.isfinite, (initial, final, last)))
-            or float(state["step"]) != steps
-        ):
-            raise ArithmeticError(
-                f"nonfinite loss or incorrect step for initialization {seed}"
-            )
-        trials.append(
-            dict(
-                seed=seed,
-                initial_loss=initial,
-                loss=final,
-                last_train_loss=last,
-                seconds=perf_counter() - begin,
-                **({"expert_counts": counts} if counts else {}),
-            )
-        )
     return dict(
         config=config,
         backend=backend,

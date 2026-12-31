@@ -43,19 +43,35 @@ priv fn inspect_client(api: RawApi, client: u64) -> PjrtProbe needs { std.Unsafe
     PjrtProbe { platform: pjrt_string(name.platform_name, name.platform_name_size)?, devices: devices.num_addressable_devices }
 }
 
-// One-shot CLI directly exercises the plugin, independent of the C++ adapter.
+// A native process owns plugin initialization and keeps the first dlopen reference.
 // Leave the DSO loaded for process-scoped XLA worker threads.
-priv fn raw_client(path: str) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
+priv fn raw_client(path: str, logical: u64) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
     if path.is_empty() { fail PjrtError.Loader }
-    let lib = PjrtLib.load(std.ffi.CStr.from_str(path)?, 2)
+    let filename = std.ffi.CStr.from_str(path)?
+    // RTLD_NOLOAD | RTLD_NOW. Keep the initial reference across sessions.
+    let previous = PjrtLib.load(filename, 6)
+    let lib = if previous == 0 { PjrtLib.load(filename, 2) } else { previous }
     if lib == 0 {
         if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
         fail PjrtError.Loader
     }
+    if previous != 0 { let _ = PjrtLib.unload(lib) }
     let api = api_table(PjrtLib.get_api(symbol(lib, c"GetPjrtApi")?))?
-    let init = RawPluginInitialize {}
-    check_api_error(api, PjrtLib.api_plugin_initialize(api.api_plugin_initialize, mut init))?
+    if previous == 0 {
+        let init = RawPluginInitialize {}
+        check_api_error(api, PjrtLib.api_plugin_initialize(api.api_plugin_initialize, mut init))?
+    }
     let create = RawClientCreate {}
+    let option = if logical > 1 { raw_zeros(std.mem.size_of<RawNamedValue>())? } else { 0u64 }
+    defer PjrtLib.free(option)
+    if logical > 1 {
+        std.ffi.MutPtr.from_raw<RawNamedValue>(option).write(RawNamedValue {
+            name: c"cpu_device_count".as_ptr(), name_size: 16, kind: PJRT_NAMED_INT64,
+            int64_value: logical.to_i64(), value_size: 1
+        })
+        create.create_options = option
+        create.num_options = 1
+    }
     check_api_error(api, PjrtLib.api_client_create(api.api_client_create, mut create))?
     if create.client == 0 { fail PjrtError.Runtime }
     (move api, create.client)
@@ -75,7 +91,7 @@ priv fn raw_result<T>(move result: Result<T, PjrtError>) -> T fails { PjrtError 
 }
 
 pub fn pjrt_probe(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, PjrtError } {
-    let (api, client) = raw_client(path)?
+    let (api, client) = raw_client(path, 1)?
     let info = try inspect_client(api, client)
     raw_close(api, client)?
     std.sys.Stdio.write_out(std.json.encode(raw_result(move info)?))?

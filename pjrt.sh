@@ -97,11 +97,6 @@ if [[ $1 == install && $# == 3 ]]; then
         cuda) exec "$root/install_cuda.sh" "$2" ;;
     esac
 fi
-directory=$(realpath -e -- "$2")
-if [[ ! -f "$directory/liberythro_pjrt.so" ]]; then
-    echo "Missing PJRT adapter. Run ./build_native.sh DIR first." >&2
-    exit 1
-fi
 case $1 in
     list) [[ $# == 2 ]] || usage ;;
     run) [[ $# == 5 && ( $4 == train || $4 == compare ) ]] || usage ;;
@@ -114,6 +109,8 @@ case $backend in
     cpu|cuda|rocm|tpu) ;;
     *) usage ;;
 esac
+if [[ $1 == install ]]; then mkdir -p -- "$2"; fi
+directory=$(realpath -e -- "$2")
 if [[ $1 == install ]]; then
     install_plugin "${@:3}"
     exit

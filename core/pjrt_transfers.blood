@@ -1,0 +1,218 @@
+namespace erythro
+
+// Bound elements before allocating the typed f32/i32 buffers. Reject invalid
+// shapes before pointer arithmetic. A scalar has no dimensions and one value.
+priv fn pjrt_size(dims: [u64]) -> u64 fails { PjrtError } {
+    let elements = 1u64
+    for size in dims {
+        if size == 0 || size > 0x3fff_ffff_ffff_ffffu64 / elements { fail PjrtError.InvalidFeed }
+        elements *= size
+    }
+    elements
+}
+
+priv fn pjrt_storage(dtype: str) -> (u32, u64) fails { PjrtError } {
+    match dtype {
+        "f32" => (PJRT_BUFFER_TYPE_F32, 4)
+        "i32" => (PJRT_BUFFER_TYPE_S32, 4)
+        "bf16" => (PJRT_BUFFER_TYPE_BF16, 2)
+        "i64" => (PJRT_BUFFER_TYPE_S64, 8)
+        "ui32" => (PJRT_BUFFER_TYPE_U32, 4)
+        "ui8" => (PJRT_BUFFER_TYPE_U8, 1)
+        "i1" => (PJRT_BUFFER_TYPE_PRED, 1)
+        "f8E4M3FN" => (PJRT_BUFFER_TYPE_F8E4M3FN, 1)
+        "f8E8M0FNU" => (PJRT_BUFFER_TYPE_F8E8M0FNU, 1)
+        _ => fail PjrtError.InvalidFeed
+    }
+}
+
+/// Byte width of a PJRT host element. Predicates use one byte each.
+pub fn pjrt_width(dtype: str) -> u64 fails { PjrtError } {
+    pjrt_storage(dtype)?.1
+}
+
+/// Checked byte count of the dense native-endian host representation.
+pub fn pjrt_byte_count(dims: [u64], dtype: str) -> u64 fails { PjrtError } {
+    let n = pjrt_size(dims)?
+    let width = pjrt_width(dtype)?
+    if n > 0x7fff_ffff_ffff_ffffu64 / width { fail PjrtError.InvalidFeed }
+    n * width
+}
+
+// For [microbatch, batch, length] split on batch, each microbatch contributes
+// one contiguous row to every shard. Replicas keep the whole tensor.
+@derive(Copy)
+priv struct PjrtSplit {
+    axis: i64
+    extent: u64
+    rows: u64
+    bytes: u64
+}
+
+priv fn pjrt_split(dims: [u64], axis: i64, count: u64, dtype: str) -> PjrtSplit fails { PjrtError } {
+    if count == 0 { fail PjrtError.InvalidFeed }
+    let bytes = pjrt_byte_count(dims, dtype)?
+    if axis == -1 { return PjrtSplit { axis, extent: 0, rows: 1, bytes } }
+    if axis < 0 || axis.to_u64() >= dims.len() { fail PjrtError.InvalidFeed }
+    let n = dims[axis.to_u64()]
+    if n % count != 0 { fail PjrtError.InvalidFeed }
+    let rows = 1u64
+    for i in 0..axis.to_u64() { rows *= dims[i] }
+    PjrtSplit { axis, extent: n / count, rows, bytes: bytes / count }
+}
+
+priv fn PjrtSplit.dim(s: PjrtSplit, dims: [u64], i: u64) -> u64 {
+    if i.to_i64() == s.axis { s.extent } else { dims[i] }
+}
+
+priv fn require_live_shard(api: RawApi, buffer: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if buffer == 0 { fail PjrtError.InvalidFeed }
+    let live = RawBufferIsDeleted { buffer }
+    check_api_error(api, PjrtLib.api_buffer_is_deleted(api.api_buffer_is_deleted, mut live))?
+    if live.is_deleted { fail PjrtError.InvalidFeed }
+}
+
+priv fn validate_shard(api: RawApi, buffer: u64, dims: [u64], split: PjrtSplit, kind: u32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    require_live_shard(api, buffer)?
+    let element = RawBufferElementType { buffer }
+    check_api_error(api, PjrtLib.api_buffer_element_type(api.api_buffer_element_type, mut element))?
+    if element.kind != kind { fail PjrtError.InvalidFeed }
+    let shape = RawBufferDimensions { buffer }
+    check_api_error(api, PjrtLib.api_buffer_dimensions(api.api_buffer_dimensions, mut shape))?
+    if shape.num_dims != dims.len() || (shape.dims == 0 && shape.num_dims != 0) { fail PjrtError.InvalidFeed }
+    let actual = std.ffi.Ptr.from_raw<u64>(shape.dims)
+    for i in 0..dims.len() {
+        if actual.read_at(i) != split.dim(dims, i) { fail PjrtError.InvalidFeed }
+    }
+}
+
+priv fn validate_pjrt(api: RawApi, shards: Vec<u64>, dims: Vec<u64>, axis: i64, dtype: str) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let split = pjrt_split(dims, axis, shards.len(), dtype)?
+    let kind = pjrt_storage(dtype)?.0
+    for buffer in shards { validate_shard(api, buffer, dims, split, kind)? }
+}
+
+priv fn destroy_shards(api: RawApi, shards: Vec<u64>) needs { PjrtLib, std.sys.Stdio } {
+    for buffer in shards {
+        let destroy = RawBufferDestroy { buffer }
+        let error = PjrtLib.api_buffer_destroy(api.api_buffer_destroy, mut destroy)
+        if error != 0 {
+            let cleanup = RawErrorDestroy { error }
+            PjrtLib.api_error_destroy(api.api_error_destroy, mut cleanup)
+            std.sys.Stdio.eprintln("PJRT failed to destroy a device buffer")
+        }
+    }
+}
+
+// The two-word client record owns one high-water allocation. Keep the pointer
+// registered until every copy has signalled completion and unmap succeeds.
+priv fn release_staging(api: RawApi, client: u64, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if staging == 0 { return }
+    let record = std.ffi.MutPtr.from_raw<u64>(staging)
+    let data = record.read()
+    if data == 0 { return }
+    let unmap = RawClientDmaUnmap { client, data }
+    check_api_error(api, PjrtLib.api_client_dma_unmap(api.api_client_dma_unmap, mut unmap))?
+    PjrtLib.free(data)
+    record.write(0)
+    record.add(1).write(0)
+}
+
+priv fn reserve_staging(api: RawApi, client: u64, staging: u64, bytes: u64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if api.api_client_dma_map == 0 || api.api_client_dma_unmap == 0 {
+        std.sys.Stdio.eprintln("PJRT plugin lacks DMA mapping")
+        fail PjrtError.Runtime
+    }
+    let record = std.ffi.MutPtr.from_raw<u64>(staging)
+    if record.add(1).read() >= bytes { return record.read() }
+    release_staging(api, client, staging)?
+    if bytes > 0xffff_ffff_ffff_f000u64 { fail PjrtError.InvalidFeed }
+    let size = ((bytes + 4095) / 4096) * 4096
+    let data = PjrtLib.aligned_alloc(4096, size)
+    if data == 0 { fail PjrtError.Runtime }
+    errdefer PjrtLib.free(data)
+    let mapping = RawClientDmaMap { client, data, size }
+    check_api_error(api, PjrtLib.api_client_dma_map(api.api_client_dma_map, mut mapping))?
+    record.write(data)
+    record.add(1).write(size)
+    data
+}
+
+priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 { fail PjrtError.InvalidFeed }
+    let kind = pjrt_storage(dtype)?.0
+    let count = devices.len()
+    let split = pjrt_split(dims, axis, count, dtype)?
+    let width = split.bytes / split.rows
+    let shape = if dims.is_empty() { 0u64 } else { raw_zeros(8 * dims.len())? }
+    defer PjrtLib.free(shape)
+    for i in 0..dims.len() { std.ffi.MutPtr.from_raw<u64>(shape).add(i).write(split.dim(dims, i)) }
+
+    let pinned = staging != 0 && !dims.is_empty()
+    let scratch = if split.rows > 1 && !pinned { raw_zeros(split.bytes)? } else { 0u64 }
+    defer PjrtLib.free(scratch)
+    let packed = if pinned { reserve_staging(api, client, staging, split.bytes)? } else { scratch }
+    let semantics = if pinned { PJRT_HOST_UNTIL_COMPLETE } else { PJRT_HOST_DURING_CALL }
+    let shards = Vec.with_capacity<u64>(count)
+    errdefer destroy_shards(api, shards)
+    for d in 0..count {
+        let start = if axis == -1 { data } else { data + d * width }
+        if packed != 0 {
+            for row in 0..split.rows {
+                let _ = PjrtLib.memcpy(packed + row * width, start + row * count * width, width)
+            }
+        }
+        let put = RawClientBufferFromHostBuffer {
+            client, data: if packed == 0 { start } else { packed }, kind,
+            dims: shape, num_dims: dims.len(), host_buffer_semantics: semantics, device: devices[d]
+        }
+        check_api_error(api, PjrtLib.api_client_buffer_from_host_buffer(api.api_client_buffer_from_host_buffer, mut put))?
+        if put.buffer != 0 { shards.push(put.buffer) }
+        if put.done_with_host_buffer != 0 { wait_event(api, put.done_with_host_buffer)? }
+        if put.buffer == 0 { fail PjrtError.Runtime }
+    }
+    move shards
+}
+
+// Storage for the layout and its minor-to-major index vector is one allocation.
+// A device layout may differ from the row-major order of a Blood checkpoint.
+priv fn row_major_layout(rank: u64) -> u64 needs { PjrtLib, std.Unsafe } fails { PjrtError } {
+    let layout = raw_zeros(LAYOUT_ALLOCATION + 8 * rank)?
+    let order = layout + LAYOUT_ALLOCATION
+    for i in 0..rank { std.ffi.MutPtr.from_raw<u64>(order).add(i).write(rank - i - 1) }
+    std.ffi.MutPtr.from_raw<u64>(layout).write(LAYOUT_SIZE)
+    std.ffi.MutPtr.from_raw<u32>(layout + LAYOUT_TYPE_OFFSET).write(PJRT_LAYOUT_TILED)
+    std.ffi.MutPtr.from_raw<RawBufferMemoryLayoutTiled>(layout + LAYOUT_TILED_OFFSET).write(RawBufferMemoryLayoutTiled {
+        minor_to_major: order, minor_to_major_size: rank
+    })
+    layout
+}
+
+priv fn download_pjrt(api: RawApi, client: u64, shards: Vec<u64>, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 { fail PjrtError.InvalidFeed }
+    let kind = pjrt_storage(dtype)?.0
+    let split = pjrt_split(dims, axis, shards.len(), dtype)?
+    let count = if axis == -1 { 1u64 } else { shards.len() }
+    let width = split.bytes / split.rows
+    let layout = row_major_layout(dims.len())?
+    defer PjrtLib.free(layout)
+    let scratch = if split.rows > 1 { raw_zeros(split.bytes)? } else { 0u64 }
+    defer PjrtLib.free(scratch)
+    let packed = if staging != 0 && !dims.is_empty() && axis == -1 {
+        reserve_staging(api, client, staging, split.bytes)?
+    } else { scratch }
+    for d in 0..count {
+        validate_shard(api, shards[d], dims, split, kind)?
+        let start = data + d * width
+        let copy = RawBufferToHostBuffer {
+            src: shards[d], host_layout: layout, dst: if packed == 0 { start } else { packed }, dst_size: split.bytes
+        }
+        check_api_error(api, PjrtLib.api_buffer_to_host_buffer(api.api_buffer_to_host_buffer, mut copy))?
+        wait_event(api, copy.event)?
+        if packed != 0 {
+            for row in 0..split.rows {
+                let _ = PjrtLib.memcpy(start + row * count * width, packed + row * width, width)
+            }
+        }
+    }
+}

@@ -2,12 +2,12 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 
 import numpy as np
 
-import _erythro_pjrt as pjrt
 from artifact import emit
 from direct import Executable
 from standalone import batch, examples, initial_state, parameters, programs
@@ -16,35 +16,24 @@ from standalone import batch, examples, initial_state, parameters, programs
 def check_io(plugin):
     """Check noncontiguous input, a bad dtype, port count and compiler error handling."""
     spec = json.loads(emit("diff"))
-    fn = Executable(spec, plugin)
     x = np.arange(48, dtype=np.float32).reshape(2, 3, 8)[:, :, ::2] / 48
     v = np.zeros((2, 3, 8), np.float32)[:, :, ::2]
     feed = {"x": x, "v": v}
-    # The plugin is initialized once, but buffers retain their own client even
-    # after the Python runtime wrapper is gone. Foreign arguments must fail.
-    x_copy = np.ascontiguousarray(x)
-    other_buffer = pjrt.Runtime(str(plugin)).put(x_copy)
-    restored = np.empty_like(x_copy)
-    other_buffer.read(restored)
-    np.testing.assert_array_equal(restored, x)
-    with np.testing.assert_raises_regex(ValueError, "foreign PJRT buffer"):
-        fn.program.run([other_buffer, fn.client.put(np.ascontiguousarray(v))])
-    value = fn(feed)["hvp"]
-    np.testing.assert_array_equal(value, np.zeros(value.shape))
-    with np.testing.assert_raises(TypeError):
-        fn.client.put(x.astype(">f4"))
-    with np.testing.assert_raises(TypeError):
-        value.buffer.read(np.empty(value.shape, dtype=object))
-    with np.testing.assert_raises(TypeError):
-        value.buffer.read(np.empty(value.shape, dtype=np.int32))
-    with np.testing.assert_raises(TypeError):
-        value.buffer.read(np.empty(x.size, dtype=np.float32))
-    with np.testing.assert_raises(TypeError):
-        fn(feed | {"v": v.astype(np.float64)})
-    with np.testing.assert_raises(ValueError):
-        Executable(spec | {"outputs": spec["outputs"][:-1]}, plugin)
-    with np.testing.assert_raises(RuntimeError):
-        Executable(spec | {"mlir": "invalid module"}, plugin)
+    with Executable(spec, plugin) as fn:
+        np.testing.assert_array_equal(fn(feed)["hvp"], np.zeros(x.shape))
+        for bad in (x.astype(">f4"), x.astype(np.float64), x.reshape(-1)):
+            with np.testing.assert_raises(TypeError):
+                fn(feed | {"x": bad})
+        for bad in ({"x": x}, feed | {"unused": x}):
+            with np.testing.assert_raises(ValueError):
+                fn(bad)
+        # A rejected feed must not corrupt framing for the next update.
+        out = fn({"x": np.zeros_like(x), "v": np.ones_like(x)})
+        np.testing.assert_array_equal(out["loss"], [9.0, 9.0])
+        np.testing.assert_array_equal(out["hvp"], np.full(x.shape, 6.0))
+    for invalid in ({"outputs": spec["outputs"][:-1]}, {"mlir": "invalid module"}):
+        with np.testing.assert_raises(RuntimeError), Executable(spec | invalid, plugin):
+            pass
 
 
 def compare(left, right):
@@ -69,26 +58,29 @@ def compare(left, right):
 
 def check_sharding(plugin):
     """Gather non-leading splits and compare both activations and adjoints."""
-    plain, sharded = [
-        Executable(json.loads(emit(name)), plugin)
-        for name in ("recurrence", "mesh-recurrence")
-    ]
-    rng = np.random.default_rng(37)
-    feed = {
-        p.name: (
-            rng.integers(0, 2, size=p.shape).astype(bool)
-            if p.name == "enabled"
-            else rng.normal(0, 0.5, p.shape).astype(np.float32)
-        )
-        for p in plain.inputs
-    }
-    np.testing.assert_equal(sharded.program.partitions, 2)
-    error = compare(plain(feed), sharded(feed))
-    # A replicated argument has the same global shape but the wrong layout.
-    with np.testing.assert_raises_regex(ValueError, "wrong sharding"):
-        sharded.program.run([sharded.client.put(feed[p.name]) for p in sharded.inputs])
-    with np.testing.assert_raises_regex(ValueError, "partition axis"):
-        sharded.client.compile(json.loads(emit("diff"))["mlir"], 0, [0, -1], [], True)
+    plain_spec = json.loads(emit("recurrence"))
+    mesh_spec = json.loads(emit("mesh-recurrence"))
+    with (
+        Executable(plain_spec, plugin) as plain,
+        Executable(mesh_spec, plugin) as sharded,
+    ):
+        rng = np.random.default_rng(37)
+        feed = {
+            p.name: (
+                rng.integers(0, 2, size=p.shape).astype(bool)
+                if p.name == "enabled"
+                else rng.normal(0, 0.5, p.shape).astype(np.float32)
+            )
+            for p in plain.inputs
+        }
+        np.testing.assert_equal(sharded.partitions, 2)
+        error = compare(plain(feed), sharded(feed))
+    # Removing the mesh leaves the partitioned port annotations invalid.
+    with (
+        np.testing.assert_raises(RuntimeError),
+        Executable(mesh_spec | {"mesh": []}, plugin),
+    ):
+        pass
     return error
 
 
@@ -96,7 +88,12 @@ def check_training(plugin, recipe, compare_jax):
     """Inspect all step outputs before allowing donation on the next update."""
     text = json.dumps(recipe)
     cfg = json.loads(emit("config", text))
-    step, score = programs(cfg, text, "cpu", plugin)
+    with ExitStack() as workers:
+        step, score = programs(cfg, text, "cpu", plugin, workers=workers)
+        return run_training(cfg, step, score, compare_jax)
+
+
+def run_training(cfg, step, score, compare_jax):
     train, test = examples(cfg, 3, 41)
     scan = cfg["scan_layers"]
     state = initial_state(step, 17, scan)

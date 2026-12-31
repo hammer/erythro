@@ -37,7 +37,7 @@ priv fn balance_graph(q: BalanceRequest) -> erythro.Artifact needs { erythro.Tra
 
 /// Measure a single synchronous PJRT program with a resident input batch.
 /// The driver verifies all gradients after the timed region.
-pub fn balance_probe(p: erythro.Pjrt, path: str) -> str needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, std.sys.IoError, std.json.Bad } {
+pub fn balance_probe(p: erythro.Pjrt, path: str) -> str needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, std.sys.IoError, std.json.Bad } {
     let q = std.json.decode<BalanceRequest>(std.sys.Fs.read_text(path)?)?
     if q.tokens == 0 || q.tokens > 2147483647 || q.experts > 2147483647 || q.k == 0 || q.k > q.experts || q.calls == 0 || q.samples == 0 {
         fail erythro.PjrtError.InvalidTrial
