@@ -11,6 +11,7 @@ priv struct Accumulation {
     count: u64
     end: u64
     sums: Vec<Tensor>
+    observations: Vec<Tensor>
 }
 
 pub struct Program {
@@ -98,7 +99,12 @@ pub fn Program.set_layers(mut p: Program, layers: Option<LayerLoop>) {
 }
 
 /// Average a prefix of the program over equal microbatches.
-pub fn Program.accumulate(mut p: Program, count: u64, end: u64, move sums: Vec<Tensor>) {
+pub fn Program.accumulate(mut p: Program, count: u64, end: u64, move sums: Vec<Tensor>, observe: Vec<Output>) {
     assert count > 1 && end <= p.equations.len() && p.accumulation is .None
-    p.accumulation = .Some(Accumulation { count, end, sums })
+    let observations: Vec<Tensor> = []
+    for out in observe {
+        assert out.value.id < end
+        if !observations.contains(out.value) { observations.push(out.value) }
+    }
+    p.accumulation = .Some(Accumulation { count, end, sums, observations })
 }

@@ -251,12 +251,18 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     }
     for out in p.outputs {
         let i = out.value.id
-        let result = port(out.name, p.equations[i])
+        let result = p.output_port(out)
+        let symbol = "%v$i"
+        if p.accumulation is .Some(fold) {
+            for j in 0..fold.observations.len() {
+                if fold.observations[j].id == i { symbol = "%loop#${fold.sums.len() + 1 + j}" }
+            }
+        }
         let attrs = if layout is .Some(mesh) { annotate(mut result, mesh.outputs, mesh) } else { "" }
         if !attrs.is_empty() { attrs = " {$attrs}" }
+        returns.push("${port_type(result)}$attrs")
         outputs.push(move result)
-        names.push("%v$i")
-        returns.push("${types[i]}$attrs")
+        names.push(move symbol)
     }
     if !probes.is_empty() {
         outputs.push(Port { name: "first_nonfinite", shape: [], dtype: "i32" })
@@ -266,8 +272,7 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     let signature = std.text.join(args, ", ")
     let results = std.text.join(returns, ", ")
     let bare: Vec<str> = []
-    for out in p.outputs { bare.push(types[out.value.id].clone()) }
-    if !probes.is_empty() { bare.push("tensor<i32>") }
+    for out in outputs { bare.push(port_type(out)) }
     let declarations: Vec<KernelSignature> = []
     let seen: Set<str> = Set.new()
     for i in 0..p.equations.len() {
@@ -310,6 +315,14 @@ pub fn Program.lower(p: Program) -> Artifact {
     body
 }
 
+priv fn Program.output_port(p: Program, out: Output) -> Port {
+    let row = port(out.name, p.equations[out.value.id])
+    if p.accumulation is .Some(fold) {
+        if fold.observations.contains(out.value) { return stacked(row, fold.count) }
+    }
+    row
+}
+
 /// Return the global input and output types before applying a mesh.
 pub fn Program.ports(p: Program) -> (Vec<Port>, Vec<Port>) {
     let inputs: Vec<Port> = []
@@ -317,6 +330,6 @@ pub fn Program.ports(p: Program) -> (Vec<Port>, Vec<Port>) {
     for eq in p.equations {
         if eq.op is .Input(name) { inputs.push(port(name, eq)) }
     }
-    for out in p.outputs { outputs.push(port(out.name, p.equations[out.value.id])) }
+    for out in p.outputs { outputs.push(p.output_port(out)) }
     (move inputs, move outputs)
 }

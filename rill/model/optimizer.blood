@@ -121,7 +121,7 @@ priv fn vanilla_step(c: Llama, precision: Precision, config: Vanilla, z_loss: f3
     if count > 1 {
         let sums = run.grads.clone()
         sums.push(run.model.loss)
-        p.accumulate(count, end, move sums)
+        p.accumulate(count, end, move sums, run.model.bank.trace_outputs)
     }
     p
 }

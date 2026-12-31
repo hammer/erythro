@@ -97,10 +97,11 @@ priv fn trace_path(directory: str, step: u64) -> str {
 }
 
 // Read the graph's actual pre-update assignments. A dense prefix has no routes.
-priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, result: Map<str, u64>, path: str) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
+priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, count: u64, result: Map<str, u64>, path: str) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
     let k = m.variants.moe_top_k
     let first = m.variants.moe_dense_layers
     let shape: Vec<u64> = [m.batch, m.length, k]
+    if count > 1 { shape = [count, m.batch / count, m.length, k] }
     let ids: Vec<i32> = []
     let gates: Vec<f32> = []
     for i in first..m.layers {
@@ -163,7 +164,7 @@ priv fn Engine.advance_staged(e: Engine, p: erythro.Pjrt, mut state: Map<str, u6
         let limit = e.training.optimizer.clip
         clip_scale = .Some(if norm > limit { limit / norm } else { 1.0 })
     }
-    if e.training.trace_routes { dump_routes(p, m, result, trace_path(routes, step))? }
+    if e.training.trace_routes { dump_routes(p, m, e.training.microbatches, result, trace_path(routes, step))? }
     erythro.advance_with_batch(p, mut state, result, staged)?
     Step { step, train_loss, learning_rate, gradient_norm, clip_scale, update_ns }
 }

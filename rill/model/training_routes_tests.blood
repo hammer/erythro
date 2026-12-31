@@ -23,7 +23,13 @@ test "route traces require real unrolled assignments for the complete training b
     c.fsdp = false
     c.axes = []
     c.microbatches = 2
-    expect_error(c, "microbatches")
+    c.model.batch = 4
+    c.axes.push(Axis { name: "data", size: 2 })
+    let observed = provide { Trace.Local } { c.compile() }
+    let routes = observed.outputs[observed.outputs.len() - 2]
+    assert routes.shape == [2, 2, c.model.length, 2]
+    assert routes.axes == ["", "data", "", ""]
+    c.axes = []
     c.trace_routes = false
     c.balance = 0.1
     assert c.validation_error() is .None
