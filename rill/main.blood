@@ -29,8 +29,13 @@ priv fn Job.partitions(job: Job, allow_ffi: bool) -> u64 needs { std.sys.Stdio }
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, erythro.DataError, corpus.CorpusError, StorageError } {
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, erythro.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
     let command = std.sys.Env.arg(0) ?? ""
+    if command == "tokenize" {
+        let output = run_tokenize(std.os.args())?
+        std.sys.Stdio.write_out(output)?
+        return
+    }
     let explain = std.sys.Env.arg(2) is .Some("--explain")
     if (command is "plan" | "resolve") && (std.sys.Env.arg(2) is .None || explain) && std.sys.Env.arg(3) is .None {
         let r = std.json.decode<Recipe>(read_input(std.sys.Env.arg(1) ?? "{}")?)?

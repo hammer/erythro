@@ -1,0 +1,498 @@
+namespace tokenizer
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Null { return fallback }
+        return v.as_bool()?
+    }
+    fallback
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Null { return fallback.clone() }
+        return v.as_str()?
+    }
+    fallback.clone()
+}
+
+priv fn cursor_opt_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Null { return fallback }
+        return v.as_u64()?
+    }
+    fallback
+}
+
+priv fn parse_behavior(name: str) -> SplitBehavior fails { LoadError } {
+    match name {
+        "Isolated" => .Isolated
+        "Removed" => .Removed
+        "MergedWithPrevious" => .MergedWithPrevious
+        "MergedWithNext" => .MergedWithNext
+        "Contiguous" => .Contiguous
+        _ => fail .Unsupported { msg: "unsupported Split behavior: $name" }
+    }
+}
+
+priv fn parse_prepend_scheme(c: std.json.Cursor) -> PrependScheme fails { std.json.Bad, LoadError } {
+    let scheme = cursor_opt_str(c, "prepend_scheme", "")?
+    if !scheme.is_empty() {
+        return match scheme {
+            "always" => .Always
+            "first" => .First
+            "never" => .Never
+            _ => fail .Unsupported { msg: "unsupported prepend_scheme: $scheme" }
+        }
+    }
+    if cursor_opt_bool(c, "add_prefix_space", true)? { .Always } else { .Never }
+}
+
+priv fn parse_normalizer_node(c: std.json.Cursor, mut out: Vec<NormStep>) fails { std.json.Bad, LoadError } {
+    if c.kind()? is .Null { return }
+    let kind = cursor_opt_str(c, "type", "")?
+    match kind {
+        "NFC" => { out.push(.Nfc) }
+        "Lowercase" => { out.push(.Lowercase) }
+        "Prepend" => {
+            let prepend = cursor_opt_str(c, "prepend", "")?
+            if !prepend.is_empty() { out.push(.Prepend { prepend }) }
+        }
+        "Replace" => {
+            let content = cursor_opt_str(c, "content", "")?
+            if c.opt_field("pattern")? is .Some(pat_c) {
+                if pat_c.opt_field("String")? is .Some(s) {
+                    out.push(.Replace { pattern: s.as_str()?, replacement: content })
+                } else if pat_c.opt_field("Regex")? is .Some(r) {
+                    let rx = r.as_str()?
+                    if rx == " " || rx == "\\s+" {
+                        out.push(.Replace { pattern: " ", replacement: content })
+                    } else {
+                        out.push(.Replace { pattern: rx, replacement: content })
+                    }
+                }
+            }
+        }
+        "Sequence" => {
+            if c.opt_field("normalizers")? is .Some(arr) {
+                let it = arr
+                while it.next_elem()? is .Some(elem) {
+                    parse_normalizer_node(elem, mut out)?
+                }
+            }
+        }
+        "NFKC" | "NFKD" | "NFD" | "Strip" | "StripAccents" => {
+            // Fall back to NFC for basic Unicode compatibility normalization if encountered.
+            out.push(.Nfc)
+        }
+        _ => fail .Unsupported { msg: "unsupported normalizer type: $kind" }
+    }
+}
+
+priv fn parse_pretok_node(c: std.json.Cursor, mut out: Vec<PreTokStep>) fails { std.json.Bad, LoadError } {
+    if c.kind()? is .Null { return }
+    let kind = cursor_opt_str(c, "type", "")?
+    match kind {
+        "ByteLevel" => {
+            let add_prefix_space = cursor_opt_bool(c, "add_prefix_space", true)?
+            let use_regex = cursor_opt_bool(c, "use_regex", true)?
+            out.push(.ByteLevel { add_prefix_space, use_regex })
+        }
+        "Split" => {
+            let behavior = parse_behavior(cursor_opt_str(c, "behavior", "Isolated")?)?
+            let invert = cursor_opt_bool(c, "invert", false)?
+            let .Some(pat_c) = c.opt_field("pattern")? else {
+                fail .MissingField { field: "pre_tokenizer.pattern" }
+            }
+            if pat_c.opt_field("Regex")? is .Some(rx) {
+                out.push(.SplitRegex { pattern: rx.as_str()?, behavior, invert })
+            } else if pat_c.opt_field("String")? is .Some(lit) {
+                out.push(.SplitLiteral { pattern: lit.as_str()?, behavior, invert })
+            } else {
+                fail .InvalidFormat { msg: "Split pattern must contain Regex or String" }
+            }
+        }
+        "Digits" => {
+            let individual = cursor_opt_bool(c, "individual_digits", false)?
+            out.push(.Digits { individual_digits: individual })
+        }
+        "Metaspace" => {
+            let replacement = cursor_opt_str(c, "replacement", "▁")?
+            let prepend_scheme = parse_prepend_scheme(c)?
+            let split = cursor_opt_bool(c, "split", true)?
+            out.push(.Metaspace { replacement, prepend_scheme, split })
+        }
+        "Whitespace" => { out.push(.Whitespace) }
+        "WhitespaceSplit" => { out.push(.WhitespaceSplit) }
+        "Punctuation" => {
+            let behavior = parse_behavior(cursor_opt_str(c, "behavior", "Isolated")?)?
+            out.push(.Punctuation { behavior })
+        }
+        "Sequence" => {
+            if c.opt_field("pretokenizers")? is .Some(arr) {
+                let it = arr
+                while it.next_elem()? is .Some(elem) {
+                    parse_pretok_node(elem, mut out)?
+                }
+            }
+        }
+        _ => fail .Unsupported { msg: "unsupported pre_tokenizer type: $kind" }
+    }
+}
+
+priv fn parse_decoder_node(c: std.json.Cursor, mut out: Vec<DecoderStep>) fails { std.json.Bad, LoadError } {
+    if c.kind()? is .Null { return }
+    let kind = cursor_opt_str(c, "type", "")?
+    match kind {
+        "ByteLevel" => { out.push(.ByteLevel) }
+        "Metaspace" => {
+            let replacement = cursor_opt_str(c, "replacement", "▁")?
+            let prepend_scheme = parse_prepend_scheme(c)?
+            out.push(.Metaspace { replacement, prepend_scheme })
+        }
+        "Replace" => {
+            let content = cursor_opt_str(c, "content", "")?
+            if c.opt_field("pattern")? is .Some(pat_c) {
+                if pat_c.opt_field("String")? is .Some(s) {
+                    out.push(.Replace { pattern: s.as_str()?, replacement: content })
+                }
+            }
+        }
+        "Strip" => {
+            let content_s = cursor_opt_str(c, "content", " ")?
+            let byte = if content_s.is_empty() { 32u8 } else { content_s.byte(0u64) }
+            let start = cursor_opt_u64(c, "start", 0u64)?
+            let stop = cursor_opt_u64(c, "stop", 0u64)?
+            out.push(.Strip { content: byte, start, stop })
+        }
+        "ByteFallback" => { out.push(.ByteFallback) }
+        "Fuse" => { out.push(.Fuse) }
+        "Sequence" => {
+            if c.opt_field("decoders")? is .Some(arr) {
+                let it = arr
+                while it.next_elem()? is .Some(elem) {
+                    parse_decoder_node(elem, mut out)?
+                }
+            }
+        }
+        "BPEDecoder" => { out.push(.Fuse) }
+        _ => {}
+    }
+}
+
+priv fn parse_post_processor_node(c: std.json.Cursor, mut prefix: Vec<u32>, mut suffix: Vec<u32>) fails { std.json.Bad, LoadError } {
+    if c.kind()? is .Null { return }
+    let kind = cursor_opt_str(c, "type", "")?
+    match kind {
+        "ByteLevel" => {}
+        "TemplateProcessing" => {
+            let sp_ids: Map<str, u32> = Map.new()
+            if c.opt_field("special_tokens")? is .Some(sp_obj) {
+                let it = sp_obj
+                while it.next_field()? is .Some(fld) {
+                    if fld.value.opt_field("ids")? is .Some(ids_arr) {
+                        let ia = ids_arr
+                        if ia.next_elem()? is .Some(first_id) {
+                            sp_ids.insert(fld.key_str()?, first_id.as_u64()?.to_u32())
+                        }
+                    }
+                }
+            }
+            if c.opt_field("single")? is .Some(single_arr) {
+                let seen_seq = false
+                let it = single_arr
+                while it.next_elem()? is .Some(item) {
+                    if item.opt_field("Sequence")? is .Some(_) {
+                        seen_seq = true
+                    } else if item.opt_field("SpecialToken")? is .Some(sp) {
+                        let tok_key = cursor_opt_str(sp, "id", "")?
+                        if sp_ids.lookup(tok_key) is .Some(tid) {
+                            if seen_seq { suffix.push(tid) } else { prefix.push(tid) }
+                        }
+                    }
+                }
+            }
+        }
+        "Sequence" => {
+            if c.opt_field("processors")? is .Some(arr) {
+                let it = arr
+                while it.next_elem()? is .Some(elem) {
+                    parse_post_processor_node(elem, mut prefix, mut suffix)?
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_byte_fallback_hex(piece: str) -> Option<u8> {
+    if piece.len() != 6u64 { return .None }
+    if piece.byte(0u64) != 60u8 || piece.byte(1u64) != 48u8 || piece.byte(2u64) != 120u8 || piece.byte(5u64) != 62u8 {
+        return .None
+    }
+    let hi = hex_nibble(piece.byte(3u64))
+    let lo = hex_nibble(piece.byte(4u64))
+    if hi < 16u8 && lo < 16u8 { .Some((hi << 4u8) | lo) } else { .None }
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    255u8
+}
+
+@overflow(wrap)
+priv fn pair_hash(key: u64, mask: u64) -> u64 {
+    ((key * 11400714819323198485u64) >> 32u64) & mask
+}
+
+priv fn build_pair_table(merges: [(u32, u32, u32)]) -> (Vec<u64>, Vec<u64>, u64) {
+    let cap = 64u64
+    let target = merges.len() * 2u64 + 16u64
+    while cap < target { cap <<= 1u64 }
+    let mask = cap - 1u64
+    let keys = Vec.filled<u64>(cap, 0u64)
+    let vals = Vec.filled<u64>(cap, 0u64)
+    for rank in 0u64..merges.len() {
+        let (left, right, merged) = merges[rank]
+        let key = ((left.to_u64() << 32u64) | right.to_u64()) + 1u64
+        let val = (rank << 32u64) | merged.to_u64()
+        let slot = pair_hash(key, mask)
+        while keys[slot] != 0u64 && keys[slot] != key {
+            slot = (slot + 1u64) & mask
+        }
+        if keys[slot] == 0u64 {
+            keys[slot] = key
+            vals[slot] = val
+        }
+    }
+    (move keys, move vals, mask)
+}
+
+priv fn infer_special_id(vocab: Map<str, u32>, candidates: [str]) -> Option<u32> {
+    for name in candidates {
+        if vocab.lookup(name) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// Load a Hugging Face `tokenizer.json` directly from a UTF-8 JSON byte slice.
+pub fn Tokenizer.from_json(json: [u8]) -> Tokenizer fails { std.json.Bad, LoadError } {
+    let root = std.json.Cursor.new(json)
+    let .Some(model_c) = root.opt_field("model")? else {
+        fail .MissingField { field: "model" }
+    }
+    let model_type = cursor_opt_str(model_c, "type", "BPE")?
+    let kind: ModelKind = match model_type {
+        "BPE" => .Bpe
+        "WordLevel" => .WordLevel
+        _ => fail .Unsupported { msg: "unsupported tokenizer model type: $model_type" }
+    }
+    let byte_fallback = cursor_opt_bool(model_c, "byte_fallback", false)?
+    let ignore_merges = cursor_opt_bool(model_c, "ignore_merges", false)?
+    let fuse_unk = cursor_opt_bool(model_c, "fuse_unk", false)?
+    let unk_token = cursor_opt_str(model_c, "unk_token", "")?
+
+    // Parse vocab map and track max ID.
+    let .Some(vocab_c) = model_c.opt_field("vocab")? else {
+        fail .MissingField { field: "model.vocab" }
+    }
+    let vocab_map: Map<str, u32> = Map.new()
+    let max_id = 0u64
+    let has_vocab = false
+    let vit = vocab_c
+    while vit.next_field()? is .Some(fld) {
+        let tok = fld.key_str()?
+        let id = fld.value.as_u64()?.to_u32()
+        vocab_map.insert(tok, id)
+        if id.to_u64() >= max_id { max_id = id.to_u64() + 1u64 }
+        has_vocab = true
+    }
+    if !has_vocab {
+        fail .InvalidFormat { msg: "model.vocab is empty" }
+    }
+
+    // Parse added_tokens and merge into vocab_map / max_id.
+    let added_tokens: Vec<AddedToken> = []
+    let has_special_added = false
+    let has_regular_added = false
+    if root.opt_field("added_tokens")? is .Some(added_arr) {
+        if !(added_arr.kind()? is .Null) {
+            let ait = added_arr
+            while ait.next_elem()? is .Some(item) {
+                let id = cursor_opt_u64(item, "id", 0u64)?.to_u32()
+                let content = cursor_opt_str(item, "content", "")?
+                if content.is_empty() { continue }
+                let special = cursor_opt_bool(item, "special", false)?
+                let lstrip = cursor_opt_bool(item, "lstrip", false)?
+                let rstrip = cursor_opt_bool(item, "rstrip", false)?
+                let single_word = cursor_opt_bool(item, "single_word", false)?
+                let normalized = cursor_opt_bool(item, "normalized", false)?
+                if special { has_special_added = true } else { has_regular_added = true }
+                if id.to_u64() >= max_id { max_id = id.to_u64() + 1u64 }
+                if vocab_map.lookup(content) is .None { vocab_map.insert(content.clone(), id) }
+                added_tokens.push(AddedToken {
+                    id, bytes: std.bytes.of_str(content), content,
+                    lstrip, rstrip, single_word, normalized, special,
+                })
+            }
+        }
+    }
+
+    // Sort added tokens longest-first so greedy matching resolves prefix overlaps deterministically.
+    added_tokens.sort_by { a, b =>
+        if a.bytes.len() > b.bytes.len() {
+            .Less
+        } else if a.bytes.len() < b.bytes.len() {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // Build id_to_piece table + byte_fallback_ids + single_byte table.
+    let id_to_piece = Vec.filled<str>(max_id, "")
+    let byte_fallback_ids = Vec.filled<u32>(256u64, NO_TOKEN)
+    for tok in vocab_map.keys_view() {
+        if vocab_map.lookup(tok) is .Some(id) {
+            if id.to_u64() < max_id { id_to_piece[id.to_u64()] = tok.clone() }
+            if byte_fallback {
+                if parse_byte_fallback_hex(tok) is .Some(byte_val) {
+                    byte_fallback_ids[byte_val.to_u64()] = id
+                }
+            }
+        }
+    }
+    for at in added_tokens {
+        if at.id.to_u64() < max_id { id_to_piece[at.id.to_u64()] = at.content.clone() }
+    }
+
+    // Parse BPE merges (supports both `"a b"` string format and `["a", "b"]` pair format).
+    let merges: Vec<(u32, u32, u32)> = []
+    if kind is .Bpe {
+        if model_c.opt_field("merges")? is .Some(merges_arr) {
+            if !(merges_arr.kind()? is .Null) {
+                let mit = merges_arr
+                while mit.next_elem()? is .Some(entry) {
+                    let (left_s, right_s): (str, str) = if entry.kind()? is .Str {
+                        let line = entry.as_str()?
+                        let .Ok(sp) = try line.find(" ") else {
+                            fail .InvalidFormat { msg: "malformed BPE merge string: $line" }
+                        }
+                        (line[0u64..sp].clone(), line[(sp + 1u64)..line.len()].clone())
+                    } else if entry.kind()? is .Array {
+                        let pit = entry
+                        let .Some(a_c) = pit.next_elem()? else {
+                            fail .InvalidFormat { msg: "empty BPE merge pair array" }
+                        }
+                        let .Some(b_c) = pit.next_elem()? else {
+                            fail .InvalidFormat { msg: "short BPE merge pair array" }
+                        }
+                        (a_c.as_str()?, b_c.as_str()?)
+                    } else {
+                        fail .InvalidFormat { msg: "BPE merge entry must be string or 2-string array" }
+                    }
+                    let merged_s = left_s.clone()
+                    merged_s.push(right_s)
+                    if vocab_map.lookup(left_s) is .Some(l_id) && vocab_map.lookup(right_s) is .Some(r_id) && vocab_map.lookup(merged_s) is .Some(m_id) {
+                        merges.push((l_id, r_id, m_id))
+                    }
+                }
+            }
+        }
+    }
+    let (pair_keys, pair_vals, pair_mask) = build_pair_table(merges)
+
+    // Parse pipeline components.
+    let normalizer: Vec<NormStep> = []
+    if root.opt_field("normalizer")? is .Some(nc) { parse_normalizer_node(nc, mut normalizer)? }
+
+    let pre_tokenizers: Vec<PreTokStep> = []
+    if root.opt_field("pre_tokenizer")? is .Some(pc) { parse_pretok_node(pc, mut pre_tokenizers)? }
+
+    let post_prefix: Vec<u32> = []
+    let post_suffix: Vec<u32> = []
+    if root.opt_field("post_processor")? is .Some(ppc) {
+        parse_post_processor_node(ppc, mut post_prefix, mut post_suffix)?
+    }
+
+    let decoder: Vec<DecoderStep> = []
+    if root.opt_field("decoder")? is .Some(dc) { parse_decoder_node(dc, mut decoder)? }
+
+    let has_byte_level_pretok = false
+    for step in pre_tokenizers {
+        if step is .ByteLevel { .. } { has_byte_level_pretok = true }
+    }
+    let byte_level_vocab = has_byte_level_pretok
+    let single_byte = Vec.filled<u32>(256u64, NO_TOKEN)
+    if byte_level_vocab {
+        for b in 0u64..256u64 {
+            let enc = bytelevel_encode_bytes([b.to_u8()])
+            let s_res = try std.bytes.to_str(enc)
+            if s_res is .Ok(s) {
+                if vocab_map.lookup(s) is .Some(id) { single_byte[b] = id }
+            }
+        }
+    }
+
+    let unk_id: Option<u32> = if unk_token.is_empty() { .None } else { vocab_map.lookup(unk_token) }
+    let bos_id: Option<u32> = if post_prefix.len() == 1u64 {
+        .Some(post_prefix[0u64])
+    } else {
+        infer_special_id(vocab_map, [
+            "<|begin_of_text|>", "<｜begin▁of▁sentence｜>", "<begin>", "<s>", "<bos>", "<|startoftext|>",
+        ])
+    }
+    let eos_id: Option<u32> = if post_suffix.len() == 1u64 {
+        .Some(post_suffix[0u64])
+    } else {
+        infer_special_id(vocab_map, [
+            "<|end_of_text|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<end>", "</s>", "<eos>", "<|im_end|>",
+        ])
+    }
+
+    Tokenizer {
+        kind, vocab_size: max_id, id_to_piece, vocab_map,
+        byte_level_vocab, single_byte, byte_fallback, byte_fallback_ids,
+        ignore_merges, unk_id, fuse_unk, bos_id, eos_id,
+        pair_keys, pair_vals, pair_mask,
+        normalizer, pre_tokenizers, post_prefix, post_suffix, decoder,
+        added_tokens, has_special_added, has_regular_added, has_byte_level_pretok,
+    }
+}
+
+/// Load a Hugging Face `tokenizer.json` from a local file path (or a directory containing `tokenizer.json`).
+pub fn Tokenizer.from_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, LoadError } {
+    let target = if path.ends_with(".json") { path.clone() } else { std.path.join(path, "tokenizer.json") }
+    let raw = std.sys.Fs.read(target)?
+    Tokenizer.from_json(raw)?
+}
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.vocab_size
+}
+
+pub fn Tokenizer.token_to_id(t: Tokenizer, token: str) -> Option<u32> {
+    t.vocab_map.lookup(token)
+}
+
+pub fn Tokenizer.id_to_token(t: Tokenizer, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= t.id_to_piece.len() { return .None }
+    let s = t.id_to_piece[idx]
+    if s.is_empty() && t.vocab_map.lookup("") != .Some(id) { return .None }
+    .Some(s.clone())
+}
+
+pub fn Tokenizer.bos_id(t: Tokenizer) -> Option<u32> {
+    t.bos_id
+}
+
+pub fn Tokenizer.eos_id(t: Tokenizer) -> Option<u32> {
+    t.eos_id
+}

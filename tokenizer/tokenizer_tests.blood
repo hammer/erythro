@@ -1,0 +1,146 @@
+namespace tokenizer
+
+test "unicode general category and NFC normalization" {
+    assert is_letter(65u32) && is_upper_or_title(65u32) && !is_lower(65u32)
+    assert is_letter(97u32) && is_lower(97u32)
+    assert is_number(48u32) && is_whitespace(32u32) && is_whitespace(10u32)
+    assert is_cjk(0x4E2Du32) // '中'
+    assert !is_cjk(65u32)
+
+    // Decomposed "e" + U+0301 (combining acute accent) -> NFC U+00E9 ("é" = 0xC3 0xA9).
+    let nfd: Vec<u8> = [101u8, 0xCCu8, 0x81u8]
+    let nfc = nfc_normalize_bytes(nfd)
+    assert nfc == [0xC3u8, 0xA9u8]
+
+    // Hangul algorithmic composition: L(0x1100) + V(0x1161) -> 0xAC00 ('가' = EA B0 80).
+    let jamo: Vec<u8> = [0xE1u8, 0x84u8, 0x80u8, 0xE1u8, 0x85u8, 0xA1u8]
+    let hangul = nfc_normalize_bytes(jamo)
+    assert hangul == [0xEAu8, 0xB0u8, 0x80u8]
+}
+
+test "bytelevel round-trip preserves all 256 byte values" {
+    let raw = Vec.with_capacity<u8>(256u64)
+    for b in 0u64..256u64 { raw.push(b.to_u8()) }
+    let enc = bytelevel_encode_bytes(raw)
+    std.bytes.validate_utf8(enc)?
+    let dec = bytelevel_decode_bytes(enc)
+    assert dec == raw
+}
+
+test "bpe bytelevel encoding, merge priority, special-token safety, and long-piece heap path" {
+    let json = r#"{
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 12, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "a": 0, "b": 1, "c": 2, "Ġ": 3, "ab": 4, "bc": 5, "abc": 6,
+                "<": 7, "|": 8, ">": 9, "e": 10, "nd": 11,
+                "n": 13, "d": 14, "o": 15, "f": 16, "t": 17, "x": 18,
+                "aa": 19, "aaaa": 20
+            },
+            "merges": [
+                "a b",
+                "ab c",
+                ["a", "a"],
+                ["aa", "aa"]
+            ]
+        }
+    }"#
+    let tok = Tokenizer.from_json(std.bytes.of_str(json))?
+    assert tok.vocab_size() == 21u64
+    assert tok.eos_id() == .Some(12u32)
+    assert tok.token_to_id("abc") == .Some(6u32)
+    assert tok.id_to_token(6u32) == .Some("abc")
+
+    // Merge priority: "a b" (rank 0) + "ab c" (rank 1) -> single token 6 ("abc").
+    let sess = Session.new()
+    let ids = tok.encode_with_session("abc", EncodeOptions.pretrain(), mut sess)
+    assert ids == [6u32]
+    assert tok.decode(ids, true) == "abc"
+
+    // Pretraining mode treats special token text literally (no accidental EOS injection!).
+    let lit = tok.encode_with_session("<|endoftext|>", EncodeOptions.pretrain(), mut sess)
+    assert !lit.contains(12u32)
+    assert tok.decode(lit, false) == "<|endoftext|>"
+
+    // HF default mode recognizes special token as ID 12 and skip_special omits it on decode.
+    let sp = tok.encode_with_session("abc<|endoftext|>ab", EncodeOptions.hf_default(), mut sess)
+    assert sp == [6u32, 12u32, 4u32]
+    assert tok.decode(sp, true) == "abcab"
+    assert tok.decode(sp, false) == "abc<|endoftext|>ab"
+
+    // Long piece (> 64 chars) exercises O(N log N) min-heap path: 80 'a's -> 20 x "aaaa" (id 20).
+    let long_s = ""
+    for _ in 0u64..80u64 { long_s.push("a") }
+    let long_ids = tok.encode_with_session(long_s, EncodeOptions.pretrain(), mut sess)
+    assert long_ids.len() == 20u64
+    for id in long_ids { assert id == 20u32 }
+    assert tok.decode(long_ids, true) == long_s
+}
+
+test "wordlevel whitespace tokenizer with template post-processor" {
+    let json = r#"{
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 10, "content": "<begin>", "special": true},
+            {"id": 11, "content": "<end>", "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": "<begin>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "special_tokens": {"<begin>": {"id": "<begin>", "ids": [10], "tokens": ["<begin>"]}}
+        },
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"0": 0, "1": 1, "2": 2, "3": 3, "<begin>": 10, "<end>": 11},
+            "unk_token": "0"
+        }
+    }"#
+    let tok = Tokenizer.from_json(std.bytes.of_str(json))?
+    assert tok.bos_id() == .Some(10u32)
+    assert tok.eos_id() == .Some(11u32)
+    // Pretrain mode skips post-processor prefix; hf_default applies it.
+    assert tok.encode("1 2 99", EncodeOptions.pretrain()) == [1u32, 2u32, 0u32]
+    assert tok.encode("1 2 3", EncodeOptions.hf_default()) == [10u32, 1u32, 2u32, 3u32]
+}
+
+test "metaspace and byte_fallback round-trip" {
+    let json = r#"{
+        "version": "1.0",
+        "added_tokens": [],
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+        "post_processor": null,
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"}
+            ]
+        },
+        "model": {
+            "type": "BPE",
+            "byte_fallback": true,
+            "vocab": {
+                "▁": 0, "h": 1, "i": 2, "▁h": 3, "▁hi": 4,
+                "<0x21>": 5
+            },
+            "merges": ["▁ h", "▁h i"]
+        }
+    }"#
+    let tok = Tokenizer.from_json(std.bytes.of_str(json))?
+    let ids = tok.encode("hi!", EncodeOptions.pretrain())
+    // "hi!" -> metaspace "▁hi!" -> "▁h"+"i" -> 4 ("▁hi") + byte fallback "!" (<0x21> = 5)
+    assert ids == [4u32, 5u32]
+    assert tok.decode(ids, true) == "hi!"
+}

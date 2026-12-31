@@ -1,0 +1,501 @@
+namespace tokenizer
+
+@overflow(wrap)
+priv fn lookup_pair(t: Tokenizer, left: u32, right: u32) -> (u32, u32) {
+    let key = ((left.to_u64() << 32u64) | right.to_u64()) + 1u64
+    let slot = ((key * 11400714819323198485u64) >> 32u64) & t.pair_mask
+    loop {
+        let k = t.pair_keys[slot]
+        if k == key {
+            let v = t.pair_vals[slot]
+            return ((v >> 32u64).to_u32(), (v & 4294967295u64).to_u32())
+        }
+        if k == 0u64 { return (NO_TOKEN, NO_TOKEN) }
+        slot = (slot + 1u64) & t.pair_mask
+    }
+}
+
+priv fn heap_push(mut ranks: Vec<u32>, mut positions: Vec<u32>, rank: u32, pos: u32) {
+    let i = ranks.len()
+    ranks.push(rank)
+    positions.push(pos)
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if ranks[parent] < ranks[i] || (ranks[parent] == ranks[i] && positions[parent] <= positions[i]) {
+            break
+        }
+        let tr = ranks[parent]
+        let tp = positions[parent]
+        ranks[parent] = ranks[i]
+        positions[parent] = positions[i]
+        ranks[i] = tr
+        positions[i] = tp
+        i = parent
+    }
+}
+
+priv fn heap_pop(mut ranks: Vec<u32>, mut positions: Vec<u32>) -> (u32, u32) {
+    let best_r = ranks[0u64]
+    let best_p = positions[0u64]
+    let last_r = ranks.pop() catch { NotFound => best_r }
+    let last_p = positions.pop() catch { NotFound => best_p }
+    let n = ranks.len()
+    if n > 0u64 {
+        ranks[0u64] = last_r
+        positions[0u64] = last_p
+        let i = 0u64
+        loop {
+            let l = i * 2u64 + 1u64
+            let r = l + 1u64
+            let smallest = i
+            if l < n && (ranks[l] < ranks[smallest] || (ranks[l] == ranks[smallest] && positions[l] < positions[smallest])) {
+                smallest = l
+            }
+            if r < n && (ranks[r] < ranks[smallest] || (ranks[r] == ranks[smallest] && positions[r] < positions[smallest])) {
+                smallest = r
+            }
+            if smallest == i { break }
+            let tr = ranks[i]
+            let tp = positions[i]
+            ranks[i] = ranks[smallest]
+            positions[i] = positions[smallest]
+            ranks[smallest] = tr
+            positions[smallest] = tp
+            i = smallest
+        }
+    }
+    (best_r, best_p)
+}
+
+/// Merge a short symbol array in place (optimal for pieces <= 64 symbols).
+priv fn bpe_merge_short(t: Tokenizer, mut ids: Vec<u32>, mut out: Vec<u32>) {
+    loop {
+        let n = ids.len()
+        if n <= 1u64 { break }
+        let best_rank = NO_TOKEN
+        let best_merged = NO_TOKEN
+        let best_idx = 0u64
+        for i in 0u64..(n - 1u64) {
+            let (rank, merged) = lookup_pair(t, ids[i], ids[i + 1u64])
+            if rank < best_rank {
+                best_rank = rank
+                best_merged = merged
+                best_idx = i
+            }
+        }
+        if best_rank == NO_TOKEN { break }
+        // Merge every non-overlapping occurrence of the winning pair left-to-right.
+        let left_tok = ids[best_idx]
+        let right_tok = ids[best_idx + 1u64]
+        let write = 0u64
+        let read = 0u64
+        while read < n {
+            if read + 1u64 < n && ids[read] == left_tok && ids[read + 1u64] == right_tok {
+                ids[write] = best_merged
+                write += 1u64
+                read += 2u64
+            } else {
+                ids[write] = ids[read]
+                write += 1u64
+                read += 1u64
+            }
+        }
+        ids = ids.slice(0u64, write)
+    }
+    for id in ids { out.push(id) }
+}
+
+/// O(N log N) doubly-linked-list + min-heap BPE merge for long pieces (> 64 symbols).
+priv fn bpe_merge_long(t: Tokenizer, mut sess: Session, mut out: Vec<u32>) {
+    let n = sess.work_ids.len()
+    sess.work_prev.clear()
+    sess.work_next.clear()
+    sess.work_alive.clear()
+    sess.heap_rank.clear()
+    sess.heap_pos.clear()
+    for i in 0u64..n {
+        sess.work_prev.push(if i == 0u64 { -1i32 } else { (i - 1u64).to_i32() })
+        sess.work_next.push(if i + 1u64 == n { -1i32 } else { (i + 1u64).to_i32() })
+        sess.work_alive.push(true)
+    }
+    for i in 0u64..(n - 1u64) {
+        let (rank, _) = lookup_pair(t, sess.work_ids[i], sess.work_ids[i + 1u64])
+        if rank != NO_TOKEN {
+            heap_push(mut sess.heap_rank, mut sess.heap_pos, rank, i.to_u32())
+        }
+    }
+    while !sess.heap_rank.is_empty() {
+        let (rank, pos_u) = heap_pop(mut sess.heap_rank, mut sess.heap_pos)
+        let pos = pos_u.to_u64()
+        if !sess.work_alive[pos] { continue }
+        let nxt_i = sess.work_next[pos]
+        if nxt_i < 0i32 { continue }
+        let nxt = nxt_i.to_u64()
+        if !sess.work_alive[nxt] { continue }
+        let (cur_rank, merged) = lookup_pair(t, sess.work_ids[pos], sess.work_ids[nxt])
+        if cur_rank != rank { continue }
+
+        // Merge `pos` and `nxt` into `pos`.
+        sess.work_ids[pos] = merged
+        sess.work_alive[nxt] = false
+        let after_i = sess.work_next[nxt]
+        sess.work_next[pos] = after_i
+        if after_i >= 0i32 { sess.work_prev[after_i.to_u64()] = pos.to_i32() }
+
+        let before_i = sess.work_prev[pos]
+        if before_i >= 0i32 {
+            let before = before_i.to_u64()
+            let (pr, _) = lookup_pair(t, sess.work_ids[before], sess.work_ids[pos])
+            if pr != NO_TOKEN { heap_push(mut sess.heap_rank, mut sess.heap_pos, pr, before.to_u32()) }
+        }
+        if after_i >= 0i32 {
+            let after = after_i.to_u64()
+            let (nr, _) = lookup_pair(t, sess.work_ids[pos], sess.work_ids[after])
+            if nr != NO_TOKEN { heap_push(mut sess.heap_rank, mut sess.heap_pos, nr, pos.to_u32()) }
+        }
+    }
+    let cur = 0i32
+    while cur >= 0i32 {
+        let idx = cur.to_u64()
+        if sess.work_alive[idx] { out.push(sess.work_ids[idx]) }
+        cur = sess.work_next[idx]
+    }
+}
+
+priv fn encode_piece_bpe(t: Tokenizer, piece_bytes: [u8], mut sess: Session, mut out: Vec<u32>) {
+    if piece_bytes.is_empty() { return }
+    let piece_str = match try std.bytes.to_str(piece_bytes.to_vec()) {
+        .Ok(s) => move s
+        .Err(_) => return
+    }
+    if sess.cache.lookup(piece_str) is .Some(cached) {
+        for id in cached { out.push(id) }
+        return
+    }
+    let start_out = out.len()
+    if t.ignore_merges {
+        if t.vocab_map.lookup(piece_str) is .Some(id) {
+            out.push(id)
+            if piece_bytes.len() <= 128u64 {
+                if sess.cache.len() >= MAX_SESSION_CACHE { sess.cache = Map.new() }
+                sess.cache.insert(move piece_str, [id])
+            }
+            return
+        }
+    }
+
+    // Split piece into initial UTF-8 character symbols.
+    sess.work_ids.clear()
+    let pos = 0u64
+    let n = piece_bytes.len()
+    let prev_unk = false
+    while pos < n {
+        let (_, step) = decode_utf8(piece_bytes, pos)
+        let ch_ok = try std.bytes.to_str(piece_bytes[pos..(pos + step)].to_vec())
+        let matched = false
+        if ch_ok is .Ok(ch_s) {
+            if t.vocab_map.lookup(ch_s) is .Some(id) {
+                sess.work_ids.push(id)
+                prev_unk = false
+                matched = true
+            }
+        }
+        if !matched {
+            if t.byte_fallback {
+                for k in 0u64..step {
+                    let b_id = t.byte_fallback_ids[piece_bytes[pos + k].to_u64()]
+                    if b_id != NO_TOKEN {
+                        sess.work_ids.push(b_id)
+                        prev_unk = false
+                    } else if t.unk_id is .Some(u) {
+                        if !t.fuse_unk || !prev_unk { sess.work_ids.push(u) }
+                        prev_unk = true
+                    }
+                }
+            } else if t.unk_id is .Some(u) {
+                if !t.fuse_unk || !prev_unk { sess.work_ids.push(u) }
+                prev_unk = true
+            }
+        }
+        pos += step
+    }
+
+    let count = sess.work_ids.len()
+    if count == 1u64 {
+        out.push(sess.work_ids[0u64])
+    } else if count > 1u64 && count <= 64u64 {
+        let tmp = sess.work_ids.clone()
+        bpe_merge_short(t, mut tmp, mut out)
+    } else if count > 64u64 {
+        bpe_merge_long(t, mut sess, mut out)
+    }
+
+    if piece_bytes.len() <= 128u64 && out.len() > start_out {
+        if sess.cache.len() >= MAX_SESSION_CACHE { sess.cache = Map.new() }
+        sess.cache.insert(move piece_str, out.slice(start_out, out.len()))
+    }
+}
+
+priv fn encode_piece_wordlevel(t: Tokenizer, piece_bytes: [u8], mut out: Vec<u32>) {
+    if piece_bytes.is_empty() { return }
+    let s_res = try std.bytes.to_str(piece_bytes.to_vec())
+    if s_res is .Ok(s) {
+        if t.vocab_map.lookup(s) is .Some(id) {
+            out.push(id)
+            return
+        }
+    }
+    if t.unk_id is .Some(u) { out.push(u) }
+}
+
+priv fn encode_plain_segment(t: Tokenizer, raw: [u8], is_start: bool, mut sess: Session, mut out: Vec<u32>) {
+    if raw.is_empty() { return }
+    let normalized = apply_normalizer(t.normalizer, raw)
+    let pieces = pretokenize(t.pre_tokenizers, normalized, is_start)
+    for p in pieces {
+        match t.kind {
+            .Bpe => encode_piece_bpe(t, p, mut sess, mut out)
+            .WordLevel => encode_piece_wordlevel(t, p, mut out)
+        }
+    }
+}
+
+priv fn check_single_word_boundary(data: [u8], start: u64, end: u64) -> bool {
+    if start > 0u64 {
+        let p = start - 1u64
+        while p > 0u64 && (data[p] & 192u8) == 128u8 { p -= 1u64 }
+        let (cp, _) = decode_utf8(data, p)
+        if is_word_char(cp) { return false }
+    }
+    if end < data.len() {
+        let (cp, _) = decode_utf8(data, end)
+        if is_word_char(cp) { return false }
+    }
+    true
+}
+
+priv fn find_next_added(t: Tokenizer, data: [u8], from: u64, allow_special: bool) -> Option<(u64, u64, u32, bool, bool)> {
+    let n = data.len()
+    let pos = from
+    while pos < n {
+        for at in t.added_tokens {
+            if at.special && !allow_special { continue }
+            let alen = at.bytes.len()
+            if alen == 0u64 || pos + alen > n { continue }
+            if data[pos] != at.bytes[0u64] { continue }
+            let matched = for k in 1u64..alen {
+                if data[pos + k] != at.bytes[k] { break false }
+            } else {
+                true
+            }
+            if !matched { continue }
+            if at.single_word && !check_single_word_boundary(data, pos, pos + alen) { continue }
+            return .Some((pos, pos + alen, at.id, at.lstrip, at.rstrip))
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+/// Encode `text` into `out` reusing per-worker `sess`.
+pub fn Tokenizer.encode_with_session_into(t: Tokenizer, text: str, opts: EncodeOptions, mut sess: Session, mut out: Vec<u32>) {
+    if opts.add_bos {
+        if t.bos_id is .Some(b) { out.push(b) }
+    } else if opts.apply_post_processor {
+        for id in t.post_prefix { out.push(id) }
+    }
+
+    let raw = std.bytes.of_str(text)
+    let use_added = (opts.allow_special && t.has_special_added) || t.has_regular_added
+    if !use_added {
+        encode_plain_segment(t, raw, true, mut sess, mut out)
+    } else {
+        let pos = 0u64
+        let n = raw.len()
+        while pos < n {
+            let .Some((m_start, m_end, tok_id, lstrip, rstrip)) = find_next_added(t, raw, pos, opts.allow_special) else {
+                encode_plain_segment(t, raw[pos..n], pos == 0u64, mut sess, mut out)
+                break
+            }
+            let seg_end = m_start
+            if lstrip {
+                while seg_end > pos {
+                    let prev = seg_end - 1u64
+                    while prev > pos && (raw[prev] & 192u8) == 128u8 { prev -= 1u64 }
+                    let (cp, _) = decode_utf8(raw, prev)
+                    if !is_whitespace(cp) { break }
+                    seg_end = prev
+                }
+            }
+            if seg_end > pos {
+                encode_plain_segment(t, raw[pos..seg_end], pos == 0u64, mut sess, mut out)
+            }
+            out.push(tok_id)
+            let next_pos = m_end
+            if rstrip {
+                while next_pos < n {
+                    let (cp, st) = decode_utf8(raw, next_pos)
+                    if !is_whitespace(cp) { break }
+                    next_pos += st
+                }
+            }
+            pos = next_pos
+        }
+    }
+
+    if opts.add_eos {
+        if t.eos_id is .Some(e) { out.push(e) }
+    } else if opts.apply_post_processor {
+        for id in t.post_suffix { out.push(id) }
+    }
+}
+
+/// Encode `text` into a fresh `Vec<u32>` reusing per-worker `sess`.
+pub fn Tokenizer.encode_with_session(t: Tokenizer, text: str, opts: EncodeOptions, mut sess: Session) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len() / 3u64 + 8u64)
+    t.encode_with_session_into(text, opts, mut sess, mut out)
+    out
+}
+
+/// Convenience one-shot encode without retaining a `Session`.
+pub fn Tokenizer.encode(t: Tokenizer, text: str, opts: EncodeOptions) -> Vec<u32> {
+    let sess = Session.new()
+    t.encode_with_session(text, opts, mut sess)
+}
+
+priv fn is_special_id(t: Tokenizer, id: u32) -> bool {
+    for at in t.added_tokens {
+        if at.id == id && at.special { return true }
+    }
+    false
+}
+
+/// Decode token IDs back to raw bytes using the configured decoder pipeline.
+pub fn Tokenizer.decode_bytes(t: Tokenizer, ids: [u32], skip_special: bool) -> Vec<u8> {
+    let has_byte_level = false
+    let has_byte_fallback = false
+    for step in t.decoder {
+        match step {
+            .ByteLevel => { has_byte_level = true }
+            .ByteFallback => { has_byte_fallback = true }
+            _ => {}
+        }
+    }
+
+    let join_spaces = t.decoder.is_empty()
+    let out = Vec.with_capacity<u8>(ids.len() * 4u64)
+    let first = true
+    for id in ids {
+        let special = is_special_id(t, id)
+        if skip_special && special { continue }
+        let idx = id.to_u64()
+        if idx >= t.id_to_piece.len() { continue }
+        let piece = t.id_to_piece[idx]
+        if piece.is_empty() { continue }
+        if join_spaces && !first { out.push(32u8) }
+
+        if special {
+            for b in std.bytes.of_str(piece) { out.push(b) }
+            first = false
+            continue
+        }
+
+        if has_byte_fallback {
+            if parse_byte_fallback_hex(piece) is .Some(raw_b) {
+                out.push(raw_b)
+                first = false
+                continue
+            }
+        }
+
+        let cur = std.bytes.of_str(piece)
+        if has_byte_level {
+            cur = bytelevel_decode_bytes(cur)
+        } else {
+            for step in t.decoder {
+                match step {
+                    .Metaspace { replacement, prepend_scheme } => {
+                        cur = replace_bytes(cur, std.bytes.of_str(replacement), [32u8])
+                        let strip_lead = match prepend_scheme {
+                            .Always => first
+                            .First => first
+                            .Never => false
+                        }
+                        if strip_lead && !cur.is_empty() && cur[0u64] == 32u8 {
+                            cur = cur[1u64..cur.len()].to_vec()
+                        }
+                    }
+                    .Replace { pattern, replacement } => {
+                        cur = replace_bytes(cur, std.bytes.of_str(pattern), std.bytes.of_str(replacement))
+                    }
+                    .Strip { content, start, stop } => {
+                        let lo = 0u64
+                        let hi = cur.len()
+                        let removed = 0u64
+                        while lo < hi && removed < start && cur[lo] == content {
+                            lo += 1u64
+                            removed += 1u64
+                        }
+                        let removed_end = 0u64
+                        while hi > lo && removed_end < stop && cur[hi - 1u64] == content {
+                            hi -= 1u64
+                            removed_end += 1u64
+                        }
+                        cur = cur[lo..hi].to_vec()
+                    }
+                    .ByteLevel | .ByteFallback | .Fuse => {}
+                }
+            }
+        }
+        for b in cur { out.push(b) }
+        first = false
+    }
+    out
+}
+
+/// Decode token IDs into a valid UTF-8 string (replacing invalid trailing bytes with U+FFFD).
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let raw = t.decode_bytes(ids, skip_special)
+    let direct = try std.bytes.to_str(raw.clone())
+    if direct is .Ok(s) { return move s }
+    // Lossy UTF-8 sanitize for incomplete multi-byte sequences during generation.
+    let clean = Vec.with_capacity<u8>(raw.len())
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let b0 = raw[pos]
+        if b0 < 128u8 {
+            clean.push(b0)
+            pos += 1u64
+        } else if b0 >= 194u8 && b0 < 224u8 && pos + 1u64 < n && (raw[pos + 1u64] & 192u8) == 128u8 {
+            clean.push(b0)
+            clean.push(raw[pos + 1u64])
+            pos += 2u64
+        } else if b0 >= 224u8 && b0 < 240u8 && pos + 2u64 < n && (raw[pos + 1u64] & 192u8) == 128u8 && (raw[pos + 2u64] & 192u8) == 128u8 {
+            clean.push(b0)
+            clean.push(raw[pos + 1u64])
+            clean.push(raw[pos + 2u64])
+            pos += 3u64
+        } else if b0 >= 240u8 && b0 < 245u8 && pos + 3u64 < n && (raw[pos + 1u64] & 192u8) == 128u8 && (raw[pos + 2u64] & 192u8) == 128u8 && (raw[pos + 3u64] & 192u8) == 128u8 {
+            clean.push(b0)
+            clean.push(raw[pos + 1u64])
+            clean.push(raw[pos + 2u64])
+            clean.push(raw[pos + 3u64])
+            pos += 4u64
+        } else {
+            // U+FFFD replacement character (EF BF BD)
+            clean.push(239u8)
+            clean.push(191u8)
+            clean.push(189u8)
+            pos += 1u64
+        }
+    }
+    let out = try std.bytes.to_str(clean)
+    match out {
+        .Ok(s) => move s
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}

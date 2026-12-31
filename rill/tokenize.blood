@@ -1,0 +1,41 @@
+namespace rill
+
+@derive(std.Json)
+priv struct TokenizeOutput {
+    vocab_size: u64
+    bos_id: Option<u32>
+    eos_id: Option<u32>
+    ids: Vec<u32>
+    decoded: str
+}
+
+/// CLI entrypoint for `./rill/run tokenize TOKENIZER_PATH TEXT [--hf-default] [--skip-special]`.
+priv fn run_tokenize(args: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, tokenizer.LoadError, erythro.PjrtError } {
+    if args.len() < 3u64 {
+        fail erythro.PjrtError.InvalidTrial
+    }
+    let tok_path = args[1u64]
+    let text = args[2u64]
+    let hf_default = false
+    let skip_special = false
+    for i in 3u64..args.len() {
+        if args[i] == "--hf-default" {
+            hf_default = true
+        } else if args[i] == "--skip-special" {
+            skip_special = true
+        } else {
+            fail erythro.PjrtError.InvalidTrial
+        }
+    }
+    let tok = tokenizer.Tokenizer.from_file(tok_path)?
+    let opts = if hf_default { tokenizer.EncodeOptions.hf_default() } else { tokenizer.EncodeOptions.pretrain() }
+    let ids = tok.encode(text, opts)
+    let decoded = tok.decode(ids, skip_special)
+    std.json.encode(TokenizeOutput {
+        vocab_size: tok.vocab_size(),
+        bos_id: tok.bos_id(),
+        eos_id: tok.eos_id(),
+        ids,
+        decoded,
+    })
+}
