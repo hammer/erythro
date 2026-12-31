@@ -1,0 +1,22 @@
+namespace erythro
+
+/// Differentiate the FP32 state pass over Grug's prepared KDA chunks.
+/// The last row accumulates the contraction of readouts with a supplied seed.
+/// Differentiating that row with respect to the seed returns every readout.
+pub fn kda_state(groups: u64, chunks: u64, size: u64, keys: u64, values: u64) -> Recurrence needs { Trace } {
+    let carry = input("state", [groups, keys + 1, values], .F32)
+    let s = carry.slice(1, 0, keys, 1)
+    let score = carry.slice(1, keys, keys + 1, 1)
+    let q = input("q_inflate", [groups, size, keys], .F32)
+    let k = input("k_cumdecay", q.shape(), .F32)
+    let v = input("v_pseudo", [groups, size, values], .F32)
+    let attn = input("attn", [groups, size, size], .F32)
+    let kw = input("kw", q.shape(), .F32)
+    let decay = input("decay", [groups, keys], .F32)
+    let seed = input("readout_seed", v.shape(), .F32)
+    let delta = v.sub(k.dot(s))
+    let out = q.dot(s).add(attn.dot(delta))
+    let next = decay.expand(s.shape(), [0, 1]).mul(s).add(kw.t().dot(delta))
+    let weighted = out.mul(seed).sum(1).reshape(score.shape())
+    recurrence(carry, next.concat(score.add(weighted), 1)).scan(chunks)
+}

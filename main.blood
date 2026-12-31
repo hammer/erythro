@@ -37,6 +37,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
     provide { Trace.Local } {
         let artifact = if name == "scan" {
             Llama {}.update().scan(26).lower()
+        } else if name == "kda-state" {
+            kda_state(2, 3, 32, 8, 4).lower()
         } else if name is "recurrence" | "mesh-recurrence" {
             recurrence_probe(name == "mesh-recurrence")
         } else if name is "weight-scan" | "mesh-weight-scan" {
