@@ -81,8 +81,12 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
 
 /// Tiny banks cost less to gather than to sort. Bound the size of each
 /// expanded projection independent of model width, routing skew and top-k.
+priv fn gather_experts(assignments: u64, hidden: u64, width: u64) -> bool {
+    assignments * hidden * width < 1048576
+}
+
 priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
-    if volume(selected.shape()) * gate.shape()[1] * gate.shape()[2] < 1048576 {
+    if gather_experts(volume(selected.shape()), gate.shape()[1], gate.shape()[2]) {
         return gathered_swiglu(x, selected, scale, gate, up, down)
     }
     tiled_swiglu(x, selected, scale, gate, up, down)

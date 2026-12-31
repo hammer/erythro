@@ -67,3 +67,30 @@ test "finite checks add one scalar after the normal outputs and leave ordinary g
     r.training.scan_layers = true
     assert r.validation_error() is .Some(_)
 }
+
+test "explanation reports partitioned batches and replicated donated optimizer state" {
+    let r = std.json.decode<Recipe>(r#"{"training":{"model":{"batch":16},"donate":true,"axes":[{"name":"data","size":8}],"microbatches":2}}"#)?
+    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let inputs = describe_ports(a.inputs, a.mesh, r.training.donate)
+    let seen = 0u64
+    for input in inputs {
+        if input.name == "tokens" {
+            assert input.owner == "batch" && !input.donated
+            assert input.shape == [2, 8, 8] && input.local_shape == [2, 1, 8]
+            seen += 1
+        }
+        if input.name == "mu/model.embed_tokens.weight" {
+            assert input.owner == "optimizer" && input.donated
+            assert input.local_shape == [32, 16] && input.local_shape == input.shape
+            seen += 1
+        }
+    }
+    assert seen == 2
+}
+
+test "active expert branch changes at the microbatch assignment threshold" {
+    let r = std.json.decode<Recipe>(r#"{"training":{"model":{"batch":16,"length":64,"hidden":16,"width":32,"variants":{"moe_experts":8,"moe_top_k":2}}}}"#)?
+    assert branches(r).lookup("experts") == .Some("erythro.tiled_swiglu")
+    r.training.microbatches = 2
+    assert branches(r).lookup("experts") == .Some("erythro.gathered_swiglu")
+}

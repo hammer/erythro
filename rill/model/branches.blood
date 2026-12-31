@@ -1,0 +1,42 @@
+namespace erythro
+
+/// Key model decisions for a validated training graph. Keep symbols resolvable
+/// by the Blood language server so callers need no hardcoded source locations.
+pub fn Training.branches(c: Training) -> Map<str, str> {
+    let m = c.model
+    let v = m.variants
+    let active: Map<str, str> = Map.new()
+    let ds = m.deepseek is .Some(_)
+    active.insert("decoder", if ds { "deepseek_block" } else { "block" })
+    active.insert("embedding", if c.linked_embedding { "Tensor.custom_vjp" } else { "Tensor.rows_accumulating" })
+    if c.linked_attention {
+        active.insert("attention", "packed_attention")
+    } else if c.cudnn_attention {
+        active.insert("attention", "fmha")
+    } else {
+        active.insert("attention", if ds { "latent_attention" } else { "attention" })
+        active.insert("mask", "causal_mask")
+    }
+    if v.moe_experts == 0 || v.moe_dense_layers > 0 || v.moe_shared_hidden > 0 {
+        active.insert("dense", "dense_swiglu")
+    }
+    if v.moe_experts > 0 {
+        active.insert("router", if ds { "deepseek_routes" } else { "decoder_routes" })
+        let rows = m.batch / c.microbatches * m.length * v.moe_top_k
+        active.insert("experts", if gather_experts(rows, m.hidden, m.width) { "gathered_swiglu" } else { "tiled_swiglu" })
+        if c.balance > 0.0 {
+            active.insert("balance", if ds { "sequence_balance" } else { "balance_objective" })
+        }
+    }
+    if c.linked_loss {
+        active.insert("loss", "forward_pass")
+    } else {
+        active.insert("labels", if ds { "forward_pass" } else { "next_position" })
+        active.insert("loss", "cross_entropy")
+    }
+    if c.scan_layers { active.insert("scan", "differentiate_layers") }
+    if c.remat_layers { active.insert("remat", "Checkpoint.finish") }
+    if c.microbatches > 1 { active.insert("microbatches", "accumulate_batches") }
+    active.insert("optimizer", if c.optimizer.hyperball is .Some(_) { "hyperball_step" } else { "adam_state" })
+    active
+}

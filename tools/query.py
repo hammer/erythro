@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from blood_source import calls, sources
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "erythro"
 
@@ -24,13 +26,23 @@ def symbol(name, limit):
     """Return the compiler's signature and a bounded list of direct callers."""
     signature = read("blood", "show", "--json", "--sig", name)
     result = {"signature": signature["text"], "definition": f"blood show {name}"}
+    qualified = signature["name"]
     if limit:
         refs = read("blood", "show", "--json", "--callers", name)
         result["caller_count"] = refs["count"]
+        callers = refs["callers"][:limit]
+        paths, sites = calls(qualified, callers)
         result["callers"] = [
-            f"{item['name']} {item['file']}:{item['line']}"
-            for item in refs["callers"][:limit]
+            {
+                "name": item["name"],
+                "definition": paths.get(item["name"]),
+                "sites": sites.get(item["name"], []),
+            }
+            for item in callers
         ]
+    else:
+        paths = sources([qualified])
+    result["source"] = paths.get(qualified)
     return result
 
 
@@ -92,19 +104,43 @@ def graph(recipe):
     return summary
 
 
+def explain(recipe, port):
+    """Locate selected branches and optionally filter actual graph ports by name."""
+    report = read(ROOT / "rill/run", "plan", Path(recipe).resolve(), "--explain")
+    selected = report["branches"]
+    found = sources(list(dict.fromkeys(selected.values())))
+    report["branches"] = {
+        role: {"symbol": symbol, "source": found.get(symbol)}
+        for role, symbol in selected.items()
+    }
+    for key in ("inputs", "outputs"):
+        if port is None:
+            del report[key]
+        else:
+            report[key] = [row for row in report[key] if port in row["name"]]
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--symbol")
+    choice.add_argument("--recipe", help="Rill recipe to trace with --explain")
+    parser.add_argument("--port", help="filter --recipe ports by name substring")
     choice.add_argument("--config", type=json.loads, default={})
     parser.add_argument("--callers", type=int, default=0, metavar="LIMIT")
     args = parser.parse_args()
     if args.callers < 0 or (args.callers and not args.symbol):
         parser.error("use --callers with --symbol and a nonnegative limit")
+    if args.port is not None and not args.recipe:
+        parser.error("use --port with --recipe")
     try:
-        answer = (
-            symbol(args.symbol, args.callers) if args.symbol else graph(args.config)
-        )
+        if args.symbol:
+            answer = symbol(args.symbol, args.callers)
+        elif args.recipe:
+            answer = explain(args.recipe, args.port)
+        else:
+            answer = graph(args.config)
     except (ValueError, OSError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         sys.exit(1)

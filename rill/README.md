@@ -124,6 +124,19 @@ The [trace recipe](examples/trace.json) saves a checkpoint and four NumPy-compat
 
 The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. This auxiliary term leaves the decoder's sigmoid gating rule intact. Tracing requires unrolled layers, one microbatch and no rematerialization. Balance supports microbatches and requires unrolled layers without rematerialization. Use one seed for persistent artifacts.
 
+## Inspect a recipe before renting a GPU
+
+Add `--explain` after the input path. With `resolve`, Rill lists the primary functions selected for this recipe alongside its settings. With `plan`, it also traces all inputs and outputs and reports their global and per-device shapes, sharding axes, owner and input donation. Normal `resolve` still produces a replayable recipe. The explanation is a separate report.
+
+```sh
+./rill/run resolve rill/examples/deepseek-tiny.json --explain
+./rill/run plan rill/examples/mesh.json --explain
+python tools/query.py --recipe rill/examples/mesh.json --port tokens
+python tools/query.py --symbol train_seed --callers 2
+```
+
+The mesh example partitions dimension one of the microbatched tokens over eight devices. Each device receives shape `[2,1,8]` and holds a full copy of parameters and optimizer slots. The optional Python query maps branch symbols to source lines via Blood’s language server. Use a port name substring to include matching tensors. With a symbol, the query reports individual calls as file, line and one-based UTF-16 column. Caller lists are static across recipes. A missing location means the server did not resolve it. Rerun the Blood build after source edits.
+
 ## Follow an update
 
 Start with the change you want to make. The modules below are in execution order. To inspect a definition with Blood, try `blood show Training.compile` from the workspace root. Add `--callers` to find its users.

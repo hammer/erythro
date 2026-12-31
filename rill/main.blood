@@ -25,15 +25,19 @@ priv fn Job.partitions(job: Job, allow_ffi: bool) -> u64 needs { std.sys.Stdio }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, StorageError } {
     let command = std.sys.Env.arg(0) ?? ""
-    if (command is "plan" | "resolve") && std.sys.Env.arg(2) is .None {
+    let explain = std.sys.Env.arg(2) is .Some("--explain")
+    if (command is "plan" | "resolve") && (std.sys.Env.arg(2) is .None || explain) && std.sys.Env.arg(3) is .None {
         let r = std.json.decode<Recipe>(read_input(std.sys.Env.arg(1) ?? "{}")?)?
         check_recipe(r)?
         if command == "resolve" {
-            std.sys.Stdio.write_out(std.json.encode(r))?
+            let output = if explain { explain_recipe(r) } else { std.json.encode(r) }
+            std.sys.Stdio.write_out(output)?
             return
         }
         let (linked, _) = linked_update(r)?
-        std.sys.Stdio.write_out(std.json.encode(inspect(r.training, r.trial.steps, linked.graph)))?
+        let plan = inspect(r.training, r.trial.steps, linked.graph)
+        let output = if explain { explain_plan(r, plan, linked.graph) } else { std.json.encode(plan) }
+        std.sys.Stdio.write_out(output)?
         return
     }
     let dir = std.sys.Env.arg(1) ?? ""
@@ -42,7 +46,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     let gpu = command is "train-cuda" | "balance-probe-cuda" | "compare-cuda"
     let allow_ffi = !probe && std.sys.Env.arg(3) is .Some("--allow-ffi")
     if (!probe && !paired && !(command is "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (!allow_ffi && std.sys.Env.arg(3) is .Some(_)) {
-        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or run compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
+        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE [--explain]] or run train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or run compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"

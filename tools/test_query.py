@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 
-from query import graph
+from query import ROOT, graph, symbol
 
 
 class QueryTests(unittest.TestCase):
@@ -50,3 +50,24 @@ class QueryTests(unittest.TestCase):
         self.assertIn("model.variants.layer_scale", json.loads(process.stderr)["error"])
         with self.assertRaisesRegex(ValueError, "kv_heads"):
             graph(dict(model=dict(kv_heads=3)))
+
+    def test_call_sites_follow_the_resolved_method_not_the_function_header(self):
+        result = symbol("Tensor.along", 16)
+        calls = next(
+            entry
+            for entry in result["callers"]
+            if entry["name"] == "erythro.Tensor.softmax"
+        )
+        self.assertEqual(len(calls["sites"]), 2)
+        for site in calls["sites"]:
+            path, line, column = site.split(":")
+            text = (ROOT / path).read_text().splitlines()[int(line) - 1]
+            self.assertTrue(text[int(column) - 1 :].startswith("along("))
+            self.assertNotEqual(f"{path}:{line}", calls["definition"])
+
+    def test_documented_functions_report_all_repeated_call_sites(self):
+        result = symbol("train_seed", 10)
+        calls = next(
+            entry for entry in result["callers"] if entry["name"] == "rill.compare"
+        )
+        self.assertEqual(len(set(calls["sites"])), 4)
