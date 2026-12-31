@@ -45,7 +45,7 @@ priv fn inspect_client(api: RawApi, client: u64) -> PjrtProbe needs { std.Unsafe
 
 // A native process owns plugin initialization and keeps the first dlopen reference.
 // Leave the DSO loaded for process-scoped XLA worker threads.
-priv fn raw_client(path: str, logical: u64) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
+priv fn plugin_api(path: str) -> RawApi needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
     if path.is_empty() { fail PjrtError.Loader }
     let filename = std.ffi.CStr.from_str(path)?
     // RTLD_NOLOAD | RTLD_NOW. Keep the initial reference across sessions.
@@ -55,12 +55,20 @@ priv fn raw_client(path: str, logical: u64) -> (RawApi, u64) needs { std.mem.Are
         if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
         fail PjrtError.Loader
     }
-    if previous != 0 { let _ = PjrtLib.unload(lib) }
+    // Only a successfully initialized plugin should retain our first reference.
+    errdefer PjrtLib.unload(lib)
     let api = api_table(PjrtLib.get_api(symbol(lib, c"GetPjrtApi")?))?
     if previous == 0 {
         let init = RawPluginInitialize {}
         check_api_error(api, PjrtLib.api_plugin_initialize(api.api_plugin_initialize, mut init))?
+    } else {
+        let _ = PjrtLib.unload(lib)
     }
+    move api
+}
+
+priv fn raw_client(path: str, logical: u64) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
+    let api = plugin_api(path)?
     let create = RawClientCreate {}
     let option = if logical > 1 { raw_zeros(std.mem.size_of<RawNamedValue>())? } else { 0u64 }
     defer PjrtLib.free(option)
