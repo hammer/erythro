@@ -445,7 +445,8 @@ class Pair:
     initialize: Callable
 
 
-def benchmark(options, mesh, reuse: Pair | None = None):
+def dense_recipe(options, mesh):
+    """Build the matched Grug and Blood specifications for one dense candidate."""
     base = vanilla()
     peak = launch.adamw_learning_rate(
         train._compute_match_flops(model_config=base) * BATCH * STEPS
@@ -514,6 +515,12 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         config.update(
             axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
         )
+    return m, config, peak
+
+
+def benchmark(options, mesh, reuse: Pair | None = None):
+    m, config, peak = dense_recipe(options, mesh)
+    shape = config["model"]
     runtime = Runtime(backend=jax.default_backend())
     experiment = dict(
         model=shape,
