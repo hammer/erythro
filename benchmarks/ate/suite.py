@@ -12,7 +12,17 @@ import subprocess
 import time
 
 from agents import devices, invoke
-from run import ATE, EFFORT, MODEL, PITH, citations, git, unpack, write_json
+from run import (
+    ATE,
+    CITATION_PROTOCOL,
+    EFFORT,
+    MODEL,
+    PITH,
+    citations,
+    git,
+    unpack,
+    write_json,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CURRENT = "3110943ec2366365fd8d7a73f3b15ecc075b4374"
@@ -136,6 +146,7 @@ def freeze(args):
         text.format(framework="rill")
     protocol = dict(
         ate=ATE,
+        citation_protocol=CITATION_PROTOCOL,
         versions=versions,
         tasks=tasks,
         rounds=args.rounds,

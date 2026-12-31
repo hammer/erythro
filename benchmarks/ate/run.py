@@ -33,6 +33,9 @@ TASKS = {
 CITATION = re.compile(
     r"([\w./-]+\.(?:py|blood|cc|h|md|toml|sh))(?::|#L)(\d+)(?:[-–]L?(\d+))?"
 )
+FINAL_ANSWER = re.compile(r"<final_answer>\s*\S.*?</final_answer>", re.S)
+MARKDOWN_LINK = re.compile(r"\[([^\[\]\n]*)\]\(([^)\n]*)(?:\)|$)", re.MULTILINE)
+CITATION_PROTOCOL = "anchored-v2"
 METRICS = ("seconds", "calls", "mean_input", "output")
 
 
@@ -46,26 +49,108 @@ def unpack(repo, rev, target):
         contents.extractall(target, filter="data")
 
 
-def citations(answer, source):
-    """Check ranges in local files. Untagged answers and missing citations fail."""
-    references = set(CITATION.findall(answer))
-    bad = 0
-    for name, start, end in references:
+def direct_reference(source, reference):
+    """Resolve a complete, in-bounds citation without guessing file names."""
+    name, start, end = reference
+    path = Path(name)
+    candidates = [source / path]
+    if not path.is_absolute() and path.parts[0] == source.name:
+        # An agent may cite either from the checkout or from its parent.
+        candidates.append(source / path.relative_to(source.name))
+    for candidate in candidates:
+        full = candidate.resolve()
+        if full.is_relative_to(source) and full.is_file():
+            lines = len(full.read_bytes().splitlines())
+            if 1 <= int(start) <= int(end or start) <= lines:
+                return full.relative_to(source), int(start), int(end or start)
+    return None
+
+
+def covered(short, target):
+    """Require the full citation to cover the entire displayed line range."""
+    name, start, end = short
+    path, first, last = target
+    return (
+        path.as_posix().endswith("/" + name)
+        and first <= int(start) <= int(end or start) <= last
+    )
+
+
+def unresolved_references(answer, source, matches, resolved, final):
+    """Check every occurrence. Only direct references can anchor a shorthand."""
+    missing = {ref for ref, target in resolved.items() if target is None}
+    if not missing or len(final) != 1:
+        return missing
+    block = final[0]
+    anchors = {
+        resolved[m.groups()]
+        for m in matches
+        if block.start() <= m.start() < block.end() and resolved[m.groups()]
+    }
+    if not anchors:
+        return missing
+    links = list(MARKDOWN_LINK.finditer(answer))
+    paths = [
+        p.relative_to(source)
+        for p in source.rglob("*")
+        if p.is_symlink() or p.is_file()
+    ]
+    bad = set()
+    for match in matches:
+        ref = match.groups()
+        if ref not in missing or ref in bad:
+            continue
+        name = ref[0]
         path = Path(name)
-        candidates = [source / path]
-        if not path.is_absolute() and path.parts[0] == source.name:
-            # An agent may cite either from the checkout or from its parent.
-            candidates.append(source / path.relative_to(source.name))
-        for candidate in candidates:
-            full = candidate.resolve()
-            if full.is_relative_to(source) and full.is_file():
-                lines = len(full.read_bytes().splitlines())
-                if 1 <= int(start) <= int(end or start) <= lines:
-                    break
+        if (
+            not block.start() <= match.start() < block.end()
+            or path.is_absolute()
+            or ".." in path.parts
+            or name != path.as_posix()
+            or path.parts[0] == source.name
+            or path in paths
+        ):
+            # An actual file with bad line numbers can't be rescued by a suffix.
+            bad.add(ref)
+            continue
+        link = next(
+            (link for link in links if link.start() <= match.start() < link.end()), None
+        )
+        if link:
+            # A display label can be short. The destination must stand on its own.
+            dest = link.group(2)
+            if dest.startswith("file:///"):
+                dest = dest.removeprefix("file:")
+            direct = CITATION.fullmatch(dest)
+            target = resolved.get(direct.groups()) if direct else None
+            if not (
+                match.end() <= link.end(1)
+                and link.start() >= block.start()
+                and link.end() <= block.end()
+                and link.group().endswith(")")
+                and target in anchors
+                and covered(ref, target)
+            ):
+                bad.add(ref)
         else:
-            bad += 1
-    tagged = bool(re.search(r"<final_answer>\s*\S.*?</final_answer>", answer, re.S))
-    return {"tagged": tagged, "citations": len(references), "unresolved": bad}
+            # Count paths before considering line ranges, even if only one is long enough.
+            options = [p for p in paths if p.as_posix().endswith("/" + name)]
+            if len(options) != 1 or not any(
+                target[0] == options[0] and covered(ref, target) for target in anchors
+            ):
+                bad.add(ref)
+    return bad
+
+
+def citations(answer, source):
+    """Check recognized references and require a tagged final answer."""
+    source = source.resolve()
+    blocks = list(FINAL_ANSWER.finditer(answer))
+    matches = list(CITATION.finditer(answer))
+    references = {m.groups() for m in matches}
+    resolved = {ref: direct_reference(source, ref) for ref in references}
+    bad = unresolved_references(answer, source, matches, resolved, blocks)
+    return {"tagged": bool(blocks), "citations": len(resolved), "unresolved": len(bad)}
 
 
 def telemetry(lines, model=MODEL, effort=EFFORT):
@@ -309,6 +394,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     manifest = dict(
         ate=ATE,
+        citation_protocol=CITATION_PROTOCOL,
         pith=PITH,
         rill=revision,
         model=MODEL,

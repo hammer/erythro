@@ -51,6 +51,17 @@ The staging executable must provision each arm’s wrappers, immutable data and 
 
 Use a dedicated host with eight initially idle H100s. The local active-time estimate adds the elapsed interval whenever a poll of nvidia-smi reports positive utilization on any GPU. Polls occur roughly once per second. This is elapsed active time across the node. It can miss very short activity and includes unrelated work on a shared host. Preserve raw device samples, CLI events, diffs and outputs. Run a short calibration before relying on the GPU clock. Report adaptations to the Python setup and parameter rules separately.
 
+## Check source citations
+
+New trials record `citation_protocol: anchored-v2` in the manifest. Start a new run directory. Preserve the original checker and scores for frozen studies. An offline replay under another protocol is a sensitivity analysis. Any answer newly eligible for review still needs independent grading.
+
+Cite the full path and a one-based line or range inside `<final_answer>`. The checker recognizes `.py`, `.blood`, `.cc`, `.h`, `.md`, `.toml` and `.sh` paths with `:12-15` or `#L12-L15` line references. The file must resolve inside the checkout. Keep one final answer block. The checker permits two ways to abbreviate a path inside that block.
+
+- A Markdown label such as `[layer.py:12](src/layer.py#L12)` can omit directories if its own link destination resolves directly to a matching path and covers the displayed range. This also works with a local `file:///` destination.
+- Plain text such as `layer.py:12` needs both a unique path suffix in the checkout and a complete citation such as `src/layer.py:10-15` in the same answer. Two matching files are ambiguous even if only one is long enough.
+
+Every occurrence must qualify. A valid link cannot authorize a separate ambiguous reference. A real path with an invalid range cannot borrow lines from a longer file. The reported totals include distinct recognized references in display labels. A separate review must verify that each line supports its claim.
+
 ## Grade and interpret
 
 Choose the review method before grading. For automated assessment, run an independent checker outside the agent workspace and collect its evidence. Supply a machine decision per finished attempt or use the paired Q&A procedure below. Running the report without evidence exposes costs and leaves decisions pending. Passing the path and line checks alone does not establish correctness.

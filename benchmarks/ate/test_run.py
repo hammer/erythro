@@ -69,6 +69,77 @@ class Metrics(unittest.TestCase):
                 dict(tagged=False, citations=3, unresolved=3),
             )
 
+    def test_displayed_filename_is_scoped_to_its_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve()
+            for owner in ("left", "right"):
+                (source / owner).mkdir()
+                (source / owner / "item.py").write_text("one\ntwo\nthree\n")
+            for destination in (
+                "left/item.py#L1-L3",
+                (source / "right/item.py").as_uri() + ":2",
+            ):
+                linked = f"[item.py:2]({destination})"
+                self.assertEqual(
+                    run.citations(f"<final_answer>{linked}</final_answer>", source)[
+                        "unresolved"
+                    ],
+                    0,
+                )
+                # The explicit link doesn't authorize a bare basename elsewhere.
+                mixed = f"<final_answer>{linked} item.py:2</final_answer>"
+                self.assertEqual(run.citations(mixed, source)["unresolved"], 1)
+
+    def test_explicit_link_must_agree_even_if_another_source_covers_the_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve()
+            (source / "pkg").mkdir()
+            for name in ("item.py", "other.py"):
+                (source / "pkg" / name).write_text("one\ntwo\nthree\n")
+            for target in (
+                "pkg/other.py:2",
+                "pkg/item.py:1",
+                "pkg/item.py",
+                "item.py:2",
+                "https://example.org/item.py:2",
+                "pkg/other.py:2 'unrelated'",
+                "../outside.py:2",
+            ):
+                with self.subTest(target=target):
+                    answer = f"<final_answer>pkg/item.py:1-3 [item.py:2]({target})</final_answer>"
+                    self.assertGreater(run.citations(answer, source)["unresolved"], 0)
+
+    def test_plain_shortcuts_need_an_explicit_anchor_and_a_unique_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve()
+            (source / "pkg" / "lib").mkdir(parents=True)
+            (source / "pkg/lib/item.py").write_text("one\ntwo\nthree\n")
+            anchor = "pkg/lib/item.py:1-3"
+            body = f"<final_answer>item.py:2 {anchor} lib/item.py:2-3</final_answer>"
+            self.assertEqual(run.citations(body, source)["unresolved"], 0)
+            for answer in (
+                "<final_answer>item.py:2</final_answer>",
+                "<final_answer>item.py:2-3 pkg/lib/item.py:1-2</final_answer>",
+                f"{anchor} <final_answer>item.py:2</final_answer>",
+                f"<final_answer>./item.py:2 {anchor}</final_answer>",
+                f"<final_answer>../item.py:2 {anchor}</final_answer>",
+                f"<final_answer>item.py:2-1 {anchor}</final_answer>",
+                f"<final_answer>item.py:0 {anchor}</final_answer>",
+                f"<final_answer>missing.py:1 {anchor}</final_answer>",
+                f"<final_answer>item.py:3</final_answer> <final_answer>{anchor}</final_answer>",
+                f"<final_answer>item.py:2 {anchor}</final_answer> item.py:2",
+            ):
+                with self.subTest(answer=answer):
+                    self.assertGreater(run.citations(answer, source)["unresolved"], 0)
+            # A second shorter file still makes the basename ambiguous.
+            (source / "alt").mkdir()
+            (source / "alt/item.py").write_text("one\n")
+            self.assertEqual(run.citations(body, source)["unresolved"], 1)
+            # A real root path with a bad range also cannot become a shortcut.
+            (source / "lib").mkdir()
+            (source / "lib/item.py").write_text("one\n")
+            self.assertEqual(run.citations(body, source)["unresolved"], 2)
+
     def test_interrupted_attempt_is_not_silently_retried(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
