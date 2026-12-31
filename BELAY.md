@@ -31,7 +31,29 @@ JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py
 
 The [integration check](check_belay.py) builds a temporary tokenizer, training cache and two validation splits. It compares every checkpoint array after an uninterrupted run and a restart, then checks the two implementations’ macro loss and bits per byte. The local loader needs working process communication. Logical devices only test the partitioning and arithmetic.
 
-### Set up one H100 host
+## Separate the costs of an edit
+
+Use the CPU setup above. The test commands use independent FP32 and BF16 comparisons. The full-shape probe carries abstract parameter shapes. Only the tiny tests here execute training.
+
+```sh
+export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
+.venv/bin/python check_edits.py
+.venv/bin/python check_edits.py --compute fp32 --seed 73
+.venv/bin/python frontends.py
+.venv/bin/python frontends.py --layers 6 --compile --repeats 4
+.venv/bin/python check_attention.py --length 31
+.venv/bin/python belay.py --tiny --batch 16 --microbatches 2 --compute fp32 \
+  --scan-layers --runtime-scale --edit 1.17 --steps 3 --warmup 1 --fresh --replay
+JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py --scan-layers
+OPENBLAS_NUM_THREADS=1 .venv/bin/python edit_workflow.py
+unset JAX_NUM_CPU_DEVICES JAX_PLATFORMS
+```
+
+- **Scalar tuning.** `--runtime-scale` passes the same replicated FP32 query multiplier to both executables. `--edit` restarts from the same seed with a different multiplier. The initializer and the two compiled steps are reused. A `reused` record has zero compile time. The benchmark still initializes fresh state, prepares each batch and synchronizes. Checkpoint metadata includes the scalar. [The check](check_edits.py) compares each implementation with its static version on two successive updates.
+- **Changing depth.** `--scan-layers` stacks parameters, stores layer inputs and recomputes each layer in reverse. It changes the Erythro state layout. Start a new checkpoint when toggling it. The [gradient test](test_runtime.py) compares one and three layers to unrolling. The loop can run inside gradient accumulation.
+- **Frontend and compiler.** [The probe](frontends.py) alternates order and varies the static scale at each depth. `ready_ms` ends at an in-memory module. Erythro’s measurement includes JSON decoding and an independent MLIR parse. Grug’s includes tracing and lowering. `--compile` measures direct text and MLIR bytecode through uncached XLA loads. Each total charges only the work on that path. Bytecode pays for conversion because Blood emits text. The Grug comparison uses CPU reference attention.
+- **Source changes.** [The workflow test](edit_workflow.py) copies the package to a temporary Git repository, builds a baseline and alternates two and three layers. It also edits Adam’s first decay coefficient in both sources. Each engine gets a fresh Python process with the persistent compilation cache disabled. `elapsed` includes any Blood rebuild, Python startup, imports, Grug initialization, two training steps, conversion to Grug for scoring, evaluation on a third synthetic batch and process exit. Copying the files, the initial release build and writing the edit are outside the timer. The test uses a single CPU and checks agreement on the held-out loss. Its results say little about actual language modeling quality.
+- **Linked attention.** `--link-attention` uses the selected Grug backend for both implementations. Blood emits two typed function calls. [The linker](packed.py) lowers Grug’s packed attention and vector–Jacobian product with JAX and merges them into the training module before XLA compilation. It uses local MLIR bytecode because the module is already in memory. The standard Erythro path still takes direct text. Each linked compile reports `emit` and `link` separately, both included in `lower`. The backward function can recompute forward work. [The kernel probe](check_attention.py) checks nonuniform segments, repeated vectors, causal masking and all three gradients against independent NumPy equations. Only use contiguous packed documents with distinct segment IDs within each row for FA4.## Set up one H100 host
 
 The original machine ran Ubuntu 24.04, NVIDIA driver 580.196.07, public JAX 0.11.1 CUDA 13 wheels and the pinned Marin Python source. This differs from Marin’s cluster image and custom PJRT build. The FA4 and CUTLASS versions matter for kernel initialization. The first benchmarks used [`apache-tvm-ffi` 0.1.14](https://pypi.org/project/apache-tvm-ffi/0.1.14/), which its maintainers withdrew. The clean installation below uses 0.1.16. Check FA4 initialization again if changing versions.
 
@@ -47,7 +69,17 @@ List CUDA first and keep CPU available. [The validation loader](https://github.c
 
 Use a dedicated machine. The driver uses every visible local GPU in a single process. The preallocation setting allowed the paired run to fit on 80 GB H100s. Confirm the first JSON record names eight GPUs, BF16, width 512, six layers, four query heads, two KV heads and vocabulary 16,384. One H100 with `--batch 16` is useful for debugging the per-device shape. It changes global batch size and removes the distributed collectives.
 
-## Compare the paths
+### Check the linked GPU kernel
+
+Use the pinned environment above, with `JAX_PLATFORMS=cuda,cpu` and all eight GPUs visible. Run the isolated check before the paired run. The probe prints relative L2, mean and maximum absolute errors against a separate FP32 reference. It also scans optimized HLO for tensors with two explicit sequence dimensions. A missing shape rules out that representation only. It cannot exclude flattened buffers or workspace inside a custom call.
+
+```sh
+OPENBLAS_NUM_THREADS=1 .venv/bin/python check_attention.py --backend gpu_fa4_cute --length 256
+.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 \
+  --attention gpu_fa4_cute --link-attention --scan-layers --first jax --replay
+```
+
+Use separate processes with no flags, just `--scan-layers`, just `--link-attention` and both flags, always keeping `--attention gpu_fa4_cute` on Grug. The first process starts with the original unrolled Erythro step. For warmed edits, set `--steps 8 --edit 1.125 --edit 0.875 --edit 1.25 --edit 0.75`. Swap `--first` and reverse the edit order in a second process. Add `--runtime-scale` to measure executable reuse. A linked step uses JAX to lower the two kernels as well as to provide the device runtime.## Compare the paths
 
 Run one command at a time. The first pair below tests four distinct edits per process in reverse order, swapping which implementation compiles first. Each edit starts training from the same seed. The next pair measures a whole synthetic schedule with two different JAX attention backends. Each output checkpoint needs about 0.86 GB.
 
@@ -87,6 +119,8 @@ run_belay --fresh --first jax --replay --head-backward compute --profile trace-b
 ```
 
 `--replay` copies the incoming Grug parameters and both moments at sampled indices, then executes an extra Erythro update outside timing. `relative_to_update` divides the one-step discrepancy by the norm of the actual JAX change. A zero denominator gives `null`. The optional `compute` path uses BF16 operands for the output projection backward pass in mixed precision. The default uses FP32. Use `--replay heads` to test both precisions against the exact same incoming Grug state and target update. The second replay program compiles outside the timing interval. Use separate, single-head processes for timings.
+
+`--replay attention` also duplicates the JAX input state, runs the same JAX executable again, and tests both Erythro attention paths against the first JAX result. Compare `replay_impl`, `replay_linked` and `params.relative_to_update` at the same index. Keep layer layout and head precision fixed. The extra executable, state copies and replays use memory and run outside the step timers. Use a separate run for speed measurements.
 
 `--profile` captures two additional updates per implementation on the last batch after saving the measured state. The reader shows GPU 0 stream intervals and the largest summed kernel durations. The union counts concurrent work once. Summed kernel times can overlap. Use trace names as leads and confirm bottlenecks with controlled changes.
 

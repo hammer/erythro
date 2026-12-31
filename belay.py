@@ -529,11 +529,16 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         compile_time = dict.fromkeys(order, 0.0)
     probes = {}
     if options.replay:
-        probes[options.head_backward] = blood
+        probes[options.head_backward, options.link_attention] = blood
     if options.replay == "heads":
         other = "compute" if options.head_backward == "fp32" else "fp32"
-        probes[other], _ = compile_erythro(
+        probes[other, options.link_attention], _ = compile_erythro(
             config | {"head_backward": other}, runtime, mesh, options.attention
+        )
+    if options.replay == "attention":
+        other_link = not options.link_attention
+        probes[options.head_backward, other_link], _ = compile_erythro(
+            config | {"linked_attention": other_link}, runtime, mesh, options.attention
         )
     ports = {p.name: i for i, p in enumerate(blood.inputs)}
     slots = [
@@ -560,6 +565,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 k: v.copy()
                 for k, v in unpack(tree.unflatten(arrays), options.scan_layers).items()
             }
+            if options.replay == "attention":
+                duplicate = jax.block_until_ready([x.copy() for x in arrays])
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
@@ -592,7 +599,17 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 "lr": lr,
             }
             reference = unpack(ref_state, options.scan_layers)
-            for head, probe in probes.items():
+            if options.replay == "attention":
+                repeated, second_metrics, _ = compiled(duplicate, native_batch)
+                repeated_state = unpack(tree.unflatten(repeated), options.scan_layers)
+                report(
+                    replay_index=offset + i,
+                    replay_impl="jax",
+                    replay_loss=float(second_metrics["train/loss"]),
+                    target_loss=loss_jax,
+                    **compare(reference, repeated_state, before),
+                )
+            for (head, linked), probe in probes.items():
                 replay = probe(
                     {k: v.copy() for k, v in before.items()}
                     | batch_inputs(batch, options.microbatches)
@@ -603,7 +620,9 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 )
                 report(
                     replay_index=offset + i,
+                    replay_impl="erythro",
                     replay_head=head,
+                    replay_linked=linked,
                     replay_loss=float(replay["loss"]),
                     target_loss=loss_jax,
                     **one,
@@ -707,8 +726,8 @@ def parse_args(argv=None):
         "--replay",
         nargs="?",
         const="current",
-        choices=("current", "heads"),
-        help="replay sampled JAX states with the selected head or both backward precisions",
+        choices=("current", "heads", "attention"),
+        help="replay sampled JAX states with the selected step, both head precisions or both attention paths and repeated Grug",
     )
     parser.add_argument("--head-backward", choices=["fp32", "compute"], default="fp32")
     parser.add_argument(
@@ -784,7 +803,7 @@ def parse_args(argv=None):
     if options.replay == "heads" and options.compute != "bf16":
         parser.error("both head precisions require BF16 compute")
     if (
-        options.link_attention
+        (options.link_attention or options.replay == "attention")
         and options.attention == "gpu_fa4_cute"
         and (
             options.compute != "bf16" or options.tiny or jax.default_backend() != "gpu"
