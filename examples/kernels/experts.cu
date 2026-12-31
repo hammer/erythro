@@ -10,6 +10,18 @@
 
 #include "xla/ffi/api/ffi.h"
 
+#ifdef ERYTHRO_CUTLASS
+#include "cutlass/cutlass.h"
+#include "cute/tensor.hpp"
+#include "cutlass/gemm/dispatch_policy.hpp"
+#include "cutlass/gemm/group_array_problem_shape.hpp"
+#include "cutlass/gemm/collective/collective_builder.hpp"
+#include "cutlass/epilogue/collective/collective_builder.hpp"
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "cutlass/gemm/kernel/gemm_universal.hpp"
+#include "cutlass/util/packed_stride.hpp"
+#endif
+
 namespace {
 namespace ffi = xla::ffi;
 namespace wmma = nvcuda::wmma;
@@ -323,8 +335,169 @@ void launch(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
       ids.typed_data(), static_cast<T*>(out.untyped_data()), m, e, n, d);
 }
 
+#ifdef ERYTHRO_CUTLASS
+// Optional Hopper path. One thread per expert builds device-only metadata.
+// Forward uses X W^T, dX uses dY W and dW uses dY^T X. No host code sees
+// token counts, including during the switch between these layouts.
+using Element = cutlass::bfloat16_t;
+using Dim = cute::Shape<int, int, int>;
+using Problems = cutlass::gemm::GroupProblemShape<Dim>;
+using R = cutlass::layout::RowMajor;
+using C = cutlass::layout::ColumnMajor;
+
+template<Product op>
+struct Hopper {
+  using A = std::conditional_t<op == Product::WeightGrad, C, R>;
+  using BMat = std::conditional_t<op == Product::Forward, C, R>;
+  using Arch = cutlass::arch::Sm90;
+  using Core = cutlass::arch::OpClassTensorOp;
+  using Tile = cute::Shape<cute::_128, cute::_128, cute::_64>;
+  using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
+  using Finish = typename cutlass::epilogue::collective::CollectiveBuilder<
+    Arch, Core, Tile, Cluster, cutlass::epilogue::collective::EpilogueTileAuto,
+    float, float, Element, R*, 8, Element, R*, 8,
+    cutlass::epilogue::PtrArrayTmaWarpSpecializedCooperative>::CollectiveOp;
+  using Loop = typename cutlass::gemm::collective::CollectiveBuilder<
+    Arch, Core, Element, A*, 8, Element, BMat*, 8, float, Tile, Cluster,
+    cutlass::gemm::collective::StageCountAutoCarveout<int(sizeof(typename Finish::SharedStorage))>,
+    cutlass::gemm::KernelPtrArrayTmaWarpSpecializedCooperative>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<Problems, Loop, Finish>;
+  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+  using SA = typename Kernel::InternalStrideA;
+  using SB = typename Kernel::InternalStrideB;
+  using SD = typename Kernel::InternalStrideD;
+  static constexpr int max_groups = 256;
+  struct alignas(128) Directory {
+    Dim shapes[max_groups];
+    const Element* a[max_groups];
+    const Element* b[max_groups];
+    const Element* src[max_groups];
+    Element* out[max_groups];
+    SA sa[max_groups];
+    SB sb[max_groups];
+    SD sd[max_groups];
+  };
+};
+
+template<Product op>
+__global__ void index_groups(typename Hopper<op>::Directory* table,
+                             const Element* left, const Element* right, const int32_t* ids,
+                             Element* out, int m, int e, int n, int d) {
+  int g = threadIdx.x;
+  if (g >= e) return;
+  int lo = boundary(ids, m, g);
+  int hi = boundary(ids, m, g + 1);
+  constexpr bool outer = op == Product::WeightGrad;
+  int64_t matrix = int64_t(g) * n * d;
+  // No work tiles for an empty expert, even for dW where the ragged
+  // dimension is K. The scheduler receives a positive reduction size.
+  const int M = outer ? (hi == lo ? 0 : n) : hi - lo;
+  const int N = outer ? d : n;
+  const int K = outer ? max(1, hi - lo) : d;
+  table->shapes[g] = {M, N, K};
+  table->a[g] = left + int64_t(lo) * (outer ? n : d);
+  table->b[g] = right + (outer ? int64_t(lo) * d : matrix);
+  table->out[g] = out + (outer ? matrix : int64_t(lo) * n);
+  table->src[g] = table->out[g];
+  table->sa[g] = cutlass::make_cute_packed_stride(typename Hopper<op>::SA{}, {M, K, 1});
+  table->sb[g] = cutlass::make_cute_packed_stride(typename Hopper<op>::SB{}, {N, K, 1});
+  table->sd[g] = cutlass::make_cute_packed_stride(typename Hopper<op>::SD{}, {M, N, 1});
+}
+
+// CUTLASS emits no stores for empty groups or rows owned by a peer. Clear
+// exactly those ranges. In the balanced case this avoids a full dW write.
+template<Product op>
+__global__ void clear_inactive(const typename Hopper<op>::Directory* table,
+                               const int32_t* ids, int e, int64_t wide8, int4* out) {
+  constexpr bool outer = op == Product::WeightGrad;
+  int group = blockIdx.z;
+  int row = blockIdx.y;
+  if (outer ? cute::get<0>(table->shapes[group]) != 0
+            : ids[row] >= 0 && ids[row] < e) return;
+  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < wide8)
+    out[(int64_t(group) * gridDim.y + row) * wide8 + i] = make_int4(0, 0, 0, 0);
+}
+
+// XLA's PJRT client can omit the scratch allocator for typed custom
+// calls. Keep ownership on the same CUDA stream as the matrix products.
+struct Temporary {
+  cudaStream_t stream;
+  void* ptr = nullptr;
+  cudaError_t release() {
+    if (!ptr) return cudaSuccess;
+    auto status = cudaFreeAsync(ptr, stream);
+    if (status == cudaSuccess) ptr = nullptr;
+    return status;
+  }
+  ~Temporary() { release(); }
+};
+
+template<Product op>
+ffi::Error hopper(cudaStream_t stream,
+                  Buffer a, Buffer b, Labels ids, Buffer out) {
+  using Traits = Hopper<op>;
+  using Gemm = typename Traits::Gemm;
+  constexpr bool outer = op == Product::WeightGrad;
+  int m = ids.dimensions()[0];
+  int e = outer ? out.dimensions()[0] : b.dimensions()[0];
+  int n = out.dimensions()[1];
+  int d = outer ? out.dimensions()[2] : a.dimensions()[1];
+  Temporary storage{stream};
+  auto status = cudaMallocAsync(&storage.ptr, sizeof(typename Traits::Directory), stream);
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  auto table = static_cast<typename Traits::Directory*>(storage.ptr);
+  auto dest = static_cast<Element*>(out.untyped_data());
+  index_groups<op><<<1, Traits::max_groups, 0, stream>>>(table,
+        static_cast<const Element*>(a.untyped_data()), static_cast<const Element*>(b.untyped_data()),
+        ids.typed_data(), dest, m, e, n, d);
+  status = cudaGetLastError();
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  const int wide8 = (outer ? d : n) / 8;
+  dim3 grid((wide8 + 255) / 256, outer ? n : m, outer ? e : 1);
+  clear_inactive<op><<<grid, 256, 0, stream>>>(table, ids.typed_data(), e, wide8,
+                                                reinterpret_cast<int4*>(dest));
+  status = cudaGetLastError();
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  int gpu;
+  status = cudaGetDevice(&gpu);
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  cutlass::KernelHardwareInfo info{};
+  info.device_id = gpu;
+  status = cudaDeviceGetAttribute(&info.sm_count, cudaDevAttrMultiProcessorCount, gpu);
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+
+  typename Gemm::Arguments args{
+    cutlass::gemm::GemmUniversalMode::kGrouped,
+    {e, table->shapes, nullptr},
+    {table->a, table->sa, table->b, table->sb},
+    {{1.0f, 0.0f}, table->src, table->sd, table->out, table->sd},
+    info};
+  Temporary workspace{stream};
+  status = cudaMallocAsync(&workspace.ptr, Gemm::get_workspace_size(args), stream);
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  Gemm call;
+  auto s = call.can_implement(args);
+  if (s == cutlass::Status::kSuccess) s = call.initialize(args, workspace.ptr, stream);
+  if (s == cutlass::Status::kSuccess) s = call.run(stream);
+  if (s != cutlass::Status::kSuccess) return ffi::Error::Internal(cutlassGetStatusString(s));
+  status = workspace.release();
+  if (status == cudaSuccess) status = storage.release();
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  return ffi::Error::Success();
+}
+#endif
+
 template <Product op>
 ffi::Error project(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
+#ifdef ERYTHRO_CUTLASS
+  int e = op == Product::WeightGrad ? out.dimensions()[0] : b.dimensions()[0];
+  if (a.element_type() == ffi::BF16 && e <= Hopper<op>::max_groups &&
+      ids.dimensions()[0] <= 65535 && out.dimensions()[1] <= 65535 &&
+      a.dimensions()[1] % 8 == 0 && out.dimensions()[1] % 8 == 0 &&
+      (op != Product::WeightGrad || out.dimensions()[2] % 8 == 0))
+    return hopper<op>(stream, a, b, ids, out);
+#endif
   if (a.element_type() == ffi::BF16) launch<op, B>(stream, a, b, ids, out);
   else launch<op, float>(stream, a, b, ids, out);
   const auto status = cudaGetLastError();

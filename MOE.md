@@ -80,6 +80,48 @@ CUDA_VISIBLE_DEVICES=0 ./rill/run train-cuda .pjrt .pjrt/linked.json --allow-ffi
 
 The recipe helper sets `training.linked_experts` and binds `expert_expand` for the gate and up projections, `expert_contract` for the down projection and their two `_vjp` functions. The benchmark’s `--library` option loads that library to run native code. Use trusted files only. A single-device training run still uses the built-in validation graph. Pipeline stages use the linked projections in both forward and backward passes.
 
+### Use grouped GEMM on Hopper
+
+The optional `ERYTHRO_CUTLASS` build generates expert pointers, strides and row counts on the GPU. It uses SM90a grouped GEMM for BF16 projections with both widths divisible by eight and up to 256 experts per owner. The assignment count and the second dimension of each result must both fit the 65,535-block grid limit. Other shapes and FP32 use the original kernels. Leave out the flag to keep the default build free of CUTLASS.
+
+#### Reproduce the build
+
+The following commands pin the compiler and headers used on Linux x86-64 with Python 3.12, GCC 13.3, CUDA 13.0 and H100s. The `jaxlib` wheel supplies XLA FFI headers only. Neither Python nor JAX runs inside the kernel. Use the same CUDA PJRT setup as above. Building for `sm_90a` targets Hopper. Rebuild for your hardware before moving to another architecture.
+
+```sh
+deps="$PWD/.pjrt/hopper-build"
+uv pip install --no-deps --target "$deps" \
+  nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88 nvidia-nvvm==13.0.88 \
+  nvidia-cuda-runtime==13.0.96 nvidia-cuda-cccl==13.0.85 \
+  nvidia-cutlass==4.2.0.0 jaxlib==0.11.1
+cu="$deps/nvidia/cu13"
+cutlass="$deps/cutlass_library/source"
+"$cu/bin/nvcc" -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90a -DERYTHRO_CUTLASS \
+  -I"$cutlass/include" -I"$cutlass/tools/util/include" --shared -Xcompiler=-fPIC \
+  -I"$cu/include" -I"$cu/include/cccl" -I"$deps/jaxlib/include" -L"$cu/lib" \
+  examples/kernels/experts.cu -o .pjrt/hopper.so
+```
+
+#### Check both projections and their gradients
+
+Run the random, skewed and idle-owner cases first. The second command checks exact group sizes around 32, 64, 128 and 192 rows with an empty expert on each device. The comparison checks the output and all five gradients against NumPy and requires exact zeros for every idle bank gradient.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 OPENBLAS_NUM_THREADS=1
+python benchmarks/experts/compare.py --bf16 --cuda --library .pjrt/hopper.so \
+  --expert-parallel 2 --tokens 130 --width 192 --hidden 128 --samples 2
+python benchmarks/experts/compare.py --bf16 --cuda --library .pjrt/hopper.so \
+  --expert-parallel 2 --tokens 2048 --width 192 --hidden 128 --load boundaries --samples 2
+```
+
+Use `.pjrt/hopper.so` in place of `.pjrt/experts.so` in the timing commands. For unsupported hardware, use the default build.
+
+#### Memory and CUDA Graphs
+
+The handler uses [stream-ordered CUDA allocations](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY__POOLS.html) for descriptors and CUTLASS workspace. It queues each release after the product on the same PJRT stream. This requires CUDA memory pool support and device memory outside PJRT’s allocator. Monitor total GPU memory alongside PJRT’s reported peak. Tight preallocation can leave too little room for scratch.
+
+During stream capture, `cudaMallocAsync` and `cudaFreeAsync` create graph-owned allocation and free nodes. [CUDA restricts these graphs](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__GRAPH.html) to one live instantiation and disallows cloning. The handler does not advertise command buffer compatibility. Successful ordinary execution does not establish capture or replay safety. Keep the default kernels for workloads that require graph replay until you can verify capture, repeated execution, numerical agreement and memory use with the exact driver and plugin.
+
 ### Split a bank between two owners
 
 The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
@@ -104,7 +146,7 @@ CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pj
 CUDA_VISIBLE_DEVICES=0,1 python benchmarks/experts/speed.py --cuda --library .pjrt/experts.so --tokens 4096
 ```
 
-Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage, compiler temporaries and any other allocations in the process. The CUDA handler itself does not allocate device workspace. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
+Read `median_ms` as elapsed time for the entire expert block on the device pair. The per-device useful FLOP rate counts nine matrix products, excludes padding and assumes an equal division of useful work. `resident_io_bytes` counts the arguments and returned arrays on one device. `peak_above_io_bytes` subtracts that figure from the PJRT allocator high-water mark on each device. The difference includes casts, activation storage and compiler temporaries tracked by PJRT. The default CUDA handler uses no global device workspace. The optional Hopper build uses CUDA's stream-ordered allocator for scratch, outside PJRT's memory metrics. Measure total device memory separately when comparing these builds. A lane of the output and input gradient is checked after timing. Keep using the random-input comparison for numerical validation.
 
 Use [the eager grouped-mm control](benchmarks/experts/torch_pair.py) to time the same two-device task in PyTorch. It gathers the input tokens and IDs, sorts the rows selected by the local experts and combines the assignment outputs with reduce-scatter. Both collectives are differentiated. Each sample uses the slower rank's elapsed time. CUDA timing includes the synchronization required to select a dynamic number of local rows. By default the PyTorch control exchanges BF16 slots. Add `--exchange tokens` to gather the scale factors, combine the slots locally and exchange FP32 token outputs as in Blood. The compiled graph may also fuse casts and collectives.
 

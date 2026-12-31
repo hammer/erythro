@@ -11,6 +11,8 @@ import numpy as np
 from bindings import bindings
 
 BINARY = Path(__file__).resolve().parents[2] / "erythro"
+# Reserve eight experts on each owner. The sixteenth receives the remainder.
+BOUNDARY_COUNTS = (0, 1, 31, 32, 33, 63, 64, 65, 0, 127, 128, 129, 191, 192, 193)
 
 
 def batch(q, load):
@@ -25,7 +27,21 @@ def batch(q, load):
         logits[:, : max(1, k // 2)] += 4
     if load == "starve":
         logits[:, k:] = -100
-    ids = np.argsort(-logits, axis=1)[:, :k].astype(np.int32)
+    if load == "boundaries":
+        if e < 16 + k - 1 or t < sum(BOUNDARY_COUNTS):
+            raise ValueError(
+                "boundaries requires at least k+15 experts and 1,249 tokens"
+            )
+        reserved = np.r_[0:8, e // 2 : e // 2 + 8].astype(np.int32)
+        counts = (*BOUNDARY_COUNTS, t - sum(BOUNDARY_COUNTS))
+        # Shuffle the known groups so the implementation must sort and
+        # restore them. Other slots cannot alter the reserved group sizes.
+        ranked = logits.copy()
+        ranked[:, reserved] = -np.inf
+        ids = np.argsort(-ranked, axis=1)[:, :k].astype(np.int32)
+        ids[:, -1] = rng.permutation(np.repeat(reserved, counts))
+    else:
+        ids = np.argsort(-logits, axis=1)[:, :k].astype(np.int32)
     prob = np.exp(logits)
     prob /= prob.sum(1, keepdims=True)
     return dict(
@@ -128,7 +144,9 @@ def main():
     parser.add_argument("--hidden", type=int, default=48)
     parser.add_argument("--experts", type=int, default=64)
     parser.add_argument("--k", type=int, default=6)
-    parser.add_argument("--load", choices=("normal", "skew", "starve"), action="append")
+    parser.add_argument(
+        "--load", choices=("normal", "skew", "starve", "boundaries"), action="append"
+    )
     args = parser.parse_args()
     q = {
         key: vars(args)[key]
