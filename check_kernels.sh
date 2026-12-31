@@ -48,6 +48,11 @@ grep -q '"ties":2' "$work/pair"
 bf16='{"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding_bf16.mlir"}]}'
 native "$runner" compare "$plugin" "$(pair '{}' "$bf16")" > "$work/bfloat"
 grep -q '"ties":1' "$work/bfloat"
+# The caller owns the mesh. The BF16 private helper sees global input types.
+axes='"axes":[{"name":"data","size":2}]'
+helper='{"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","stablehlo":"examples/kernels/embedding_helpers.mlir"}],'"$axes"'}'
+native "$runner" compare "$plugin" "$(pair "{$axes}" "$helper")" > "$work/helper"
+grep -q '"ties":1' "$work/helper"
 
 # Keep the path and JSON constant while changing just the implementation.
 cd "$work"

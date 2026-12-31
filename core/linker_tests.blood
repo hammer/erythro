@@ -80,3 +80,20 @@ test "kernel declarations follow the actual calls and reject a symbol used at in
         assert why.contains("conflicting signatures for @activation")
     }
 }
+
+test "helper names are private to each binding even when a caller declaration has the same name" {
+    let a = provide { Trace.Local } { partitioned_pullbacks() }
+    let helper = identity_pullback().replace("@main", "private @pull_extra_local")
+    let entry = r#"func.func @main(%x: tensor<4xf32>, %g: tensor<4xf32>) -> tensor<4xf32> {
+      %y = func.call @pull_extra_local(%x, %g) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+      return %y : tensor<4xf32>
+    }"#
+    let source = "module { $entry $helper }"
+    let other = source.replace("pull_extra_local", "pull")
+    let .Ok(graph) = link_artifact(a, [.StableHlo("pull", source), .StableHlo("pull_extra", other)]) else { assert false; return }
+    assert graph.mlir.contains("func.call @erythro.pull.pull_extra_local(")
+    assert graph.mlir.contains("func.func private @erythro.pull.pull_extra_local(")
+    assert graph.mlir.contains("func.call @erythro.pull_extra.pull(")
+    assert graph.mlir.contains("func.func private @erythro.pull_extra.pull(")
+    assert graph.mlir.contains("sdy.mesh @mesh")
+}

@@ -1,6 +1,6 @@
 namespace erythro
 
-// Parse only the interface of a self-contained textual kernel. The PJRT
+// Read signatures and symbol references in a closed textual module. The PJRT
 // compiler verifies the instructions, including any nested StableHLO regions.
 priv struct KernelReader {
     text: str
@@ -46,71 +46,103 @@ priv fn KernelReader.expect(mut r: KernelReader, want: str) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn KernelReader.tensor(mut r: KernelReader, expected: str) -> Result<(), str> {
+priv fn KernelReader.tensor(mut r: KernelReader) -> Result<str, str> {
     r.expect("tensor")?
     r.expect("<")?
-    let ty = "tensor<"
+    let ty = ""
     while true {
         let t = r.token()?
         if t == ">" { break }
         if t.is_empty() || !std.text.is_ascii_alnum(t.byte(0)) {
-            return .Err("expected a static tensor of type $expected")
+            return .Err("expected a static tensor at byte ${r.pos}")
         }
-        if ty != "tensor<" && !ty.ends_with("x") && !t.starts_with("x") { return .Err("malformed tensor type") }
+        if !ty.is_empty() && !ty.ends_with("x") && !t.starts_with("x") { return .Err("malformed tensor type") }
         ty.push(t)
     }
-    ty.push(">")
-    if ty != expected { return .Err("kernel signature differs, expected $expected, got $ty") }
-    .Ok(())
+    let parts = ty.split("x")
+    if ty.is_empty() || parts.is_empty() { return .Err("empty tensor type") }
+    for i in 0..(parts.len() - 1) {
+        let dim: Option<u64> = try std.num.parse_u64(parts[i])
+        if dim.is_none() { return .Err("invalid static dimension in $ty") }
+    }
+    .Ok("tensor<$ty>")
 }
 
-priv fn KernelReader.signature(mut r: KernelReader, inputs: Vec<str>, outputs: Vec<str>) -> Result<(), str> {
+priv fn KernelReader.signature(mut r: KernelReader, name: str) -> Result<KernelSignature, str> {
     r.expect("(")?
     let seen: Set<str> = Set.new()
-    for i in 0..inputs.len() {
-        if i != 0 { r.expect(",")? }
-        let name = r.token()?
-        if name.len() < 2 || !name.starts_with("%") { return .Err("expected an SSA name for argument $i") }
-        if !seen.insert(name.clone()) { return .Err("duplicate argument $name") }
+    let inputs: Vec<str> = []
+    let outputs: Vec<str> = []
+    let arg = r.token()?
+    while arg != ")" {
+        if arg.len() < 2 || !arg.starts_with("%") { return .Err("expected an SSA argument in @$name") }
+        if !seen.insert(arg.clone()) { return .Err("duplicate argument $arg") }
         r.expect(":")?
-        r.tensor(inputs[i])?
+        inputs.push(r.tensor()?)
+        let sep = r.token()?
+        if sep == ")" { break }
+        if sep != "," { return .Err("expected another argument in @$name") }
+        arg = r.token()?
+        if arg == ")" { return .Err("trailing comma in @$name") }
     }
-    r.expect(")")?
     r.expect("-")?
     r.expect(">")?
     let save = r.pos
-    let group = r.token()? == "("
-    if !group {
-        if outputs.len() != 1 { return .Err("expected ${outputs.len()} parenthesized results") }
+    if r.token()? == "(" {
+        while true {
+            outputs.push(r.tensor()?)
+            let sep = r.token()?
+            if sep == ")" { break }
+            if sep != "," { return .Err("expected another result in @$name") }
+        }
+    } else {
         r.pos = save
+        outputs.push(r.tensor()?)
     }
-    for i in 0..outputs.len() {
-        if i != 0 { r.expect(",")? }
-        r.tensor(outputs[i])?
-    }
-    if group { r.expect(")")? }
-    .Ok(())
+    .Ok(KernelSignature { symbol: name.clone(), inputs, outputs })
 }
 
 priv fn external_op(name: str) -> bool {
-    name is "func.func" | "func.call" | "module" | "builtin.module" || name.starts_with("sdy.") || name.ends_with(".custom_call")
+    name is "func.func" | "module" | "builtin.module" || name.starts_with("sdy.") || name.ends_with(".custom_call")
 }
 
-priv fn KernelReader.body(mut r: KernelReader) -> Result<(), str> {
+// A dot cannot occur in a user binding or an input function name. The two
+// components therefore cannot collide with each other or caller declarations.
+priv fn helper_name(symbol: str, helper: str) -> str {
+    "erythro.$symbol.$helper"
+}
+
+priv struct KernelFunction { name: str, text: str, calls: Vec<str> }
+
+// Rewrite only the symbol at a call site. In particular, never replace strings
+// inside attributes and comments or prefixes of a longer symbol.
+priv fn KernelReader.body(mut r: KernelReader, symbol: str, name: str, start: u64) -> Result<KernelFunction, str> {
+    let cursor = start
+    let text = ""
+    let calls: Vec<str> = []
     r.expect("{")?
     let close: Vec<str> = ["}"]
     while !close.is_empty() {
         let t = r.token()?
         if t.is_empty() { return .Err("unterminated kernel body") }
         if t.starts_with("\"") {
-            // A quoted operation name is followed by an operand list. Keep
-            // ordinary string attributes and source locations opaque.
             let save = r.pos
             let operation = r.token()? == "("
             r.pos = save
-            if operation && (t.contains("\\") || external_op(t[1..t.len() - 1])) {
+            let op = t[1..t.len() - 1]
+            if operation && (t.contains("\\") || external_op(op) || op == "func.call") {
                 return .Err("unsupported operation $t")
             }
+            continue
+        }
+        if t is "func.call" | "call" {
+            r.expect("@")?
+            let callee = r.token()?
+            if !valid_symbol(callee) { return .Err("invalid callee @$callee") }
+            text.push(r.text[cursor..r.pos - callee.len()])
+            text.push(helper_name(symbol, callee))
+            cursor = r.pos
+            calls.push(callee)
             continue
         }
         if t == "@" || external_op(t) {
@@ -126,10 +158,33 @@ priv fn KernelReader.body(mut r: KernelReader) -> Result<(), str> {
             _ => {}
         }
     }
+    text.push(r.text[cursor..r.pos])
+    .Ok(KernelFunction { name: name.clone(), text, calls })
+}
+
+priv fn check_calls(functions: Vec<KernelFunction>, helpers: Set<str>) -> Result<(), str> {
+    for f in functions {
+        for callee in f.calls {
+            if !helpers.contains(callee) { return .Err("@${f.name} calls undeclared private helper @$callee") }
+        }
+    }
+    // Resolve leaves first. A recursive component cannot be inlined by XLA.
+    let resolved: Set<str> = Set.new()
+    while resolved.len() < functions.len() {
+        let before = resolved.len()
+        for f in functions {
+            if resolved.contains(f.name) { continue }
+            let ready = for callee in f.calls {
+                if !resolved.contains(callee) { break false }
+            } else { true }
+            if ready { resolved.insert(f.name.clone()) }
+        }
+        if before == resolved.len() { return .Err("recursive kernel helper calls") }
+    }
     .Ok(())
 }
 
-/// Bind a single func.func to a private typed declaration, leaving the body intact.
+/// Import one entry and its private, nonrecursive helper functions.
 pub fn import_kernel(symbol: str, inputs: Vec<str>, outputs: Vec<str>, source: str) -> Result<str, str> {
     if !valid_symbol(symbol) { return .Err("invalid kernel name @$symbol") }
     let r = KernelReader { text: source.clone() }
@@ -139,17 +194,42 @@ pub fn import_kernel(symbol: str, inputs: Vec<str>, outputs: Vec<str>, source: s
         r.expect("{")?
         item = r.token()?
     }
-    if item != "func.func" { return .Err("expected one func.func definition") }
-    let at = r.token()?
-    if at is "public" | "private" { at = r.token()? }
-    if at != "@" { return .Err("expected @main or @$symbol") }
-    let entry = r.token()?
-    if entry != "main" && entry != symbol { return .Err("expected @main or @$symbol, found @$entry") }
-    let start = r.pos
-    r.signature(inputs, outputs)?
-    r.body()?
-    let end = r.pos
-    if wrapped { r.expect("}")? }
-    if !r.token()?.is_empty() { return .Err("unexpected text after kernel definition") }
-    .Ok("  func.func private @$symbol${source[start..end]}")
+    let functions: Vec<KernelFunction> = []
+    let helpers: Set<str> = Set.new()
+    let found = false
+    while item == "func.func" {
+        let at = r.token()?
+        let hidden = at == "private"
+        if at is "public" | "private" { at = r.token()? }
+        if at != "@" { return .Err("expected a function symbol") }
+        let name = r.token()?
+        if !valid_symbol(name) { return .Err("invalid function name @$name") }
+        let start = r.pos
+        let sig = r.signature(name)?
+        if name == "main" || name == symbol {
+            if found { return .Err("ambiguous entry for @$symbol") }
+            found = true
+            if sig.inputs != inputs || sig.outputs != outputs {
+                return .Err("kernel signature differs for @$symbol, got ${signature_types(sig)}")
+            }
+        } else {
+            if !wrapped || !hidden { return .Err("expected private helper @$name inside module") }
+            if !helpers.insert(name.clone()) { return .Err("duplicate kernel helper @$name") }
+        }
+        functions.push(r.body(symbol, name, start)?)
+        item = r.token()?
+    }
+    if !found { return .Err("expected @main or @$symbol") }
+    if wrapped {
+        if item != "}" { return .Err("expected end of kernel module") }
+        item = r.token()?
+    }
+    if !item.is_empty() { return .Err("unexpected text after kernel definition") }
+    check_calls(functions, helpers)?
+    let lines: Vec<str> = []
+    for f in functions {
+        let dest = if helpers.contains(f.name) { helper_name(symbol, f.name) } else { "$symbol" }
+        lines.push("  func.func private @$dest${f.text}")
+    }
+    .Ok(std.text.join(lines, "\n"))
 }

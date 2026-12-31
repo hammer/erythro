@@ -46,3 +46,46 @@ test "StableHLO kernel import isolates the caller from extra definitions and cus
         assert import_kernel("identity", t, t, "$header $body").is_err()
     }
 }
+
+test "private kernel calls allow forward references without rewriting comments or quoted symbols" {
+    let t: Vec<str> = ["tensor<f32>"]
+    let source = r#"module {
+      func.func @main(%x: tensor<f32>) -> tensor<f32> {
+        // func.call @helper_extra must stay unchanged.
+        %a = func.call @helper(%x) : (tensor<f32>) -> tensor<f32>
+        return %a : tensor<f32> loc("@helper")
+      }
+      func.func private @helper(%x: tensor<f32>) -> tensor<f32> {
+        %a = call @helper_extra(%x) : (tensor<f32>) -> tensor<f32>
+        return %a : tensor<f32>
+      }
+      func.func private @helper_extra(%x: tensor<f32>) -> tensor<f32> {
+        return %x : tensor<f32>
+      }
+    }"#
+    let .Ok(text) = import_kernel("activation", t, t, source) else { assert false; return }
+    assert text.contains("func.call @erythro.activation.helper(%x)")
+    assert text.contains("call @erythro.activation.helper_extra(%x)")
+    assert text.contains("// func.call @helper_extra must stay unchanged.")
+    assert text.contains("loc(\"@helper\")")
+}
+
+test "private helpers cannot capture caller symbols, shadow an entry or recurse" {
+    let t: Vec<str> = ["tensor<f32>"]
+    let sig = "(%x: tensor<f32>) -> tensor<f32>"
+    let entry = "func.func @main$sig { %r = func.call @inner(%x) : (tensor<f32>) -> tensor<f32> return %r : tensor<f32> }"
+    let identity = "$sig { return %x : tensor<f32> }"
+    let helper = "func.func private @inner$identity"
+    for extra in [
+        "", "func.func @inner$identity", "func.func private @outer$identity",
+        "$helper $helper", "$helper func.func private @activation$identity",
+        "$helper func.func private @main$identity",
+        entry.replace("@main", "private @inner"),
+        r#"func.func private @inner(%x: tensor<f32>) -> tensor<f32> { %r = "stablehlo.custom_call"(%x) : (tensor<f32>) -> tensor<f32> return %r : tensor<f32> }"#
+    ] {
+        assert import_kernel("activation", t, t, "module { $entry $extra }").is_err()
+    }
+    let first = entry.replace("@inner", "@outer").replace("@main", "private @inner")
+    let second = entry.replace("@main", "private @outer")
+    assert import_kernel("activation", t, t, "module { $entry $first $second }").is_err()
+}

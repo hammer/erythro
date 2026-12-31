@@ -32,7 +32,9 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 | `linked_attention` | `packed` computes attention. `packed_vjp` returns query, key and value gradients. Bind the matching `packed_window_N` and `packed_window_N_vjp` for each requested local window. |
 | `linked_loss` | `objective` returns the scalar loss and gradients for the hidden states and output projection. |
 
-Each StableHLO file defines one `func.func` named `@main` or the requested symbol, optionally inside `module { ... }`. The [importer](../../core/kernel_text.blood) checks static input and result types in order. Helper calls, external symbols, sharding directives and custom calls are unsupported. The caller owns the mesh. XLA verifies operations at compile time. With Rill’s `check_finite`, a nonfinite kernel output is reported at the call boundary. Verify each function separately to locate errors inside it.
+Each StableHLO file defines one entry named `@main` or the requested symbol. Inside `module { ... }`, add `func.func private` helpers with static tensor signatures and use `func.call` or `call` between them. [This BF16 example](embedding_helpers.mlir) calls a private scatter function that accumulates in FP32. The two-device check in `./check_kernels.sh` compares its held-out loss with the built-in gradient.
+
+The [importer](../../core/kernel_text.blood) checks the entry signature and gives each helper a binding-specific name. Use simple ASCII identifiers. Calls may refer to later definitions. Duplicate names, recursion, external references, sharding directives and custom calls fail at import. The caller owns the mesh. XLA verifies the operations and types at each call site at compile time. With Rill’s `check_finite`, a nonfinite kernel output is reported at the call boundary. Verify each function separately to locate errors inside it.
 
 ## Try a typed CPU handler
 
