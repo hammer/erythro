@@ -5,6 +5,7 @@ priv fn bits(dtype: DType) -> u64 {
         .I64 => 64
         .U32 | .I32 | .F32 => 32
         .BF16 => 16
+        .F8E4M3FN | .E8M0 | .U8 => 8
         .Bool => assert false
     }
 }

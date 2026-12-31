@@ -29,6 +29,9 @@ DTYPES = {
     "ui32": np.uint32,
     "f32": np.float32,
     "bf16": ml_dtypes.bfloat16,
+    "f8E4M3FN": ml_dtypes.float8_e4m3fn,
+    "f8E8M0FNU": ml_dtypes.float8_e8m0fnu,
+    "ui8": np.uint8,
 }
 
 

@@ -89,6 +89,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
             accumulate(mut grads, x, dx)
             accumulate(mut grads, z, dz)
         }
+        .MxProduct(_, x, w) => mx_pullback(mut grads, x, w, g)
         .Contract(x, z, a, b, backward) => {
             let left = a.free(x.rank())
             let right = b.free(z.rank())

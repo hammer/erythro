@@ -13,6 +13,9 @@ priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } 
         "indexing" => indexing_probe().vmap(2)?.vmap(3)?
         "sconv" => short_conv_probe(.F32)
         "sconv-bf16" => short_conv_probe(.BF16)
+        "mx-tiles" => mx_tiles_probe()
+        "mx-linear" => mx_linear_probe(.F32)
+        "mx-linear-bf16" => mx_linear_probe(.BF16)
         "embedding" => embedding_probe()
         "attention" => attention_probe(.F32, .F32)
         "attention-bf16" => attention_probe(.BF16, .F32)

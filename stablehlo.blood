@@ -1,7 +1,17 @@
 namespace erythro
 
 priv fn spelling(d: DType) -> str {
-    match d { .F32 => "f32", .BF16 => "bf16", .I32 => "i32", .Bool => "i1", .I64 => "i64", .U32 => "ui32" }
+    match d {
+        .F32 => "f32"
+        .BF16 => "bf16"
+        .F8E4M3FN => "f8E4M3FN"
+        .E8M0 => "f8E8M0FNU"
+        .I32 => "i32"
+        .I64 => "i64"
+        .U8 => "ui8"
+        .U32 => "ui32"
+        .Bool => "i1"
+    }
 }
 
 priv fn mlir_type(eq: Equation) -> str {
@@ -39,8 +49,8 @@ priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq
             let code = if op is .Eq { "EQ" } else if op is .Lt { "LT" } else { "LE" }
             let kind = match eq.dtype {
                 .I32 | .I64 => "SIGNED"
-                .U32 | .Bool => "UNSIGNED"
-                .F32 | .BF16 => "FLOAT"
+                .U8 | .U32 | .Bool => "UNSIGNED"
+                .F32 | .BF16 | .F8E4M3FN | .E8M0 => "FLOAT"
             }
             return "compare $code, $args, $kind : $schema"
         }
@@ -119,7 +129,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             s.push("    %v$id = stablehlo.reshape %partial$id#0 : ($result) -> $result")
             return s
         }
-        .Remat(x, _, _) | .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
+        .MxProduct(x, _, _) | .Remat(x, _, _) | .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
         .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
         .Slice(x, k, start, limit, stride) => {
             let dims = slice_text(k, start, limit, stride, p.equations[x.id].shape)
@@ -127,7 +137,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         }
         .Pad(x, k, low, high, interior) => {
             let n = eq.shape.len()
-            let init = if eq.dtype is .F32 | .BF16 { "0.0" } else { "0" }
+            let init = if eq.dtype is .F32 | .BF16 | .F8E4M3FN { "0.0" } else { "0" }
             let s = "%pad$id = stablehlo.constant dense<$init> : tensor<$elem>\n    "
             s.push("%v$id = stablehlo.pad %v${x.id}, %pad$id, low = ${pad_text(k, low, n)}, high = ${pad_text(k, high, n)}, interior = ${pad_text(k, interior, n)} : (${types[x.id]}, tensor<$elem>) -> $result")
             return s
