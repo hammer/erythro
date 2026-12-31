@@ -8,6 +8,8 @@ import subprocess
 
 import numpy as np
 
+from bindings import bindings
+
 BINARY = Path(__file__).resolve().parents[2] / "erythro"
 
 
@@ -70,8 +72,12 @@ def blood(args, q, feed):
     graph = json.loads(subprocess.check_output([BINARY, "expert-bank", json.dumps(q)]))
     request = dict(probe=q, samples=args.samples, warmup=args.warmup)
     command = "expert-bench-cuda" if args.cuda else "expert-bench"
+    options = []
+    if q["linked"]:
+        request["kernels"] = bindings(args.library)
+        options.append("--allow-ffi")
     blob = subprocess.check_output(
-        [BINARY, command, args.pjrt_dir, json.dumps(request)],
+        [BINARY, command, args.pjrt_dir, json.dumps(request), *options],
         input=b"".join(feed[p["name"]].tobytes() for p in graph["inputs"]),
     )
     stats, data = blob.split(b"\n", 1)
@@ -103,6 +109,9 @@ def check(actual, expected, counts, bf16):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pjrt-dir", default=".pjrt")
+    parser.add_argument(
+        "--library", type=Path, help="also run trusted CUDA grouped kernels"
+    )
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument(
@@ -130,11 +139,16 @@ def main():
         or args.k > args.experts
     ):
         parser.error("invalid shape or sample count")
+    if args.library and (not args.cuda or args.width % 16 or args.hidden % 16):
+        parser.error(
+            "the linked CUDA kernel requires --cuda and widths divisible by 16"
+        )
     if args.torch and args.cuda and not args.bf16:
         parser.error("CUDA torch._grouped_mm requires --bf16")
     # Finish PJRT jobs before Torch creates a CUDA context or reserves any memory.
     methods = (
         ["tile32"]
+        + (["linked"] if args.library else [])
         + (["gather"] if args.gather else [])
         + (["torch"] if args.torch else [])
     )
@@ -147,7 +161,11 @@ def main():
 
                 result, stats = run(args, feed)
             else:
-                result, stats = blood(args, q | dict(gather=method == "gather"), feed)
+                result, stats = blood(
+                    args,
+                    q | dict(gather=method == "gather", linked=method == "linked"),
+                    feed,
+                )
             errors = check(result, reference(**feed), counts, args.bf16)
             stats.update(
                 shape=q,

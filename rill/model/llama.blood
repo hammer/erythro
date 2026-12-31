@@ -30,6 +30,7 @@ priv struct Vanilla {
     cudnn: bool = false
     linked_loss: bool
     linked_embedding: bool
+    linked_experts: bool = false
     audit: bool
     trace_routes: bool = false
     balance: f32 = 0.0
@@ -178,7 +179,13 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
             }
         }
     }
-    let routed = sparse_swiglu(x, ids, scale, gate, up, down).reshape(h.shape())
+    let linked = match bank.recipe { .Vanilla(config) => config.linked_experts, .Llama => false }
+    let branch = if linked {
+        tiled_swiglu(x, ids, scale, gate, up, down, true)
+    } else {
+        sparse_swiglu(x, ids, scale, gate, up, down)
+    }
+    let routed = branch.reshape(h.shape())
     if c.variants.moe_shared_hidden == 0 { return routed }
     let shared = if deepseek { "$path.shared_experts" } else { "$path.shared" }
     routed.add(dense_swiglu(mut bank, shared, h, c.variants.moe_shared_hidden))

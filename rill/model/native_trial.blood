@@ -41,7 +41,7 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     }
     if c.runtime_scale { return .Some("native trials require fixed scaling") }
     if kernel_binding_error(c.kernels) is .Some(msg) { return .Some(msg.clone()) }
-    if c.kernels.is_empty() && (c.linked_attention || c.linked_loss || c.linked_embedding) {
+    if c.kernels.is_empty() && (c.linked_attention || c.linked_loss || c.linked_embedding || c.linked_experts) {
         return .Some("missing kernel bindings for the requested linked operations")
     }
     if c.local_partitions() > 1 {

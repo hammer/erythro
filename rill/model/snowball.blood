@@ -62,7 +62,22 @@ pub fn grouped_swiglu(rows: Tensor, sorted_ids: Tensor, gate: Tensor, up: Tensor
     mark.finish(grouped_dot(hidden, down, sorted_ids), [])
 }
 
-priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+/// Bind sorted rows to a pair of user-selected grouped projection kernels.
+/// The gate and up projections have identical signatures and share a symbol.
+pub fn linked_swiglu(rows: Tensor, ids: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+    assert gate.shape() == up.shape() && gate.shape()[0] == down.shape()[0]
+    assert gate.shape()[2] == rows.shape()[1] && down.shape()[1] == rows.shape()[1]
+    assert gate.shape()[1] == down.shape()[2] && ids.shape() == [rows.shape()[0]]
+    assert ids.dtype() == .I32 && rows.dtype() == gate.dtype() && rows.dtype() == up.dtype() && rows.dtype() == down.dtype()
+    let expand = LinkedCall { target: "expert_expand", backward: "expert_expand_vjp" }
+    let project = LinkedCall { target: "expert_contract", backward: "expert_contract_vjp" }
+    let inner: Vec<u64> = [rows.shape()[0], gate.shape()[1]]
+    let a = expand.apply([rows, gate, ids], inner, rows.dtype())
+    let b = expand.apply([rows, up, ids], inner, rows.dtype())
+    project.apply([a.silu().mul(b), down, ids], rows.shape(), rows.dtype())
+}
+
+priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor, linked: bool) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
@@ -72,7 +87,11 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     let tokens = order.div(order.fill(k.to_f32()))
     let rows = x.rows_accumulating(tokens, .F32)
-    let values = grouped_swiglu(rows, sorted, gate, up, down)
+    let values = if linked {
+        linked_swiglu(rows, sorted, gate, up, down)
+    } else {
+        grouped_swiglu(rows, sorted, gate, up, down)
+    }
     // Undo the permutation before the top-k reduction to preserve slot order.
     let unpacked = bind(.Scatter(values, order), [n * k, width], x.dtype())
     let outputs = unpacked.reshape([n, k, width]).cast(.F32)
@@ -89,7 +108,7 @@ priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, 
     if gather_experts(volume(selected.shape()), gate.shape()[1], gate.shape()[2]) {
         return gathered_swiglu(x, selected, scale, gate, up, down)
     }
-    tiled_swiglu(x, selected, scale, gate, up, down)
+    tiled_swiglu(x, selected, scale, gate, up, down, false)
 }
 
 @derive(Copy, std.Json)
@@ -102,6 +121,7 @@ pub struct ExpertProbe {
     k: u64 = 6
     bf16: bool = false
     gather: bool = false
+    linked: bool = false
 }
 
 /// Compare the same inputs, outputs and all differentiable arguments on
@@ -118,7 +138,7 @@ pub fn ExpertProbe.program(c: ExpertProbe) -> Program needs { Trace } {
     let y = if c.gather {
         gathered_swiglu(x, ids, scale, gate, up, down)
     } else {
-        tiled_swiglu(x, ids, scale, gate, up, down)
+        tiled_swiglu(x, ids, scale, gate, up, down, c.linked)
     }
     let g = vjp(y, cot, [x, scale, gate, up, down])
     freeze([y.cast(.F32).named("y"), g[0].cast(.F32).named("dx"), g[1].named("ds"),

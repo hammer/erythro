@@ -1,0 +1,205 @@
+// Sorted-row grouped GEMM and its pullback. The row labels stay on the
+// execution stream. No host read of a histogram, capacities or atomics.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+
+#include <climits>
+#include <cstdint>
+#include <type_traits>
+
+#include "xla/ffi/api/ffi.h"
+
+namespace {
+namespace ffi = xla::ffi;
+namespace wmma = nvcuda::wmma;
+using B = __nv_bfloat16;
+using Buffer = ffi::AnyBuffer;
+using Labels = ffi::BufferR1<ffi::S32>;
+using Result = ffi::Result<Buffer>;
+using Stream = ffi::PlatformStream<cudaStream_t>;
+
+constexpr int tile = 32;
+constexpr int step = 16;
+constexpr int threads = 128;
+enum class Product { Forward, InputGrad, WeightGrad };
+
+// Copy in 16-byte vectors, padding the unused part of a group with zeros
+// on BOTH operands. A short final reduction cannot borrow another group.
+template <int width, class T>
+__device__ void load(T* dst, const T* src, int stride, int rows, int cols) {
+  constexpr int v = 16 / sizeof(T);
+  constexpr int vectors_per_row = width / v;
+  const int index = threadIdx.x % (step * tile / v);
+  const int row = index / vectors_per_row, col = index % vectors_per_row * v;
+  const auto values = row < rows && col < cols
+                          ? *reinterpret_cast<const int4*>(src + row * stride + col)
+                          : make_int4(0, 0, 0, 0);
+  *reinterpret_cast<int4*>(dst + row * (width + v) + col) = values;
+}
+
+__device__ int boundary(const int32_t* labels, int m, int group) {
+  int lo = 0, hi = m;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (labels[mid] < group) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Forward: X @ W^T. Input gradient: dY @ W. Weight gradient: dY^T @ X.
+// A block owns a 32x32 output tile. If it crosses a label boundary, do
+// the next group separately. Each weight tile has a single writer even
+// when the group spans many row tiles. Empty groups write exact zeros.
+template <class T, Product op>
+__global__ void grouped(const T* left, const T* right, const int32_t* labels,
+                        T* dest, int m, int e, int n, int d) {
+  constexpr bool outer = op == Product::WeightGrad;
+  constexpr bool transpose_b = op == Product::Forward;
+  constexpr int wa = outer ? tile : step, wb = transpose_b ? step : tile;
+  constexpr int sa = wa + 16 / sizeof(T), sb = wb + 16 / sizeof(T);
+  __shared__ __align__(32) T a[(tile * step / wa) * sa];
+  __shared__ __align__(32) T b[(tile * step / wb) * sb];
+  __shared__ __align__(32) float reduced[tile][tile];
+
+  const int row = blockIdx.y * tile, col = blockIdx.x * tile;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int rows = outer ? n : m;
+  const int cols = outer ? d : n;
+  const int valid_cols = min(tile, cols - col);
+  for (int offset = 0; offset < min(tile, rows - row);) {
+    const int first = row + offset;
+    const int group = outer ? int(blockIdx.z) : labels[first];
+    if (group < 0 || group >= e) return;
+    int live = min(tile - offset, rows - first);
+    if (!outer) {
+      const auto match = __ballot_sync(0xffffffffu,
+          lane < live && labels[first + lane] == group);
+      live = __ffs(~match) ? __ffs(~match) - 1 : tile;
+    }
+    const int lo = outer ? boundary(labels, m, group) : 0;
+    const int hi = outer ? boundary(labels, m, group + 1) : d;
+    const int64_t bank = int64_t(group) * n * d;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    float sums[8] = {};
+    if constexpr (std::is_same_v<T, B>) wmma::fill_fragment(acc, 0.0f);
+    for (int k = lo; k < hi; k += step) {
+      const T* lhs = outer ? left + int64_t(k) * n + first
+                           : left + int64_t(first) * d + k;
+      const T* rhs = outer ? right + int64_t(k) * d + col
+                      : transpose_b ? right + bank + int64_t(col) * d + k
+                                    : right + bank + int64_t(k) * n + col;
+      const int depth = min(step, hi - k);
+      if (sizeof(T) == 4 || threadIdx.x < 64)
+        load<wa>(a, lhs, outer ? n : d, outer ? depth : live, outer ? live : depth);
+      if (sizeof(T) == 4 || threadIdx.x >= 64)
+        load<wb>(b, rhs, (outer || transpose_b) ? d : n,
+                 transpose_b ? valid_cols : depth, transpose_b ? depth : valid_cols);
+      __syncthreads();
+      if constexpr (std::is_same_v<T, B>) {
+        using ALayout = std::conditional_t<outer, wmma::col_major, wmma::row_major>;
+        using BLayout = std::conditional_t<transpose_b, wmma::col_major, wmma::row_major>;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, B, ALayout> af;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, B, BLayout> bf;
+        wmma::load_matrix_sync(af, a + (warp / 2) * 16 * (outer ? 1 : sa), sa);
+        wmma::load_matrix_sync(bf, b + (warp % 2) * 16 * (transpose_b ? sb : 1), sb);
+        wmma::mma_sync(acc, af, bf, acc);
+      } else {
+        // Preserve full FP32 precision for FP32 recipes.
+        #pragma unroll
+        for (int i = 0; i < step; ++i) {
+          float v = b[transpose_b ? lane * sb + i : i * sb + lane];
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int r = warp + 4 * j;
+            sums[j] = fmaf(a[outer ? i * sa + r : r * sa + i], v, sums[j]);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if constexpr (std::is_same_v<T, B>) {
+      wmma::store_matrix_sync(&reduced[(warp / 2) * 16][(warp % 2) * 16],
+                              acc, tile, wmma::mem_row_major);
+      __syncthreads();
+    }
+    for (int i = warp; i < live && lane < valid_cols; i += 4) {
+      const int64_t idx = (outer ? bank : 0) + int64_t(first + i) * cols + col + lane;
+      if constexpr (std::is_same_v<T, B>)
+        dest[idx] = __float2bfloat16(reduced[i][lane]);
+      else
+        dest[idx] = sums[i / 4];
+    }
+    __syncthreads();
+    offset += live;
+  }
+}
+
+bool same(Buffer a, Buffer b) {
+  auto x = a.dimensions(), y = b.dimensions();
+  if (a.element_type() != b.element_type() || x.size() != y.size()) return false;
+  for (size_t i = 0; i < x.size(); ++i) if (x[i] != y[i]) return false;
+  return true;
+}
+
+bool compatible(Buffer x, Buffer w, Labels labels, Buffer y) {
+  auto a = x.dimensions(), b = w.dimensions(), c = y.dimensions();
+  auto dtype = x.element_type();
+  return (dtype == ffi::F32 || dtype == ffi::BF16) &&
+         w.element_type() == dtype && y.element_type() == dtype &&
+         a.size() == 2 && b.size() == 3 && c.size() == 2 &&
+         a[0] == c[0] && a[0] == labels.dimensions()[0] &&
+         a[1] == b[2] && b[1] == c[1] && b[0] > 0 && b[0] <= 65535 &&
+         a[0] > 0 && a[0] <= 65535 * tile &&
+         b[1] > 0 && b[1] <= 65535 * tile && b[1] % step == 0 &&
+         b[2] > 0 && b[2] <= 65535 * tile && b[2] % step == 0;
+}
+
+template <Product op, class T>
+void launch(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
+  constexpr bool outer = op == Product::WeightGrad;
+  int m = ids.dimensions()[0];
+  int e = outer ? out.dimensions()[0] : b.dimensions()[0];
+  int n = out.dimensions()[1];
+  int d = outer ? out.dimensions()[2] : a.dimensions()[1];
+  dim3 grid(((outer ? d : n) + tile - 1) / tile,
+            ((outer ? n : m) + tile - 1) / tile, outer ? e : 1);
+  grouped<T, op><<<grid, threads, 0, stream>>>(
+      static_cast<const T*>(a.untyped_data()), static_cast<const T*>(b.untyped_data()),
+      ids.typed_data(), static_cast<T*>(out.untyped_data()), m, e, n, d);
+}
+
+template <Product op>
+ffi::Error project(cudaStream_t stream, Buffer a, Buffer b, Labels ids, Buffer out) {
+  if (a.element_type() == ffi::BF16) launch<op, B>(stream, a, b, ids, out);
+  else launch<op, float>(stream, a, b, ids, out);
+  const auto status = cudaGetLastError();
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  return ffi::Error::Success();
+}
+
+ffi::Error forward(cudaStream_t stream, Buffer x, Buffer w, Labels ids, Result y) {
+  if (!compatible(x, w, ids, *y)) return ffi::Error::InvalidArgument("invalid expert shapes");
+  return project<Product::Forward>(stream, x, w, ids, *y);
+}
+
+ffi::Error backward(cudaStream_t stream, Buffer x, Buffer w, Labels ids,
+                    Buffer dy, Result dx, Result dw) {
+  if (!compatible(x, w, ids, dy) || !same(x, *dx) || !same(w, *dw))
+    return ffi::Error::InvalidArgument("invalid expert gradient shapes");
+  auto status = project<Product::InputGrad>(stream, dy, w, ids, *dx);
+  if (status.failure()) return status;
+  return project<Product::WeightGrad>(stream, dy, x, ids, *dw);
+}
+}  // namespace
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    erythro_group, forward,
+    ffi::Ffi::Bind().Ctx<Stream>().Arg<Buffer>().Arg<Buffer>().Arg<Labels>()
+        .Ret<Buffer>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    erythro_group_vjp, backward,
+    ffi::Ffi::Bind().Ctx<Stream>().Arg<Buffer>().Arg<Buffer>().Arg<Labels>()
+        .Arg<Buffer>().Ret<Buffer>().Ret<Buffer>());

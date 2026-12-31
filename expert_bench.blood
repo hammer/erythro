@@ -1,11 +1,12 @@
 namespace erythro
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ExpertRequest {
     probe: ExpertProbe
     warmup: u64 = 3
     samples: u64 = 10
+    kernels: Vec<KernelBinding> = []
 }
 
 @derive(std.Json)
@@ -20,7 +21,7 @@ priv struct ExpertStats {
 // The comparison driver streams one batch in expert-bank artifact order.
 // Keep the inputs on-device. Synchronize, then release every set of
 // outputs before launching the next sample. Copy only the final result.
-priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Clock } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     let c = q.probe
     if c.tokens == 0 || c.width == 0 || c.hidden == 0 || c.k == 0 || c.k > c.experts || c.experts > 2147483647 || c.tokens > 2147483616 / c.k || q.samples == 0 {
         fail PjrtError.InvalidTrial
@@ -28,7 +29,7 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
     let trace = std.sys.Clock.now()
     let graph = provide { Trace.Local } { c.program().lower() }
     let compile = std.sys.Clock.now()
-    let program = p.prepare(graph)?
+    let program = p.prepare_linked(link_files(move graph, q.kernels)?)?
     let compile_ns = std.sys.Clock.now() - compile
     let feed: Map<str, u64> = Map.new()
     for port in program.inputs {
@@ -65,11 +66,38 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
     p.keep(Map.new())?
 }
 
+// Link the portable implementation through exactly the signatures the
+// CUDA kernels see. Check both projections and their multi-result VJPs.
+priv fn expert_modules(c: ExpertProbe, name: str, width: u64, hidden: u64) -> Vec<Kernel> needs { Trace } {
+    let x = input("x", [c.tokens * c.k, width], .F32)
+    let w = input("w", [c.experts, hidden, width], .F32)
+    let ids = input("ids", [c.tokens * c.k], .I32)
+    let y = grouped_dot(x, w, ids)
+    let forward = freeze([y.named("y")]).lower()
+    let g = vjp(y, input("cot", y.shape(), .F32), [x, w])
+    let backward = freeze([g[0].named("dx"), g[1].named("dw")]).lower()
+    [Kernel.StableHlo(name.clone(), forward.mlir), Kernel.StableHlo("${name}_vjp", backward.mlir)]
+}
+
 // The first top-k slot contributes 97 rows to one expert. Permuting the
 // second slots yields groups of 1, 31, 32, 33 and leaves one expert idle.
 priv fn check_expert_tiles(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let c = ExpertProbe { tokens: 97, width: 5, hidden: 7, k: 2, experts: 6 }
     let grouped = provide { Trace.Local } { c.program().lower() }
+    c.linked = true
+    let caller = provide { Trace.Local } { c.program().lower() }
+    let modules = provide { Trace.Local } { expert_modules(c, "expert_expand", c.width, c.hidden) }
+    for module in provide { Trace.Local } { expert_modules(c, "expert_contract", c.hidden, c.width) } {
+        modules.push(module.clone())
+    }
+    let linked = match link_artifact(caller, modules) {
+        .Ok(a) => p.prepare(a)?
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail PjrtError.InvalidTrial
+        }
+    }
+    c.linked = false
     c.gather = true
     let gathered = provide { Trace.Local } { c.program().lower() }
     let step = p.prepare(grouped)?
@@ -92,12 +120,16 @@ priv fn check_expert_tiles(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, 
         }
     }
     let actual = p.execute(step, feed)?
+    let calls = p.execute(linked, feed)?
     let reference = p.execute(oracle, feed)?
     for port in step.outputs {
         let a = p.read_f32(get_buffer(actual, port.name)?, port.shape)?
         let b = p.read_f32(get_buffer(reference, port.name)?, port.shape)?
+        let via_linker = p.read_f32(get_buffer(calls, port.name)?, port.shape)?
         for i in 0..a.len() {
             let d = a[i] - b[i]
+            let other = via_linker[i] - b[i]
+            assert other * other <= 4e-10 * (1.0 + b[i] * b[i])
             assert d * d <= 4e-10 * (1.0 + b[i] * b[i])
         }
     }

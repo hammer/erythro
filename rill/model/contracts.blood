@@ -8,6 +8,9 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
     if c.model.deepseek is .Some(d) {
         if deepseek_error(d, c) is .Some(reason) { return .Some(reason.clone()) }
     }
+    if c.linked_experts && c.model.variants.moe_experts == 0 {
+        return .Some("linked_experts requires model.variants.moe_experts")
+    }
     if c.cudnn_attention {
         if c.linked_attention { return .Some("choose one of linked_attention and cudnn_attention") }
         if c.compute != "bf16" { return .Some("cudnn_attention requires bf16") }
