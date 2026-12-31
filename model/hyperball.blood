@@ -52,7 +52,7 @@ priv fn norm_slice(x: Tensor) -> Tensor needs { Trace } {
     size.expand(x.shape(), keep)
 }
 
-priv fn safe_norm(x: Tensor) -> Tensor needs { Trace } {
+pub fn safe_norm(x: Tensor) -> Tensor needs { Trace } {
     let d = norm_slice(x)
     let eps = d.fill(1.0e-10)
     d.lt(eps).choose(eps, d)
@@ -74,9 +74,36 @@ priv fn project(w: Tensor, direction: Tensor, rate: Tensor, kind: HyperballGroup
     w.add(result.sub(w))
 }
 
+/// Quintic Newton-Schulz over the two trailing dimensions, one norm per matrix.
+pub fn orthogonalize(matrix: Tensor, eps: f32) -> Tensor needs { Trace } {
+    let n = matrix.rank()
+    assert n >= 2
+    let shape = matrix.shape()
+    let tall = shape[n - 2] > shape[n - 1]
+    let m = matrix.cast(.BF16)
+    if tall { m = m.t() }
+    let squared = m.mul(m).cast(.F32).sum_axes([n - 2, n - 1])
+    let norm = squared.cast(.BF16).sqrt().shift(eps)
+    let x = m.div(norm.expand(m.shape(), axes(n - 2)))
+    let coeffs: Vec<(f32, f32, f32)> = [
+        (4.0848, -6.8946, 2.9270),
+        (3.9505, -6.3029, 2.6377),
+        (3.7418, -5.5913, 2.3037),
+        (2.8769, -3.1427, 1.2046),
+        (2.8366, -3.0525, 1.2012),
+    ]
+    for abc in coeffs {
+        let gram = x.dot(x.t())
+        let poly = gram.scale(abc.1).add(gram.dot(gram).scale(abc.2))
+        x = x.scale(abc.0).add(poly.dot(x))
+    }
+    if tall { x = x.t() }
+    x.cast(.F32)
+}
+
 /// Erythro stores the transpose of each Grug weight. Transpose back before
 /// Newton-Schulz so even square matrices use the same Gram orientation.
-priv fn muon_direction(g: Tensor, buffer: Tensor, h: Hyperball) -> Tensor needs { Trace } {
+pub fn muon_direction(g: Tensor, buffer: Tensor, h: Hyperball) -> Tensor needs { Trace } {
     let stack = buffer.scale(h.momentum).add(g).t()
     let s = stack.shape()
     let ratio = s[s.len() - 1].to_f32() / s[s.len() - 2].to_f32()

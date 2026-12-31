@@ -19,7 +19,7 @@ Erythro traces tensor operations in Blood, differentiates the graph and lowers i
 | [Erythro core](core/) | [Array operations and gradients](docs/ARRAYS.md), graph transformations, sharding and StableHLO lowering with no FFI capability. You can [use it without Rill](docs/VALIDATION.md#use-erythro-without-the-decoder). |
 | [Erythro PJRT](pjrt/) | [PJRT C API bindings and runtime](docs/PJRT.md), device groups, executable cache and FFI handler registration. |
 | [Erythro CLI](cli/main.blood) | Commands to inspect graphs, check numerical results and probe devices. |
-| [Rill models](rill/model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives and optimizers. [Follow one update through the source](rill/README.md#follow-an-update). |
+| [Erythro models](model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives and optimizers with no FFI capability. [Follow one update through the source](rill/README.md#follow-an-update). |
 | [Rill trainer](rill/README.md) | Run planning, [paired comparisons](rill/README.md#compare-two-training-recipes), [routing traces](rill/README.md#observe-expert-routing) and [checkpoint recovery](rill/README.md#a-reproducible-edit). |
 | [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions or [typed native handlers](docs/FFI.md). |
 | [Validation tools](docs/VALIDATION.md) | Tools to [locate the first differing tensor](rill/README.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](rill/README.md#compare-two-builds-across-four-updates). |

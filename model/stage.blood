@@ -139,16 +139,3 @@ pub fn Stage.compile(s: Stage, c: Training) -> Artifact needs { Trace } {
     }
     p.partition(mesh)
 }
-
-/// Dense-only stages use no expert bindings. Forward and validation stages
-/// need only the forward handlers. Backward also needs their pullbacks.
-pub fn Stage.linked(s: Stage, c: Training) -> LinkedProgram needs { Trace, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.sys.IoError, std.Malformed } {
-    let artifact = s.compile(c)
-    let used: Vec<KernelBinding> = []
-    for signature in artifact.declarations {
-        for b in c.kernels {
-            if signature.symbol == b.symbol { used.push(b.clone()) }
-        }
-    }
-    link_files(move artifact, used)?
-}

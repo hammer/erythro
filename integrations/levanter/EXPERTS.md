@@ -1,6 +1,6 @@
 # Check the routed expert block
 
-The [expert-parallel block](experts.py) runs with just the [core CPU setup](VALIDATION.md#install-the-jax-cpu-environment). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](../../rill/model/expert_update.blood) inside the same executable.
+The [expert-parallel block](experts.py) runs with just the [core CPU setup](VALIDATION.md#install-the-jax-cpu-environment). Blood selects experts, computes normalized sigmoid weights from the unbiased logits and estimates the next routing bias with a distributed histogram. A [linked JAX function](pooled_experts.py) moves selected rows to the devices that own their experts and returns weighted outputs and derivatives. Blood differentiates the routing weights and can apply [AdamW](../../cli/expert_update.blood) inside the same executable.
 
 Use this block to study traffic, overflow, gradients and updates on a sharded expert bank. It accepts activations and output gradients. For language modeling, the [standalone MoE decoder](../../docs/MOE.md) trains a separate single-device model.
 
@@ -90,7 +90,7 @@ Use the Belay environment above with two, four or eight devices. The [comparison
 
 Both tracks route at width 512, normalize a 256-wide latent before dispatch, then expand the weighted expert output and add two shared experts. [Basic MoE](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L49) selects four of 128 experts. It inherits [width 256](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L239-L271) and uses SwiGLU. [S7](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_s7.py#L128-L145) selects eight of 384 and uses squared ReLU at width 384 in both paths.
 
-[Blood](../../rill/model/latent.blood) implements the projection, normalization, shared experts and their derivatives around the linked expert bank. The check covers Grug's `moe_and_shared_fused` sublayer, from its input to the sum before short convolution. It checks dispatch and counts exactly, then reports relative L2 and maximum absolute error for each numerical result with a 0.1% relative L2 guard. It excludes attention, optimizer updates and training throughput.
+[Blood](../../cli/latent.blood) implements the projection, normalization, shared experts and their derivatives around the linked expert bank. The check covers Grug's `moe_and_shared_fused` sublayer, from its input to the sum before short convolution. It checks dispatch and counts exactly, then reports relative L2 and maximum absolute error for each numerical result with a 0.1% relative L2 guard. It excludes attention, optimizer updates and training throughput.
 
 ## Follow a change in load across four updates
 

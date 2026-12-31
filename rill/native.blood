@@ -1,0 +1,172 @@
+namespace rill
+
+pub fn add_training_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, tokens: [i32]) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let axis = if c.axes.is_empty() { -1i64 } else if c.microbatches > 1 { 1i64 } else { 0i64 }
+    upload_batch(p, mut feed, c, tokens, c.microbatches, axis)?
+}
+
+/// Future native batches change only token IDs. Share the constant loss
+/// weights and segmentation buffers, which the update never donates.
+pub fn prefetch_native_batch(p: erythro.Pjrt, mut staged: Map<str, u64>, current: Map<str, u64>, c: erythro.Training, tokens: [i32]) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    staged.insert("weights", erythro.get_buffer(current, "weights")?)
+    if !c.cudnn_attention { staged.insert("segments", erythro.get_buffer(current, "segments")?) }
+    add_training_batch(p, mut staged, c, tokens)?
+}
+
+priv fn upload_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, tokens: [i32], micro: u64, axis: i64) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let model = c.model
+    let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
+    let token_shape = shape.clone()
+    token_shape[token_shape.len() - 1] = model.input_length()
+    feed.insert("tokens", p.put_i32_axis(token_shape, tokens, axis)?)
+    if feed.lookup("weights") is .Some(_) { return }
+    if !c.cudnn_attention {
+        let segments: Vec<i32> = Vec.filled(model.batch * model.length, 0)
+        feed.insert("segments", p.put_i32_axis(shape, segments, axis)?)
+    }
+    feed.insert("weights", p.put_f32_axis(shape, erythro.native_weights(model), axis)?)
+}
+
+pub fn checked_loss(p: erythro.Pjrt, results: Map<str, u64>) -> f32 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let value = p.read_f32(erythro.get_buffer(results, "loss")?, [])?[0]
+    if !std.f32.is_finite(value) {
+        std.sys.Stdio.eprintln("nonfinite loss")
+        fail erythro.PjrtError.InvalidTrial
+    }
+    value
+}
+
+// The score graph always names layers individually. Unstack only at the
+// validation boundary, leaving all optimizer steps resident on the device.
+priv fn evaluate_chunk(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let feed: Map<str, u64> = Map.new()
+    for port in score.inputs {
+        if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
+    }
+    if c.scan_layers {
+        for port in train.inputs {
+            if !port.name.starts_with("model.layers.") { continue }
+            let data = p.read_f32(erythro.get_buffer(state, port.name)?, port.shape)?
+            let shape = port.shape.slice(1, port.shape.len())
+            let size = erythro.volume(shape)
+            for i in 0..c.model.layers {
+                let values = data.slice(i * size, (i + 1) * size)
+                feed.insert(erythro.native_layer_key(port.name, i), p.put_f32(shape, values)?)
+            }
+        }
+    }
+    // The scorer executes one validation chunk on replica zero.
+    upload_batch(p, mut feed, c, held, 1, -1)?
+    let results = p.execute(score, feed)?
+    if !sites.is_empty() { erythro.check_numerics(p, results, sites, "validation")? }
+    let loss = checked_loss(p, results)?
+    let counts: Map<str, Vec<i32>> = Map.new()
+    for port in score.outputs {
+        if port.name.ends_with(".counts") {
+            counts.insert(port.name.clone(), p.read_i32(erythro.get_buffer(results, port.name)?, port.shape)?)
+        }
+    }
+    p.keep(state)?
+    (loss, move counts)
+}
+
+/// Aggregate equal-size rows by their count. Each microbatch contributes
+/// exactly the same number of next-token labels, including the last position.
+pub fn evaluate_native(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let sample = c.validation_batch()
+    let chunk = sample.model.batch * c.model.input_length()
+    let parts = c.model.batch / sample.model.batch
+    if held.len() != chunk * parts { fail erythro.PjrtError.InvalidFeed }
+    if parts == 1 { return evaluate_chunk(p, train, score, sites, sample, state, held)? }
+    let total = 0.0f64
+    let counts: Map<str, Vec<i32>> = Map.new()
+    for i in 0..parts {
+        let rows = held.slice(i * chunk, (i + 1) * chunk)
+        let (loss, local) = evaluate_chunk(p, train, score, sites, sample, state, rows)?
+        total += loss.to_f64()
+        for name in local.keys_view() {
+            let .Some(current) = local.lookup(name) else { fail erythro.PjrtError.InvalidFeed }
+            let previous = counts.lookup(name) ?? Vec.filled<i32>(current.len(), 0)
+            for j in 0..current.len() { previous[j] += current[j] }
+            counts.insert(name.clone(), move previous)
+        }
+    }
+    ((total / parts.to_f64()).to_f32(), move counts)
+}
+
+/// Initialize all FP32 master parameters and optimizer slots from the training ports.
+pub fn native_state(p: erythro.Pjrt, train: erythro.PjrtProgram, c: erythro.Training, seed: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let state: Map<str, u64> = Map.new()
+    for port in train.inputs {
+        if port.name is "tokens" | "segments" | "weights" { continue }
+        let layers = if c.model.deepseek is .Some(_) { c.model.layers } else { 0 }
+        let values = erythro.native_parameter(port, seed, c.scan_layers, layers)
+        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+    }
+    state
+}
+
+/// Retain exactly the returned parameters, moments and step counter after donation.
+/// Read any diagnostics before advancing. The session belongs to this training loop.
+pub fn advance_state(p: erythro.Pjrt, mut state: Map<str, u64>, result: Map<str, u64>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    advance_with_batch(p, mut state, result, Map.new())?
+}
+
+/// Drop all completed temporaries while retaining one staged batch.
+pub fn advance_with_batch(p: erythro.Pjrt, mut state: Map<str, u64>, result: Map<str, u64>, staged: Map<str, u64>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let next: Map<str, u64> = Map.new()
+    for key in state.keys_view() { next.insert(key.clone(), erythro.get_buffer(result, key)?) }
+    if staged.is_empty() {
+        p.keep(next)?
+    } else {
+        let live = next.clone()
+        for key in staged.keys_view() { live.insert(key.clone(), erythro.get_buffer(staged, key)?) }
+        p.keep(live)?
+    }
+    state = move next
+}
+
+/// Import only model weights. The optimizer and step always start at zero.
+pub fn initialize_weights(w: erythro.SafeWeights, p: erythro.Pjrt, train: erythro.PjrtProgram) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError, erythro.DataError } {
+    let state: Map<str, u64> = Map.new()
+    for port in train.inputs {
+        if port.name is "tokens" | "segments" | "weights" { continue }
+        let values = if erythro.is_parameter(port.name) { w.parameter(port)? } else { Vec.filled<f32>(erythro.volume(port.shape), 0.0) }
+        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+    }
+    state
+}
+
+priv fn write_parameters(path: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, erythro.weight_header(inputs))?
+    let bytes = Vec.with_capacity<u8>(4194304)
+    for port in inputs {
+        if !erythro.is_parameter(port.name) { continue }
+        let values = p.read_f32(erythro.get_buffer(state, port.name)?, port.shape)?
+        for x in values {
+            if !std.f32.is_finite(x) { fail erythro.PjrtError.InvalidTrial }
+            bytes.push_u32_le(x.to_bits())
+            if bytes.len() == 4194304 {
+                std.sys.Fs.write_all(fd, bytes)?
+                bytes.clear()
+            }
+        }
+    }
+    if !bytes.is_empty() { std.sys.Fs.write_all(fd, bytes)? }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Write a fresh HF model directory. The final file appears only after all
+/// parameter data have reached disk. Keep optimizer state in a Rill checkpoint.
+pub fn export_weights(dir: str, p: erythro.Pjrt, inputs: Vec<erythro.Port>, c: erythro.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, erythro.PjrtLib } fails { std.sys.IoError, erythro.PjrtError, erythro.DataError } {
+    let config = erythro.hf_config_json(c)?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let temporary = "$dir/model.safetensors.partial"
+    write_parameters(temporary, p, inputs, state)?
+    let bytes: Vec<u8> = []
+    bytes.push_str(config)
+    std.sys.Fs.write("$dir/config.json", bytes)?
+    std.sys.Fs.rename(temporary, "$dir/model.safetensors")?
+}

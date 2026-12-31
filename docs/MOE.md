@@ -1,6 +1,6 @@
 # Train a mixture of experts
 
-The [Blood decoder](../rill/model/llama.blood) can replace a dense feed-forward layer with a router and a bank of SwiGLU experts. [Build Rill](../rill/README.md#first-run) and install a CPU plugin first. Run the following from the repository root.
+The [Blood decoder](../model/llama.blood) can replace a dense feed-forward layer with a router and a bank of SwiGLU experts. [Build Rill](../rill/README.md#first-run) and install a CPU plugin first. Run the following from the repository root.
 
 ## Compare a dense and a sparse decoder
 
@@ -26,7 +26,7 @@ Inspect each pair’s `loss_delta` and update times. A negative delta favors the
 
 `model.hidden` sets the width of each expert and of any leading dense layer. Router weights have shape `[experts, width]`. Expert weights have shape `[experts, out, in]`. Scanning stacks a leading layer dimension. AdamW updates the whole bank, so a weight can change through momentum or weight decay even when no token selects that expert. With Hyperball, the router uses Adam and each expert projection keeps its own Frobenius norm.
 
-The [default router](../rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
+The [default router](../model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
 
 Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.layers.N.mlp.counts` on the forward-only `score` graph. N is the zero-based layer number including any dense prefix. Routes have shape `[batch, length, k]`. Counts include every position that executed the block, even ones with zero loss weight. They sum to `batch × length × k` per routed layer. Rill reports the final validation histograms under `runs[].expert_counts` in train mode. To inspect each training batch, [save route archives](../rill/README.md#observe-expert-routing). Inspect these histograms across batches to find unused experts.
 
@@ -38,7 +38,7 @@ Run `./erythro native-check .pjrt` after `blood build erythro.main --release -o 
 
 ## Group expert rows
 
-For small projections the decoder gathers the selected weights. Once `tokens × k × width × hidden` reaches 1,048,576 elements per projection it [groups rows by expert](../rill/model/snowball.blood) instead. Each row carries its original slot so the sum still follows top-k order. The [grouped dot](../core/grouped.blood) processes at most 32 consecutive rows from the same expert at once. The reverse pass recomputes the hidden activations and adds each tile’s weight gradients into an FP32 bank. This bounds storage for expanded activations by `tokens × k × (width + hidden)` and removes the expansion of expert weights per token.
+For small projections the decoder gathers the selected weights. Once `tokens × k × width × hidden` reaches 1,048,576 elements per projection it [groups rows by expert](../model/snowball.blood) instead. Each row carries its original slot so the sum still follows top-k order. The [grouped dot](../core/grouped.blood) processes at most 32 consecutive rows from the same expert at once. The reverse pass recomputes the hidden activations and adds each tile’s weight gradients into an FP32 bank. This bounds storage for expanded activations by `tokens × k × (width + hidden)` and removes the expansion of expert weights per token.
 
 The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./erythro expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
 
@@ -124,7 +124,7 @@ During stream capture, `cudaMallocAsync` and `cudaFreeAsync` create graph-owned 
 
 ### Split a bank between two owners
 
-The [stage mesh](../rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](../core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
+The [stage mesh](../model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of tokens, [all-gather and reduce-scatter](../core/expert_exchange.blood) exchange one FP32 row per token in each direction. Each owner expands the top-k slots locally, weights its own outputs and combines them before exchanging token rows. Keeping the permutation and its inverse lets both passes gather rows. This also avoids atomic scatter additions to BF16 buffers. An odd token count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
 
 This scheme sends the full token batch to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
 

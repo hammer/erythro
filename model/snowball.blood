@@ -28,7 +28,7 @@ priv fn normalized_gates(weights: Tensor, renorm: f32) -> Tensor needs { Trace }
     weights.mul(weights.fill(renorm).div(denom))
 }
 
-priv fn routing(x: Tensor, bias: Tensor, k: u64, renorm: f32) -> (Tensor, Tensor, Tensor) needs { Trace } {
+pub fn routing(x: Tensor, bias: Tensor, k: u64, renorm: f32) -> (Tensor, Tensor, Tensor) needs { Trace } {
     let (out, threshold, weights) = select_routes(x, bias, k)
     (out, threshold, normalized_gates(weights, renorm))
 }

@@ -43,7 +43,7 @@ test "BF16 promotion preserves bits and rejects nonfinite values in vector lanes
             let probe = bytes.clone()
             probe[2 * i] = (bad & 255).to_u8()
             probe[2 * i + 1] = (bad >> 8).to_u8()
-            assert (try decode_weights(mut values, probe, "BF16")) is .Err(PjrtError.InvalidTrial)
+            assert (try decode_weights(mut values, probe, "BF16")) is .Err(DataError.InvalidData)
         }
     }
 }

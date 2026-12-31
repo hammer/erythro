@@ -53,7 +53,7 @@
       41
     ],
     "files": [
-      "rill/model/llama.blood",
+      "model/llama.blood",
       "core/scan.blood"
     ]
   }

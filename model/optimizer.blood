@@ -32,9 +32,9 @@ priv fn Adam.rate(a: Adam, index: Tensor) -> Tensor needs { Trace } {
 }
 
 @derive(Copy)
-priv struct AdamDirection { first: Tensor, second: Tensor, update: Tensor }
+pub struct AdamDirection { first: Tensor, second: Tensor, update: Tensor }
 
-priv fn adam_direction(a: Adam, name: str, g: Tensor, bc1: Tensor, bc2: Tensor) -> AdamDirection needs { Trace } {
+pub fn adam_direction(a: Adam, name: str, g: Tensor, bc1: Tensor, bc2: Tensor) -> AdamDirection needs { Trace } {
     let shape = g.shape()
     let first = g.scale((1.0 - a.b1).to_f32()).add(input("mu/$name", shape, .F32).scale(a.b1.to_f32()))
     let second = g.mul(g).scale((1.0 - a.b2).to_f32()).add(input("nu/$name", shape, .F32).scale(a.b2.to_f32()))

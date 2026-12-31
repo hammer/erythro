@@ -60,7 +60,7 @@ Both recipes spend 24 hidden channels per token in their feed-forward branches. 
 dense='{"compute":"fp32","donate":true,"audit":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":24}}'
 moe='{"compute":"fp32","donate":true,"audit":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
 python integrations/levanter/verify.py --pjrt-plugin "$plugin" --through sweep \
-  --control "$dense" --config "$moe" --steps 24 --files rill/model/llama.blood core/trace.blood
+  --control "$dense" --config "$moe" --steps 24 --files model/llama.blood core/trace.blood
 ```
 
 The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on the chosen runtime and compares three paired seeds. Both runtimes use the same tests. To time jaxlib separately, repeat with `.venv/bin/python` and omit `--pjrt-plugin "$plugin"`. Alternate execution order, compare input hashes and report both cold-start and steady-state costs. The last JSON line gives candidate loss minus control loss. For a single model with no preceding checks, pass `--pjrt-plugin "$plugin"` directly to [standalone.py](standalone.py).

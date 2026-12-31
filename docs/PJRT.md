@@ -23,15 +23,15 @@ The runtime loads `pjrt_cpu.so` from the installation directory. Use a trusted d
 
 ```sh
 moe='{"compute":"fp32","audit":true,"donate":true,"model":{"vocab":256,"length":32,"batch":4,"hidden":8,"variants":{"moe_experts":4,"moe_top_k":2,"moe_shared_hidden":8}}}'
-trial='{"steps":24,"seeds":[31,17,37],"files":["rill/model/llama.blood","core/trace.blood"]}'
+trial='{"steps":24,"seeds":[31,17,37],"files":["model/llama.blood","core/trace.blood"]}'
 ./erythro native .pjrt "$moe" "$trial"
 ```
 
-The first JSON argument is a [Training](../rill/model/training.blood) recipe. Inspect its defaults with `./erythro config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
+The first JSON argument is a [Training](../model/training.blood) recipe. Inspect its defaults with `./erythro config`. The second argument selects steps, distinct initialization seeds, a synthetic data seed and optionally two byte files. The defaults are eight updates, one initialization seed of zero and a data seed of zero. Unknown fields fail validation.
 
 - The example consumes 3,072 training bytes and 128 validation bytes. Each row masks its final target. The runner rejects short files and exact row overlap across splits. Check for near-duplicates and shifted copies separately. The example tests execution on a small sample.
 - Without files the runner counts up modulo the vocabulary, reserving distinct starting tokens for validation. It prepares all requested batches in host memory. Use small trials.
-- [Blood initialization](../rill/model/native_inputs.blood) derives a SplitMix64 stream from the seed and each parameter name. Scanned and unrolled layers start with the same values.
+- [Blood initialization](../model/native_inputs.blood) derives a SplitMix64 stream from the seed and each parameter name. Scanned and unrolled layers start with the same values.
 - Compare `initial_loss` and `loss` on the same validation rows. `last_train_loss` includes the training z-loss. With `audit` enabled, `expert_counts` reports final validation assignments by layer, including routing of masked positions. This recipe should assign 256 slots per layer.
 - `trace_compile_ns` covers both graph traces and PJRT compilations once per invocation. Per-seed `updates_ns` includes input transfers, synchronous updates, state replacement and the last training loss read. It excludes initialization and held-out scoring. Time the whole process separately for iteration cost.
 
@@ -64,7 +64,7 @@ The two Blood commands load the plugin directly. The [derivative example](../pjr
 
 ## Use PJRT in a Blood workload
 
-[The binding](../pjrt/pjrt.blood) uses the [generated service](../pjrt/pjrt_bindings.blood) for `@indirect` calls. [The entry point](../cli/main.blood) provides the FFI capability. A linear client must be closed exactly once. Inside that scope, a new workload can follow this pattern from [the native runner](../rill/model/native_trial.blood).
+[The binding](../pjrt/pjrt.blood) uses the [generated service](../pjrt/pjrt_bindings.blood) for `@indirect` calls. [The entry point](../cli/main.blood) provides the FFI capability. A linear client must be closed exactly once. Inside that scope, a new workload can follow this pattern from [the native runner](../cli/native.blood).
 
 ```blood
 let p = open_pjrt(dir)?
@@ -84,7 +84,7 @@ Blood checks names, shapes and dtypes at dispatch. [Host transfers](../pjrt/pjrt
 
 Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](../pjrt/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../pjrt/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
 
-For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../rill/model/native_trial.blood) handles this for a [data-parallel recipe](../rill/examples/mesh.json).
+For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../rill/native.blood) handles this for a [data-parallel recipe](../rill/examples/mesh.json).
 
 ## Submit an update and wait later
 

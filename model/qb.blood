@@ -41,7 +41,7 @@ priv fn beta(c: Router, counts: Tensor, lo: Tensor, width: Tensor) -> Tensor nee
 
 /// Grug uses *unbiased* scores relative to the biased (K+1)th-place score.
 /// The live range is global, including tokens assigned to other devices.
-priv fn balance(c: Router, margins: Tensor) -> Vec<Output> needs { Trace } {
+pub fn balance(c: Router, margins: Tensor) -> Vec<Output> needs { Trace } {
     let hi = margins.max(1).max(0)
     let lo = margins.neg().max(1).max(0).neg()
     let guard = lo.shift(1.0e-6)
@@ -67,7 +67,7 @@ pub fn assignment_counts(ids: Tensor, experts: u64) -> Tensor needs { Trace } {
 
 /// Count assignments before capacity clipping. Grug weights their token
 /// fractions by the mean probability of each expert on the unbiased logits.
-priv fn load_metrics(mut out: Vec<Output>, c: Router, logits: Tensor, ids: Tensor) needs { Trace } {
+pub fn load_metrics(mut out: Vec<Output>, c: Router, logits: Tensor, ids: Tensor) needs { Trace } {
     let counts = assignment_counts(ids, c.experts)
     let histogram = counts.cast(.F32)
     let fraction = histogram.div(histogram.total().expand([c.experts], [])).scale(c.k.to_f32())
@@ -77,7 +77,7 @@ priv fn load_metrics(mut out: Vec<Output>, c: Router, logits: Tensor, ids: Tenso
     out.push(loss.named("load"))
 }
 
-priv fn check_router(c: Router) {
+pub fn check_router(c: Router) {
     assert c.devices > 0 && c.tokens > 0 && c.tokens % c.devices == 0
     // Histogram counts must remain exact when converting i32 to f32.
     assert c.tokens <= 16777216 && c.experts <= 214748 && c.k > 0 && c.k < c.experts

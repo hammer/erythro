@@ -71,7 +71,7 @@ def trial(root, edit, iteration, engine, depth, rebuild):
 
 def benchmark(root, repeats):
     shutil.copyfile(ROOT / "workspace.blood", root / "workspace.blood")
-    for package in ["core", "pjrt", "cli", "rill", "rill/model"]:
+    for package in ["core", "pjrt", "model", "cli", "rill"]:
         (root / package).mkdir(parents=True, exist_ok=True)
         for source in (ROOT / package).glob("*.blood"):
             shutil.copyfile(source, root / package / source.name)
@@ -85,7 +85,7 @@ def benchmark(root, repeats):
             if edit == "optimizer":
                 new = "0.85" if i % 2 == 0 else "0.9"
                 change(
-                    root / "rill/model/optimizer.blood",
+                    root / "model/optimizer.blood",
                     f"b1: f64 = {beta}",
                     f"b1: f64 = {new}",
                 )

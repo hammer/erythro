@@ -42,6 +42,19 @@ priv struct Block {
     graph: u64
 }
 
+// Dense-only stages use no expert bindings. Forward and validation stages
+// need only the forward handlers. Backward also needs their pullbacks.
+priv fn linked_stage(s: erythro.Stage, c: erythro.Training) -> erythro.LinkedProgram needs { erythro.Trace, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.sys.IoError, std.Malformed } {
+    let artifact = s.compile(c)
+    let used: Vec<erythro.KernelBinding> = []
+    for signature in artifact.declarations {
+        for b in c.kernels {
+            if signature.symbol == b.symbol { used.push(b.clone()) }
+        }
+    }
+    erythro.link_files(move artifact, used)?
+}
+
 priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, erythro.PjrtLib } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
     let c = job.recipe.training
     let owners = job.owners
@@ -49,12 +62,12 @@ priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs
     let s = erythro.stage_range(c.model.layers, job.stages, index)
     s.expert_parallel = owners
     s.shard_head = job.shard_head
-    let f = provide { erythro.Trace.Local } { s.linked(c)? }
+    let f = provide { erythro.Trace.Local } { linked_stage(s, c)? }
     let graph = std.hash.fnv1a(f.graph.mlir)
     let forward = p.prepare_linked_at(f, first)?
     s.mode = "accumulate"
     s.routes = c.trace_routes
-    let b = provide { erythro.Trace.Local } { s.linked(c)? }
+    let b = provide { erythro.Trace.Local } { linked_stage(s, c)? }
     graph = std.hash.fnv1a_from(graph, b.graph.mlir)
     let backward = p.prepare_linked_at(b, first)?
     let w = erythro.stage_weights(backward.inputs)
@@ -70,7 +83,7 @@ priv fn stage_scalar(p: erythro.Pjrt, b: Block, value: f32) -> u64 needs { std.U
     p.stage_f32(b.adam, erythro.Port { name: "", dtype: "f32", shape: [] }, [value])?
 }
 
-priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: Option<erythro.SafeWeights>) -> Map<str, u64> needs { std.tasks.Tasks, std.sys.Fs, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError } {
+priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: Option<erythro.SafeWeights>) -> Map<str, u64> needs { std.tasks.Tasks, std.sys.Fs, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, erythro.DataError, std.sys.IoError } {
     let state: Map<str, u64> = Map.new()
     let weights = erythro.stage_weights(b.adam.inputs)
     state.insert("step", stage_scalar(p, b, 0.0)?)
@@ -237,7 +250,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     // Only a training pass needs activations for recomputation.
                     if !train_step { hidden[(tick - i) * job.stages + i] = 0 }
                     if i + 1 == job.stages {
-                        loss += erythro.checked_loss(p, out)?.to_f64()
+                        loss += checked_loss(p, out)?.to_f64()
                     } else {
                         let t = std.sys.Clock.now()
                         hidden[(tick - i) * job.stages + i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
@@ -282,7 +295,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     let b = blocks[i]
                     if k == 0 {
                         let before = if enabled { std.sys.Clock.now() } else { 0u64 }
-                        loss += erythro.checked_loss(p, out)?.to_f64()
+                        loss += checked_loss(p, out)?.to_f64()
                         if enabled { times.backward[i].loss_read_ns += std.sys.Clock.now() - before }
                     }
                     if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
@@ -363,7 +376,7 @@ priv struct PipelineReport {
     peak_bytes: Vec<u64> = []
 }
 
-priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError, std.Malformed, StorageError } {
+priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, erythro.DataError, std.sys.IoError, std.Malformed, StorageError } {
     let r = job.recipe
     let c = r.training
     let blocks: Vec<Block> = []
@@ -422,7 +435,7 @@ priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.t
                 all.insert(port.name.clone(), erythro.get_buffer(states[i], port.name)?)
             }
         }
-        erythro.export_weights(r.export_hf, p, weights, c, all)?
+        export_weights(r.export_hf, p, weights, c, all)?
     }
     if r.profile_memory { stats.peak_bytes = p.peak_bytes(job.stages * job.owners)? }
     stats

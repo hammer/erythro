@@ -110,7 +110,7 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     lower_training(c, training_program(c, .Update))
 }
 
-priv fn lower_training(c: Training, move p: Program) -> Artifact {
+pub fn lower_training(c: Training, move p: Program) -> Artifact {
     if c.axes.is_empty() { return p.lower() }
     if c.cudnn_attention { p.fmha_axis = .Some(c.axes[0].clone()) }
     p.partition(training_layout(c, p))

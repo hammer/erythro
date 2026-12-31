@@ -12,7 +12,7 @@ blood build rill.main --release -o rill/run
 ./rill/run compare .pjrt benchmarks/balance/code.json
 ```
 
-Use `compare-cuda` for a single NVIDIA GPU with the [CUDA plugin](../../docs/PLUGINS.md#nvidia). The [paired recipe](code.json) switches the balance coefficient from zero to 0.01, holding the rest of training fixed. This uses the first 12,288 bytes of `rill/model/llama.blood` for training and 256 bytes of `core/scan.blood` for scoring. Pin the repository revision when comparing results. No external downloads are needed after installation.
+Use `compare-cuda` for a single NVIDIA GPU with the [CUDA plugin](../../docs/PLUGINS.md#nvidia). The [paired recipe](code.json) switches the balance coefficient from zero to 0.01, holding the rest of training fixed. This uses the first 12,288 bytes of `model/llama.blood` for training and 256 bytes of `core/scan.blood` for scoring. Pin the repository revision when comparing results. No external downloads are needed after installation.
 
 For each seed and routed layer, divide the largest final expert count by that layer's mean count. A value of 1 indicates equal load. Average those ratios across layers and seeds. Check held-out loss separately. The counts include all 256 positions. The loss covers the 252 next-token targets after row ends are masked. This is a small integration experiment on related source files. The held-out sample is too small to choose a production coefficient.
 

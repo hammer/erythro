@@ -94,7 +94,175 @@ priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sy
     }
 }
 
-priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, std.Malformed, std.json.Bad, std.sys.IoError } {
+@derive(std.Json)
+priv struct NativeResult {
+    seed: u64
+    initial_loss: f32
+    loss: f32
+    last_train_loss: f32
+    updates_ns: u64
+    expert_counts: Map<str, Vec<i32>>
+}
+
+@derive(std.Json)
+priv struct NativeReport {
+    runtime: str = "blood-pjrt"
+    trace_compile_ns: u64
+    data: str
+    steps: u64
+    data_seed: u64
+    trials: Vec<NativeResult>
+}
+
+priv fn upload_batch(p: Pjrt, mut feed: Map<str, u64>, c: Training, tokens: [i32], micro: u64, axis: i64) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let model = c.model
+    let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
+    let token_shape = shape.clone()
+    token_shape[token_shape.len() - 1] = model.input_length()
+    feed.insert("tokens", p.put_i32_axis(token_shape, tokens, axis)?)
+    if feed.lookup("weights") is .Some(_) { return }
+    if !c.cudnn_attention {
+        let segments: Vec<i32> = Vec.filled(model.batch * model.length, 0)
+        feed.insert("segments", p.put_i32_axis(shape, segments, axis)?)
+    }
+    feed.insert("weights", p.put_f32_axis(shape, native_weights(model), axis)?)
+}
+
+priv fn add_training_batch(p: Pjrt, mut feed: Map<str, u64>, c: Training, tokens: [i32]) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let axis = if c.axes.is_empty() { -1i64 } else if c.microbatches > 1 { 1i64 } else { 0i64 }
+    upload_batch(p, mut feed, c, tokens, c.microbatches, axis)?
+}
+
+priv fn checked_loss(p: Pjrt, results: Map<str, u64>) -> f32 needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let value = p.read_f32(get_buffer(results, "loss")?, [])?[0]
+    if !std.f32.is_finite(value) {
+        std.sys.Stdio.eprintln("nonfinite loss")
+        fail PjrtError.InvalidTrial
+    }
+    value
+}
+
+priv fn evaluate_chunk(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let feed: Map<str, u64> = Map.new()
+    for port in score.inputs {
+        if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
+    }
+    if c.scan_layers {
+        for port in train.inputs {
+            if !port.name.starts_with("model.layers.") { continue }
+            let data = p.read_f32(get_buffer(state, port.name)?, port.shape)?
+            let shape = port.shape.slice(1, port.shape.len())
+            let size = volume(shape)
+            for i in 0..c.model.layers {
+                let values = data.slice(i * size, (i + 1) * size)
+                feed.insert(native_layer_key(port.name, i), p.put_f32(shape, values)?)
+            }
+        }
+    }
+    upload_batch(p, mut feed, c, held, 1, -1)?
+    let results = p.execute(score, feed)?
+    let loss = checked_loss(p, results)?
+    let counts: Map<str, Vec<i32>> = Map.new()
+    for port in score.outputs {
+        if port.name.ends_with(".counts") {
+            counts.insert(port.name.clone(), p.read_i32(get_buffer(results, port.name)?, port.shape)?)
+        }
+    }
+    p.keep(state)?
+    (loss, move counts)
+}
+
+priv fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let sample = c.validation_batch()
+    let chunk = sample.model.batch * c.model.input_length()
+    let parts = c.model.batch / sample.model.batch
+    if held.len() != chunk * parts { fail PjrtError.InvalidFeed }
+    if parts == 1 { return evaluate_chunk(p, train, score, sample, state, held)? }
+    let total = 0.0f64
+    let counts: Map<str, Vec<i32>> = Map.new()
+    for i in 0..parts {
+        let rows = held.slice(i * chunk, (i + 1) * chunk)
+        let (loss, local) = evaluate_chunk(p, train, score, sample, state, rows)?
+        total += loss.to_f64()
+        for name in local.keys_view() {
+            let .Some(current) = local.lookup(name) else { fail PjrtError.InvalidFeed }
+            let previous = counts.lookup(name) ?? Vec.filled<i32>(current.len(), 0)
+            for j in 0..current.len() { previous[j] += current[j] }
+            counts.insert(name.clone(), move previous)
+        }
+    }
+    ((total / parts.to_f64()).to_f32(), move counts)
+}
+
+priv fn native_state(p: Pjrt, train: PjrtProgram, c: Training, seed: u64) -> Map<str, u64> needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let state: Map<str, u64> = Map.new()
+    for port in train.inputs {
+        if port.name is "tokens" | "segments" | "weights" { continue }
+        let layers = if c.model.deepseek is .Some(_) { c.model.layers } else { 0 }
+        let values = native_parameter(port, seed, c.scan_layers, layers)
+        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+    }
+    state
+}
+
+priv fn initialize_weights(w: SafeWeights, p: Pjrt, train: PjrtProgram) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError, DataError } {
+    let state: Map<str, u64> = Map.new()
+    for port in train.inputs {
+        if port.name is "tokens" | "segments" | "weights" { continue }
+        let values = if is_parameter(port.name) { w.parameter(port)? } else { Vec.filled<f32>(volume(port.shape), 0.0) }
+        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+    }
+    state
+}
+
+priv fn advance_state(p: Pjrt, mut state: Map<str, u64>, result: Map<str, u64>) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let next: Map<str, u64> = Map.new()
+    for key in state.keys_view() { next.insert(key.clone(), get_buffer(result, key)?) }
+    p.keep(next)?
+    state = move next
+}
+
+priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, batches: Vec<Vec<i32>>, seed: u64, initial: str) -> NativeResult needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, DataError, std.sys.IoError } {
+    let state = if initial.is_empty() {
+        native_state(p, train, c, seed)?
+    } else {
+        initialize_weights(open_weights(initial, train.inputs)?, p, train)?
+    }
+    let (initial_loss, _) = evaluate_native(p, train, score, c, state, batches[0])?
+    let begin = std.sys.Clock.now()
+    let last_train_loss = 0.0f32
+    for i in 1..batches.len() {
+        let feed = state.clone()
+        add_training_batch(p, mut feed, c, batches[i])?
+        let result = p.execute(train, feed)?
+        if i + 1 == batches.len() { last_train_loss = checked_loss(p, result)? }
+        advance_state(p, mut state, result)?
+    }
+    let updates_ns = std.sys.Clock.now() - begin
+    let step = p.read_f32(get_buffer(state, "step")?, [])?[0]
+    if step != (batches.len() - 1).to_f32() {
+        std.sys.Stdio.eprintln("incorrect optimizer step")
+        fail PjrtError.InvalidTrial
+    }
+    let (loss, expert_counts) = evaluate_native(p, train, score, c, state, batches[0])?
+    p.keep(Map.new())?
+    NativeResult { seed, initial_loss, loss, last_train_loss, updates_ns, expert_counts }
+}
+
+priv fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs { std.Unsafe, std.mem.Arena, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, DataError, std.Malformed, std.sys.IoError } {
+    let batches = native_batches(c.model, t)?
+    let begin = std.sys.Clock.now()
+    let a = provide { Trace.Local } { c.compile() }
+    let train = p.prepare_linked(link_files(move a, c.kernels)?)?
+    let score = provide { Trace.Local } { p.prepare(c.native_score(false).0)? }
+    let trace_compile_ns = std.sys.Clock.now() - begin
+    let trials: Vec<NativeResult> = []
+    for seed in t.seeds { trials.push(run_native(p, train, score, c, batches, seed, t.initial_weights)?) }
+    let data = if t.files.is_empty() { "synthetic" } else if c.model.deepseek is .Some(_) { "dclm" } else { "bytes" }
+    NativeReport { trace_compile_ns, data, steps: t.steps, data_seed: t.data_seed, trials }
+}
+
+priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, DataError, std.Malformed, std.json.Bad, std.sys.IoError } {
     let .Some(dir) = std.sys.Env.arg(1) else {
         std.sys.Stdio.eprintln("expected a trusted PJRT installation directory")
         fail PjrtError.Loader

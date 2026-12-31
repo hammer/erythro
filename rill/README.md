@@ -182,23 +182,23 @@ Start with the change you want to make. The modules below are in execution order
 
 | Change | Source |
 |---|---|
-| Accepted inputs and experiment policy | [CLI](main.blood), [Recipe](recipe.blood), [validation](model/contracts.blood) |
-| Dataset and initial conditions | [NativeTrial](model/native_trial.blood), [example](examples/moe.json) |
-| Compiled programs and layout | [prepare](engine.blood), [Training.compile](model/training.blood) |
-| Decoder layers and expert selection | [forward_pass and block](model/llama.blood), [Variants](model/variants.blood), [auxiliary loss](model/balance.blood) |
-| Update graph and optimizer | [vanilla_step and adam_state](model/optimizer.blood), [microbatch lowering](../core/scan.blood), [Hyperball](model/hyperball.blood) |
+| Accepted inputs and experiment policy | [CLI](main.blood), [Recipe](recipe.blood), [validation](../model/contracts.blood) |
+| Dataset and initial conditions | [NativeTrial](../model/native_trial.blood), [example](examples/moe.json) |
+| Compiled programs and layout | [prepare](engine.blood), [Training.compile](../model/training.blood) |
+| Decoder layers and expert selection | [forward_pass and block](../model/llama.blood), [Variants](../model/variants.blood), [auxiliary loss](../model/balance.blood) |
+| Update graph and optimizer | [vanilla_step and adam_state](../model/optimizer.blood), [microbatch lowering](../core/scan.blood), [Hyperball](../model/hyperball.blood) |
 | Dispatch, reporting and recovery | [Engine.advance](engine.blood), [PJRT](../pjrt/pjrt.blood), [checkpoints](checkpoint.blood) |
 
 The step report includes `gradient_norm` before clipping and `clip_scale`, the fraction of the gradient retained. A scale of 1 means no reduction. Both values are null when clipping is disabled. Check these alongside validation loss before changing learning rate.
 
 ## Library boundary
 
-- [Recipe](recipe.blood) validates the [training graph settings](model/training.blood), [trial data](model/native_trial.blood) and artifact policy. Unknown fields fail decoding.
+- [Recipe](recipe.blood) validates the [training graph settings](../model/training.blood), [trial data](../model/native_trial.blood) and artifact policy. Unknown fields fail decoding.
 - [Engine](engine.blood) prepares a training graph and scorer. Call `rill.train(client, recipe)` for the complete loop. Call `rill.prepare`, `Engine.advance` and `Engine.evaluate` for an experiment with a custom outer loop. Dedicate one PJRT client to each active trainer. Advancing replaces the live buffers and releases prior temporaries.
-- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [The model package](model/package.blood) supplies the [decoder](model/llama.blood) and [optimizer](model/optimizer.blood). [Erythro core](../core/package.blood) handles automatic differentiation, graph transformations and StableHLO lowering with no FFI capability. [Erythro PJRT](../pjrt/package.blood) owns the C API runtime and FFI handler registration.
+- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [The model package](../model/package.blood) supplies the [decoder](../model/llama.blood) and [optimizer](../model/optimizer.blood) with no FFI capability. [Erythro core](../core/package.blood) handles automatic differentiation, graph transformations and StableHLO lowering with no FFI capability. [Erythro PJRT](../pjrt/package.blood) owns the C API runtime and FFI handler registration.
 
 Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-To use Rill in a separate workspace, copy `core/`, `pjrt/` and `rill/` and list `core`, `pjrt`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares all three dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
+To use Rill in a separate workspace, copy `core/`, `pjrt/`, `model/` and `rill/` and list `core`, `pjrt`, `model` and `rill` as members in [workspace.blood](../workspace.blood). The core, PJRT and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares all three dependencies. The native trainer also needs a [PJRT installation](../docs/PJRT.md).
 
 Rill runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.

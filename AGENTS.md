@@ -1,4 +1,4 @@
-Start from [the native workflow](docs/VALIDATION.md). The [Blood workspace](workspace.blood) has five packages. `core/` owns pure tensor operations, transformations and StableHLO lowering. `pjrt/` owns the PJRT runtime and C FFI bindings. `cli/` supplies the Erythro CLI. `rill/model/` owns the decoder and optimizer. `rill/` runs experiments. See [the source map](rill/README.md#follow-an-update).
+Start from [the native workflow](docs/VALIDATION.md). The [Blood workspace](workspace.blood) has five packages. `core/` owns pure tensor operations, transformations and StableHLO lowering. `pjrt/` owns the PJRT runtime and C FFI bindings. `model/` owns the pure decoder, optimizer and trial validation. `rill/` runs experiments. `cli/` supplies the Erythro CLI and probes. See [the source map](rill/README.md#follow-an-update).
 
 Run `blood guide`, `blood guide std` or `blood guide list` for language and library help. Inspect a definition with `blood show Tensor.along`. The optional `python tools/query.py --symbol Tensor.along --callers 3` gives a compact signature and callers.
 

@@ -22,7 +22,7 @@ The [validation command](verify.py) reports each stage as JSON. Look for the ini
 
 ## Does the edit reach the graph?
 
-Try a trainable per-channel scale on each attention and MLP branch. [The decoder](../../rill/model/llama.blood) adds one to each scale parameter before multiplication. Initializing those parameters to zero preserves the first forward pass.
+Try a trainable per-channel scale on each attention and MLP branch. [The decoder](../../model/llama.blood) adds one to each scale parameter before multiplication. Initializing those parameters to zero preserves the first forward pass.
 
 ```sh
 base='{"compute":"fp32"}'
@@ -53,7 +53,7 @@ To use actual bytes, give [standalone.py](standalone.py) two separate files. Thi
 ```sh
 python integrations/levanter/standalone.py \
   --config '{"model":{"vocab":256,"length":32,"batch":4,"variants":{"layer_scale":true}},"compute":"fp32","donate":true}' \
-  --steps 24 --seed 31 --seed 17 --seed 37 --files rill/model/llama.blood core/trace.blood
+  --steps 24 --seed 31 --seed 17 --seed 37 --files model/llama.blood core/trace.blood
 ```
 
 Shared weights are initialized by name and seed. Optimizer state comes from the training graph’s input ports. Each candidate reuses its compiled programs across seeds. The unrolled, forward-only scorer reports plain next-token cross-entropy, omitting the training z-loss and the final position of each row. Inspect `initial_loss` and `loss` on the same validation rows. Save the commit, resolved config, seeds and data hashes with results. Repeated tuning against these rows turns them into development data. Keep a separate test set for confirmation.
@@ -81,9 +81,9 @@ The last command runs only seeded tests. It complements the ordinary suite. Use 
 
 | Question | Test |
 | --- | --- |
-| Is the model configuration valid? | [Blood recipe checks](../../rill/model/contracts_tests.blood) and [MoE constraints](../../rill/model/moe_tests.blood) |
-| Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](../../core/trace_tests.blood), [mapped derivatives](../../core/properties_tests.blood) and [MoE gradient and placement tests](../../rill/model/moe_tests.blood) |
-| Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](../../rill/model/native_inputs_tests.blood) |
+| Is the model configuration valid? | [Blood recipe checks](../../model/contracts_tests.blood) and [MoE constraints](../../model/moe_tests.blood) |
+| Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](../../core/trace_tests.blood), [mapped derivatives](../../core/properties_tests.blood) and [MoE gradient and placement tests](../../model/moe_tests.blood) |
+| Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](../../model/native_inputs_tests.blood) |
 | Does the compiled program return known values on a CPU? | [Blood checks](../../cli/native.blood) via `./erythro native-check .pjrt` after the [native build](../../docs/PJRT.md) |
 | Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
 | Do the plugin, JAX and device collectives execute the same update? | [Blood trials against jaxlib](check_native.py), [all Python PJRT outputs](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
@@ -92,13 +92,13 @@ For example, a Blood test traces repeated expert selection and inspects the accu
 
 ## Use Erythro without the decoder
 
-For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`erythro_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`erythro_model`](../../rill/model/package.blood) to reuse Rill's decoder and optimizer. All three packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
+For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`erythro_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`erythro_model`](../../model/package.blood) to reuse the pure decoder and optimizer. All three packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
 
 After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing `core/` and `pjrt/`, checks pure tracing without FFI, then differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
 
 ## Inspect derivatives and loops
 
-To try [the differentiation example](../../rill/model/workloads.blood), run the following from the checkout.
+To try [the differentiation example](../../cli/workloads.blood), run the following from the checkout.
 
 ```sh
 PYTHONPATH=integrations/levanter JAX_PLATFORMS=cpu .venv/bin/python - <<'PY'
@@ -141,11 +141,11 @@ flowchart TD
 | --- | --- |
 | [Tracing](../../core/trace.blood) and [differentiation](../../core/autodiff.blood) | Tensor handles refer to equations in a scoped tape. Reverse mode sums contributions where values are reused. Forward mode transposes the pullback again. |
 | [Batching](../../core/program.blood), [layer scan](../../core/layer_scan.blood) and [update loop](../../core/scan.blood) | Map the same leading axis over operands, differentiate a uniform layer stack, or repeat an already differentiated optimizer step over batches. |
-| [Decoder](../../rill/model/llama.blood) and [training](../../rill/model/training.blood) with [AdamW](../../rill/model/optimizer.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
+| [Decoder](../../model/llama.blood) and [training](../../model/training.blood) with [AdamW](../../model/optimizer.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
 | [Lowering](../../core/stablehlo.blood), [sharding](../../core/sharding.blood), [Blood FFI](../../pjrt/pjrt.blood), [Python PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
 | [Kernel calls](../../core/packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 
-For smaller workloads, see [Snowball expert routing](../../rill/model/snowball.blood), [Mochi policy loss and Muon](../../rill/model/workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).
+For smaller workloads, see [Snowball expert routing](../../model/snowball.blood), [Mochi policy loss and Muon](../../cli/workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).
 
 ## Scope
 

@@ -58,7 +58,7 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 
 | Stage | Implementation |
 | --- | --- |
-| Describe an update | [Rill’s model](../rill/model/llama.blood) and [optimizer](../rill/model/optimizer.blood) build operations on [traced tensors](../core/trace.blood). |
+| Describe an update | [The decoder](../model/llama.blood) and [optimizer](../model/optimizer.blood) build operations on [traced tensors](../core/trace.blood). |
 | Differentiate and transform | [Reverse mode](../core/autodiff.blood) sums cotangents. [Scans](../core/scan.blood) and [sharding](../core/sharding.blood) describe repeated work and placement. |
 | Compile | [StableHLO lowering](../core/stablehlo.blood) produces a module. [Blood bindings](../pjrt/pjrt_bindings.blood) call the plugin’s C API to compile it for the requested devices. |
 | Execute | [Rill](../rill/engine.blood) supplies named buffers to [PJRT](../pjrt/pjrt_execution.blood), waits for completion and replaces donated state with the returned buffers. |

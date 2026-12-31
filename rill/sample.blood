@@ -35,7 +35,7 @@ priv fn capture(p: erythro.Pjrt, port: erythro.Port, result: Map<str, u64>, pref
     SampleTensor { name: "$prefix${port.name}", dtype: port.dtype.clone(), shape: port.shape.clone(), bits }
 }
 
-priv fn sample(p: erythro.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, StorageError, std.Malformed, std.sys.IoError } {
+priv fn sample(p: erythro.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, erythro.DataError, StorageError, std.Malformed, std.sys.IoError } {
     if std.sys.Fs.exists(r.checkpoint)? {
         std.sys.Stdio.eprintln("sample requires a fresh checkpoint path")
         fail StorageError.Incompatible
@@ -59,16 +59,16 @@ priv fn sample(p: erythro.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Ar
     let seed = trial.seeds[0]
     let key = identity(r, std.hash.fnv1a(a.mlir), batches, seed)
     let program = p.prepare(a)?
-    let state = erythro.native_state(p, program, r.training, seed)?
+    let state = native_state(p, program, r.training, seed)?
     let feed = state.clone()
-    erythro.add_training_batch(p, mut feed, r.training, batches[1])?
+    add_training_batch(p, mut feed, r.training, batches[1])?
     let samples: Vec<SampleTensor> = []
     for port in program.inputs {
         if port.name is "tokens" | "segments" { samples.push(capture(p, port, feed, "")?) }
     }
     let result = p.execute(program, feed)?
     for port in program.outputs { samples.push(capture(p, port, result, "")?) }
-    erythro.advance_state(p, mut state, result)?
+    advance_state(p, mut state, result)?
     save_state(r.checkpoint, key, 1, p, program, state)?
     p.keep(Map.new())?
     let (index, restored) = load_state(r.checkpoint, key, p, program)?

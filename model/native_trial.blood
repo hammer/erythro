@@ -1,0 +1,90 @@
+namespace erythro
+
+@derive(Copy, Show)
+pub enum DataError { InvalidData }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NativeTrial {
+    steps: u64 = 8
+    seeds: Vec<u64> = [0]
+    data_seed: u64 = 0
+    files: Vec<str> = []
+    row_order: str = ""
+    initial_weights: str = ""
+}
+
+pub fn Training.local_partitions(c: Training) -> u64 {
+    if c.axes.is_empty() { 1 } else { c.axes[0].size }
+}
+
+pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
+    if c.validation_error() is .Some(msg) { return .Some(msg.clone()) }
+    if c.axes.len() > 1 || c.fsdp {
+        return .Some("native training supports one batch axis with replicated model and optimizer state")
+    }
+    if c.runtime_scale { return .Some("native trials require fixed scaling") }
+    if kernel_binding_error(c.kernels) is .Some(msg) { return .Some(msg.clone()) }
+    if c.kernels.is_empty() && (c.linked_attention || c.linked_loss || c.linked_embedding || c.linked_experts) {
+        return .Some("missing kernel bindings for the requested linked operations")
+    }
+    if c.local_partitions() > 1 {
+        for b in c.kernels {
+            if b.ffi is .Some(_) && (b.symbol != "embedding_vjp" || c.compute != "fp32") {
+                return .Some("multi-device FFI requires FP32 embedding_vjp")
+            }
+        }
+    }
+    if t.steps < 1 || t.steps > c.optimizer.steps { return .Some("expected 1..optimizer.steps updates") }
+    if c.model.length < 2 || c.model.vocab < 2 || c.model.vocab > 2147483648 {
+        return .Some("expected length >= 2 and a vocabulary of 2..2147483648")
+    }
+    if !t.row_order.is_empty() && (t.files.len() != 2 || c.model.deepseek is .None) {
+        return .Some("row_order requires two packed DeepSeek inputs")
+    }
+    if !t.files.is_empty() && c.model.deepseek is .Some(_) {
+        if t.files.len() != 2 { return .Some("deepseek requires [train, validation] tokenized files") }
+    } else if !t.files.is_empty() && (t.files.len() != 2 || c.model.vocab < 256) {
+        return .Some("byte inputs require [train, validation] files and model.vocab >= 256")
+    }
+    if !t.initial_weights.is_empty() && (t.seeds.len() != 1 || c.model.deepseek is .None) {
+        return .Some("initial_weights requires a DeepSeek recipe and one seed")
+    }
+    if t.seeds.is_empty() { return .Some("expected at least one initialization seed") }
+    for i in 0..t.seeds.len() {
+        for j in 0..i {
+            if t.seeds[i] == t.seeds[j] { return .Some("expected distinct initialization seeds") }
+        }
+    }
+    .None
+}
+
+priv fn byte_prefix(path: str, count: u64) -> Vec<i32> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match try native_read(path, count) {
+        .Ok(data) => move data
+        .Err(error) => {
+            std.sys.Stdio.eprintln("could not read $count bytes from $path")
+            fail error
+        }
+    }
+}
+
+pub fn native_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, DataError } {
+    let batches: Vec<Vec<i32>> = []
+    if t.files.is_empty() {
+        for i in 0..=t.steps { batches.push(native_tokens(m, i, t.data_seed)) }
+    } else if m.deepseek is .Some(_) {
+        return dclm_batches(m, t)?
+    } else {
+        let size = m.batch * m.length
+        let train = byte_prefix(t.files[0], t.steps * size)?
+        let held = byte_prefix(t.files[1], size)?
+        if !native_disjoint(train, held, m.length) {
+            std.sys.Stdio.eprintln("training and held-out files share a sequence")
+            fail DataError.InvalidData
+        }
+        batches.push(move held)
+        for i in 0..t.steps { batches.push(train.slice(i * size, (i + 1) * size)) }
+    }
+    batches
+}

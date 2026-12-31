@@ -28,12 +28,12 @@ pub struct SafeWeights {
     priv slices: Map<str, WeightSlice>
 }
 
-priv fn invalid_weights(reason: str) needs { std.sys.Stdio } fails { PjrtError } {
+priv fn invalid_weights(reason: str) needs { std.sys.Stdio } fails { DataError } {
     std.sys.Stdio.eprintln("invalid safetensors: $reason")
-    fail PjrtError.InvalidTrial
+    fail DataError.InvalidData
 }
 
-priv fn is_parameter(name: str) -> bool {
+pub fn is_parameter(name: str) -> bool {
     name.starts_with("model.") || name == "lm_head.weight"
 }
 
@@ -53,7 +53,7 @@ priv fn weight_shape(port: Port) -> Vec<u64> {
 
 // Each nonempty tensor starts where its predecessor ends. Check coverage
 // independent of JSON order, including overlapping or trailing bytes.
-priv fn read_shard(mut slices: Map<str, WeightSlice>, dir: str, shard: str, index: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
+priv fn read_shard(mut slices: Map<str, WeightSlice>, dir: str, shard: str, index: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, DataError } {
     let path = "$dir/$shard"
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close(move fd)?
@@ -64,7 +64,7 @@ priv fn read_shard(mut slices: Map<str, WeightSlice>, dir: str, shard: str, inde
     let bytes = std.sys.Fs.read_exact_at(fd, 8, length)?
     let .Ok(header) = try std.json.decode_bytes<Map<str, SafeTensor>>(bytes) else {
         std.sys.Stdio.eprintln("invalid safetensors header in $path")
-        fail PjrtError.InvalidTrial
+        fail DataError.InvalidData
     }
     let base = 8 + length
     let next: Map<u64, u64> = Map.new()
@@ -73,7 +73,7 @@ priv fn read_shard(mut slices: Map<str, WeightSlice>, dir: str, shard: str, inde
         if slices.lookup(name) is .Some(_) || (!index.is_empty() && index.lookup(name) != .Some(shard.clone())) {
             invalid_weights("unexpected or duplicate key $name in $path")?
         }
-        let .Some(item) = header.lookup(name) else { fail PjrtError.InvalidTrial }
+        let .Some(item) = header.lookup(name) else { fail DataError.InvalidData }
         if item.data_offsets.len() != 2 { invalid_weights("invalid offsets for $name")? }
         let lo = item.data_offsets[0]
         let hi = item.data_offsets[1]
@@ -87,13 +87,13 @@ priv fn read_shard(mut slices: Map<str, WeightSlice>, dir: str, shard: str, inde
     }
     let pos = 0u64
     for _ in 0..next.len() {
-        let .Some(end) = next.lookup(pos) else { fail PjrtError.InvalidTrial }
+        let .Some(end) = next.lookup(pos) else { fail DataError.InvalidData }
         pos = end
     }
     if pos != size - base { invalid_weights("unexpected data length in $path")? }
 }
 
-priv fn check_weights(slices: Map<str, WeightSlice>, inputs: Vec<Port>) needs { std.sys.Stdio } fails { PjrtError } {
+priv fn check_weights(slices: Map<str, WeightSlice>, inputs: Vec<Port>) needs { std.sys.Stdio } fails { DataError } {
     let count = 0u64
     for port in inputs {
         if !is_parameter(port.name) { continue }
@@ -101,7 +101,7 @@ priv fn check_weights(slices: Map<str, WeightSlice>, inputs: Vec<Port>) needs { 
         for name in weight_keys(port) {
             let .Some(entry) = slices.lookup(name) else {
                 std.sys.Stdio.eprintln("missing parameter $name")
-                fail PjrtError.InvalidTrial
+                fail DataError.InvalidData
             }
             if !(entry.dtype is "F32" | "BF16" | "F16") {
                 invalid_weights("expected F32, BF16 or F16 for $name")?
@@ -117,7 +117,7 @@ priv fn check_weights(slices: Map<str, WeightSlice>, inputs: Vec<Port>) needs { 
 }
 
 /// Validate all files, names, dtypes, ranges and shapes before any upload.
-pub fn open_weights(dir: str, inputs: Vec<Port>) -> SafeWeights needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
+pub fn open_weights(dir: str, inputs: Vec<Port>) -> SafeWeights needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, DataError } {
     let index = "$dir/model.safetensors.index.json"
     let slices: Map<str, WeightSlice> = Map.new()
     if std.sys.Fs.exists(index)? {
@@ -127,11 +127,11 @@ pub fn open_weights(dir: str, inputs: Vec<Port>) -> SafeWeights needs { std.sys.
         if size > 67108864 { invalid_weights("oversized index")? }
         let .Ok(table) = try std.json.decode_bytes<SafeIndex>(std.sys.Fs.read_exact_at(fd, 0, size)?) else {
             std.sys.Stdio.eprintln("invalid safetensors index $index")
-            fail PjrtError.InvalidTrial
+            fail DataError.InvalidData
         }
         let shards: Set<str> = Set.new()
         for key in table.weight_map.keys_view() {
-            let .Some(path) = table.weight_map.lookup(key) else { fail PjrtError.InvalidTrial }
+            let .Some(path) = table.weight_map.lookup(key) else { fail DataError.InvalidData }
             if path.contains("/") || path.contains("\\") || path.contains("\0") || !path.ends_with(".safetensors") {
                 invalid_weights("expected safetensors file name for $key")?
             }
@@ -158,7 +158,7 @@ priv fn bf16_weight(lo: u8, hi: u8) -> f32 {
 
 // Promote BF16 by placing both little-endian bytes in the high half of
 // each FP32 lane. No floating-point rounding or aligned loads are required.
-priv fn decode_bf16(mut values: [f32], bytes: [u8]) fails { PjrtError } {
+priv fn decode_bf16(mut values: [f32], bytes: [u8]) fails { DataError } {
     let end = values.len - values.len % 8
     let inf = std.simd.f32x8.splat(std.f32.from_bits(std.f32.INF))
     let i = 0u64
@@ -170,21 +170,21 @@ priv fn decode_bf16(mut values: [f32], bytes: [u8]) fails { PjrtError } {
             bf16_weight(x[8], x[9]), bf16_weight(x[10], x[11]),
             bf16_weight(x[12], x[13]), bf16_weight(x[14], x[15])
         ])
-        if !(group.abs() < inf).all() { fail PjrtError.InvalidTrial }
+        if !(group.abs() < inf).all() { fail DataError.InvalidData }
         group.store_slice(mut values, i)
         i += 8
     }
     for j in end..values.len {
         let value = bf16_weight(bytes[j * 2], bytes[j * 2 + 1])
-        if !std.f32.is_finite(value) { fail PjrtError.InvalidTrial }
+        if !std.f32.is_finite(value) { fail DataError.InvalidData }
         values[j] = value
     }
 }
 
-priv fn decode_weights(mut values: [f32], bytes: [u8], dtype: str) fails { PjrtError } {
+priv fn decode_weights(mut values: [f32], bytes: [u8], dtype: str) fails { DataError } {
     let single = dtype == "F32"
     let width = if single { 4u64 } else { 2u64 }
-    if bytes.len != values.len * width { fail PjrtError.InvalidTrial }
+    if bytes.len != values.len * width { fail DataError.InvalidData }
     if dtype == "BF16" { return decode_bf16(mut values, bytes)? }
     for i in 0..values.len {
         let value = if single {
@@ -192,19 +192,19 @@ priv fn decode_weights(mut values: [f32], bytes: [u8], dtype: str) fails { PjrtE
         } else {
             std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2)).to_f32()
         }
-        if !std.f32.is_finite(value) { fail PjrtError.InvalidTrial }
+        if !std.f32.is_finite(value) { fail DataError.InvalidData }
         values[i] = value
     }
 }
 
 /// Read in graph order. Expert banks have the same row-major layout as
 /// concatenated per-expert HF matrices. At most one bank is built at a time.
-pub fn SafeWeights.parameter(w: SafeWeights, port: Port) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, PjrtError } {
+pub fn SafeWeights.parameter(w: SafeWeights, port: Port) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, DataError } {
     let values = Vec.filled<f32>(volume(port.shape), 0.0)
     let size = volume(weight_shape(port))
     let start = 0u64
     for key in weight_keys(port) {
-        let .Some(entry) = w.slices.lookup(key) else { fail PjrtError.InvalidTrial }
+        let .Some(entry) = w.slices.lookup(key) else { fail DataError.InvalidData }
         decode_weights(mut values[start..start + size], slice_data(entry)?, entry.dtype)?
         start += size
     }
@@ -213,29 +213,18 @@ pub fn SafeWeights.parameter(w: SafeWeights, port: Port) -> Vec<f32> needs { std
 
 /// A restart must bind the same initial values even if the contents of a
 /// directory change. File names, shard layout and JSON formatting can vary.
-pub fn SafeWeights.fingerprint(w: SafeWeights, inputs: Vec<Port>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, PjrtError } {
+pub fn SafeWeights.fingerprint(w: SafeWeights, inputs: Vec<Port>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, DataError } {
     let hash = std.hash.FNV_BASIS
     for port in inputs {
         if !is_parameter(port.name) { continue }
         for key in weight_keys(port) {
-            let .Some(entry) = w.slices.lookup(key) else { fail PjrtError.InvalidTrial }
+            let .Some(entry) = w.slices.lookup(key) else { fail DataError.InvalidData }
             hash = std.hash.fnv1a_from(hash, key)
             hash = std.hash.fnv1a_from(hash, entry.dtype)
             hash = std.hash.fnv1a_from(hash, slice_data(entry)?)
         }
     }
     hash
-}
-
-/// Import only model weights. The optimizer and step always start at zero.
-pub fn SafeWeights.initialize(w: SafeWeights, p: Pjrt, train: PjrtProgram) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
-    let state: Map<str, u64> = Map.new()
-    for port in train.inputs {
-        if port.name is "tokens" | "segments" | "weights" { continue }
-        let values = if is_parameter(port.name) { w.parameter(port)? } else { Vec.filled<f32>(volume(port.shape), 0.0) }
-        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
-    }
-    state
 }
 
 @derive(std.Json)
@@ -288,11 +277,15 @@ priv struct DeepSeekConfig {
     tie_word_embeddings: bool = false
 }
 
-priv fn hf_config(c: Training) -> DeepSeekConfig fails { PjrtError } {
+pub fn hf_config_json(c: Training) -> str fails { DataError } {
+    std.json.encode(hf_config(c)?)
+}
+
+priv fn hf_config(c: Training) -> DeepSeekConfig fails { DataError } {
     let m = c.model
     let v = m.variants
-    let .Some(d) = m.deepseek else { fail PjrtError.InvalidTrial }
-    if v.moe_shared_hidden % m.hidden != 0 { fail PjrtError.InvalidTrial }
+    let .Some(d) = m.deepseek else { fail DataError.InvalidData }
+    if v.moe_shared_hidden % m.hidden != 0 { fail DataError.InvalidData }
     DeepSeekConfig {
         bos_token_id: if m.vocab == 102400 { .Some(100000) } else { .None }
         eos_token_id: if m.vocab == 102400 { .Some(100001) } else { .None }
@@ -306,7 +299,7 @@ priv fn hf_config(c: Training) -> DeepSeekConfig fails { PjrtError } {
     }
 }
 
-priv fn weight_header(inputs: Vec<Port>) -> Vec<u8> {
+pub fn weight_header(inputs: Vec<Port>) -> Vec<u8> {
     let table: Map<str, SafeTensor> = Map.new()
     let offset = 0u64
     for port in inputs {
@@ -325,38 +318,4 @@ priv fn weight_header(inputs: Vec<Port>) -> Vec<u8> {
     out.push_str(header)
     for _ in header.len..length { out.push(32) }
     out
-}
-
-priv fn write_parameters(path: str, p: Pjrt, inputs: Vec<Port>, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
-    let fd = std.sys.Fs.open(path, .CreateNew)?
-    defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, weight_header(inputs))?
-    let bytes = Vec.with_capacity<u8>(4194304)
-    for port in inputs {
-        if !is_parameter(port.name) { continue }
-        let values = p.read_f32(get_buffer(state, port.name)?, port.shape)?
-        for x in values {
-            if !std.f32.is_finite(x) { fail PjrtError.InvalidTrial }
-            bytes.push_u32_le(x.to_bits())
-            if bytes.len() == 4194304 {
-                std.sys.Fs.write_all(fd, bytes)?
-                bytes.clear()
-            }
-        }
-    }
-    if !bytes.is_empty() { std.sys.Fs.write_all(fd, bytes)? }
-    std.sys.Fs.sync(fd, .Stable)?
-}
-
-/// Write a fresh HF model directory. The final file appears only after all
-/// parameter data have reached disk. Keep optimizer state in a Rill checkpoint.
-pub fn export_weights(dir: str, p: Pjrt, inputs: Vec<Port>, c: Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, PjrtLib } fails { std.sys.IoError, PjrtError } {
-    let config = std.json.encode(hf_config(c)?)
-    std.sys.Fs.create_dir_mode(dir, 448)?
-    let temporary = "$dir/model.safetensors.partial"
-    write_parameters(temporary, p, inputs, state)?
-    let bytes: Vec<u8> = []
-    bytes.push_str(config)
-    std.sys.Fs.write("$dir/config.json", bytes)?
-    std.sys.Fs.rename(temporary, "$dir/model.safetensors")?
 }
