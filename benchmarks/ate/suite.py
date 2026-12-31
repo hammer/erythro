@@ -17,6 +17,14 @@ from run import ATE, EFFORT, MODEL, PITH, citations, git, unpack, write_json
 ROOT = Path(__file__).resolve().parents[2]
 CURRENT = "3110943ec2366365fd8d7a73f3b15ecc075b4374"
 QA = "question-and-answer"
+AGY_GUIDE = (
+    "Tool guide for this read-only workspace. Use only native file inspection "
+    "tools such as read_file and, if available, list_dir and grep_search. "
+    "Use read_file on FILES.txt for the complete list of source paths. "
+    "Read the source files directly to verify line numbers. Do not use "
+    "run_command, the terminal, shell pipelines, the web or external tools. "
+    "These restrictions apply even if the task mentions Bash.\n\n"
+)
 OPS = "operate-and-profile"
 FEATURE = "new-features"
 TASKS = {
@@ -112,7 +120,7 @@ def freeze(args):
             )
             prompts[name] = text
     agents = {}
-    for name in args.agent or ("codex", "claude"):
+    for name in args.agent or ("codex", "agy"):
         agents[name] = dict(
             model=getattr(args, name + "_model"), effort=getattr(args, name + "_effort")
         )
@@ -134,6 +142,8 @@ def freeze(args):
         agents=agents,
         timeout=args.timeout,
         hardware=platform.platform(),
+        relay=args.relay,
+        agy_qa_guide=AGY_GUIDE if "agy" in agents else None,
         cache=list(CACHE),
         preparation=digest(args.prepare.read_bytes()) if args.prepare else None,
         runner={
@@ -218,6 +228,21 @@ def stage(args, plan, entry, workspace, source, env):
     return git(source, "rev-parse", "HEAD^{tree}").decode().strip()
 
 
+def snapshot(source):
+    """Make the disposable source tree read-only and detect writes after the run."""
+    tree = {}
+    for path in source.rglob("*"):
+        key = str(path.relative_to(source))
+        if path.is_symlink():
+            tree[key] = os.readlink(path)
+            continue
+        if path.is_file():
+            tree[key] = digest(path.read_bytes())
+        path.chmod(path.stat().st_mode & ~0o222)
+    source.chmod(0o500)
+    return tree
+
+
 def attempt(args, plan, entry, prompts):
     folder = args.root / entry["id"]
     stats = folder / "stats.json"
@@ -233,6 +258,9 @@ def attempt(args, plan, entry, prompts):
     workspace = folder / "workspace"
     source = workspace / ("rill" if entry["arm"] == "rill" else "pith-train")
     prompt = prompts[entry["task"]].format(framework=source.name)
+    guided = readonly and entry["agent"] == "agy"
+    if guided:
+        prompt = plan["agy_qa_guide"] + prompt
     (folder / "prompt.txt").write_text(prompt)
     row = entry | dict(status="preparation_failed", prompt_hash=digest(prompt.encode()))
     begin = time.monotonic()
@@ -243,7 +271,17 @@ def attempt(args, plan, entry, prompts):
             plan["versions"][entry["arm"]],
             source,
         )
-        if not readonly:
+        if readonly:
+            before = snapshot(source)
+            if guided:
+                index = workspace / "FILES.txt"
+                index.write_text(
+                    "".join(f"{source.name}/{key}\n" for key in sorted(before))
+                )
+                index.chmod(0o400)
+                row["adaptation"] = "Antigravity native file tools and path inventory"
+                row["inventory_hash"] = digest(index.read_bytes())
+        else:
             (workspace / "artifacts").mkdir()
             row["tree"] = stage(args, plan, entry, workspace, source, env)
         row["preparation_seconds"] = round(time.monotonic() - begin, 3)
@@ -258,9 +296,12 @@ def attempt(args, plan, entry, prompts):
                 plan["agents"][entry["agent"]],
                 readonly,
                 args.timeout,
+                args.relay,
             )
         )
         if readonly:
+            if snapshot(source) != before:
+                row["status"] = "source_modified"
             answer = folder / "answer.txt"
             row.update(
                 citations(answer.read_text() if answer.is_file() else "", source)
@@ -295,7 +336,7 @@ def launch(args, plan, prompts, schedule):
         raise ValueError("use a private directory (mode 700)")
     with (root / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if any(t["group"] != QA for t in plan["tasks"].values()):
+        if not args.relay and any(t["group"] != QA for t in plan["tasks"].values()):
             plan["gpus"] = {
                 uuid: dict(name=d["name"], driver=d["driver"])
                 for uuid, d in devices().items()
@@ -334,9 +375,13 @@ def main():
     parser.add_argument("--pith", type=Path, required=True)
     parser.add_argument("--current", default=CURRENT)
     parser.add_argument("--rill-rev", required=True)
-    parser.add_argument("--agent", choices=["codex", "claude"], action="append")
+    parser.add_argument("--agent", choices=["codex", "agy", "claude"], action="append")
     parser.add_argument("--codex-model", default=MODEL)
     parser.add_argument("--codex-effort", default=EFFORT)
+    parser.add_argument("--agy-model", default="gemini-4-neon-high")
+    parser.add_argument(
+        "--agy-effort", default="", help="default uses the selected model slug"
+    )
     parser.add_argument("--claude-model", default="claude-opus-4-7")
     parser.add_argument("--claude-effort", default="xhigh")
     parser.add_argument("--task", choices=list(TASKS), action="append")
@@ -350,8 +395,26 @@ def main():
     parser.add_argument(
         "--limit", type=int, help="maximum additional attempts to launch"
     )
+    parser.add_argument(
+        "--only-arm",
+        choices=ARMS,
+        help="pilot one arm while leaving the other arms missing",
+    )
+    parser.add_argument(
+        "--relay", action="store_true", help="unscored pilot with external devices"
+    )
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
+    if args.relay and (
+        not args.only_arm
+        or not args.prepare
+        or not args.task
+        or any(TASKS[t][0] == QA for t in args.task)
+        or args.heldout
+    ):
+        parser.error(
+            "--relay requires --prepare, one --only-arm and explicit executable tasks"
+        )
     if args.execute and not args.root:
         parser.error("--execute requires --root")
     if min(args.rounds, args.timeout, args.limit if args.limit is not None else 1) < 1:
@@ -364,6 +427,8 @@ def main():
         args.root = args.root.resolve()
     plan, prompts = freeze(args)
     schedule = list(order(plan["tasks"], plan["agents"], plan["rounds"]))
+    if args.only_arm:
+        schedule = [job for job in schedule if job["arm"] == args.only_arm]
     if args.execute:
         launch(args, plan, prompts, schedule)
     else:

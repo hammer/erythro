@@ -11,7 +11,7 @@ rev=$(git rev-parse HEAD)
 python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train --rill-rev "$rev"
 ~~~
 
-The default schedule is 20 tasks × 3 arms × 2 agents × 3 rounds, or **360 paid sessions if executed**. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the unmodified instructions, with only the framework field filled in. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Rill revision. Use full clones. The driver reads commits, ignoring working-tree edits.
+The default schedule is 20 tasks × 3 arms × 2 agents × 3 rounds, or **360 paid sessions if executed**. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the task text, with only the framework field filled in. Neon Q&A uses a short tool guide before this text, described below. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Rill revision. Use full clones. The driver reads commits, ignoring working-tree edits.
 
 | Tasks | Work |
 |---|---|
@@ -35,7 +35,11 @@ python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train \
 python benchmarks/ate/report.py "$root"
 ~~~
 
-Repeat with the same frozen arguments to resume. The driver preserves failed, interrupted and timed-out attempts. Codex uses the native session transcript and cross-checks final totals against CLI output. Claude combines blocks sharing a message ID. Input tokens include cache reads. The harness logs local timeouts and retains stderr when counters are missing. An unmeasured session gets no credit.
+The default agents are Codex and Gemini Neon. Pass --agent agy to try Neon alone in a separate directory or --agent claude for an alternative. Pin models with --codex-model and --agy-model. The default Neon slug includes high effort. Set --agy-effort only when you need a separate override. Keep the settings fixed within a run. Repeat the same command to resume. The driver preserves failed, interrupted, blocked and timed-out attempts.
+
+The source archive is read-only during Q&A. The driver compares its contents before and after each attempt. Neon runs with [session-local permissions](https://antigravity.google/docs/permissions/?tab=cli) for native file inspection. The driver denies commands, file writes, web and MCP access for Neon Q&A. A framework-independent guide asks the model to use native file tools. FILES.txt lists every path in the checkout so even agents with only read_file can navigate the repository. The manifest freezes the guide. Each attempt records hashes of the exact prompt and path list. Score this protocol as adapted even if the answer meets every content requirement. Check that the host supports the sandbox. [Headless Antigravity](https://antigravity.google/docs/cli/headless/) can exit successfully even when denied tool access. The harness flags those sessions separately from invalid citations. Account isolation is still required.
+
+Codex uses its session transcript and cross-checks final totals against CLI output. For Neon, count completed model replies, keyed by step index. The CLI's turn counter counts user turns. Reconcile model and auxiliary usage with final totals, retaining automatic checkpoint costs separately. Claude combines blocks sharing a message ID. Input tokens include cache reads. Compare only within an agent because tokenization and provider accounting vary. The harness logs local timeouts and retains stderr when counters are missing. An unmeasured session gets no credit.
 
 For the full comparison include additional unpublished tasks with --heldout /private/tasks.json. Supply a JSON object keyed by H1, H2 and so on, with a group of question-and-answer, operate-and-profile or new-features and a prompt containing the same framework placeholder as ATE. Escape literal braces as in ATE. Keep held-out tasks separate from the development mutations.
 
@@ -49,19 +53,39 @@ Use a dedicated host with eight initially idle H100s. The local active-time esti
 
 ## Grade and interpret
 
-Run the following after human review.
+Choose the review method before grading. For automated assessment, run an independent checker outside the agent workspace and collect its evidence. Use one machine decision per finished attempt. Running the report without evidence exposes costs and leaves decisions pending. Passing the path and line checks alone does not establish correctness.
+
+~~~sh
+python benchmarks/ate/report.py "$root" --machine-only --reviews /private/checks.json
+~~~
+
+An example input below records a rejection. Each review should identify the checker revision and give enough evidence to reproduce its decision.
+
+~~~json
+{
+  "Q5/agy/1/rill": [
+    {"reviewer":"checker@revision","verdict":"reject","citations":"The cited lines describe a declaration. No dispatch condition was identified."}
+  ]
+}
+~~~
+
+The resulting machine-report.json explicitly marks human validation as unsupported. Keep these findings separate from independently reviewed results. For a study using human adjudication instead, omit --machine-only.
 
 ~~~sh
 python benchmarks/ate/report.py "$root" --reviews /private/reviews.json
 ~~~
 
-Use attempt IDs from report.json as keys. Each value is a list of independent review records. Include reviewer, verdict (literal, adapted or reject), and the following nonempty evidence strings.
+Use attempt IDs from the report as keys. Each value is a list of independent review records. Include reviewer, verdict (literal, adapted or reject), and the following nonempty evidence strings.
 
 - Q&A requires citations. Trace each claim against the archived checkout. A line inside a file can still refer to the wrong code.
 - Operations require artifact. Rerun or reload the output independently. Document input provenance, task-specific checks and any hardcoded bypass.
 - Features require artifact, architecture, four_steps and sixty_four_steps. Verify all three feature rules in source, finite training progress and the exact run lengths.
 - Adapted decisions additionally require adaptation, explaining the change to the literal task.
 
-Two reviewers must agree. Request a third for a split decision. The report retains individual attempts, total observed cost, missing counter counts, accepted-attempt medians and separate literal and adaptation-inclusive scores. It excludes both clocks from Q&A. Missing human decisions or absent successful pairs withhold comparisons. Differences at zero baselines stay in raw units. For each agent and comparator, report each metric separately as one minus the ratio of task medians, then take the median across tasks within each category.
+In human review mode, two reviewers must agree. Request a third for a split decision. The report retains individual attempts, total observed cost, missing counter counts, accepted-attempt medians and separate literal and adaptation-inclusive scores. It excludes both clocks from Q&A. Missing decisions or absent successful pairs withhold comparisons. Differences at zero baselines stay in raw units. For each agent and comparator, report each metric separately as one minus the ratio of task medians, then take the median across tasks within each category.
 
 The target is at least 20% savings in turns, and 20% in both clocks on executable categories. Check success per task and require no category regression in context per turn or output tokens. Investigate individual timing regressions over 10%. This driver treats a category within five percentage points of a threshold as close and asks for five rounds. Plan those rounds before starting the confirmation run. A subset, a single agent, a missing held-out check or an unreviewed result cannot support a general win.
+
+## Pilot one arm on separate infrastructure
+
+Use --only-arm rill to try one implementation while keeping the omitted controls visible as missing. If the actual training runs on another machine and the launcher cannot measure its GPUs, --relay permits an unscored executable pilot. This requires an explicit task, arm and trusted preparation program. The program must supply the job submission and result retrieval interface. Keep host credentials and independent validation outside the agent workspace. A completed relay is labeled relay_pilot and excluded from successes. Submission latency and human review make its clocks incomparable.

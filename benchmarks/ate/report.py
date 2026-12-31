@@ -10,7 +10,7 @@ from run import write_json
 from suite import ARMS, FEATURE, QA, TASKS, order
 
 
-def verdict(group, reviews):
+def verdict(group, reviews, machine=False):
     """Require two independent judgments, with a third for a split decision."""
     if not reviews:
         return "pending"
@@ -34,6 +34,8 @@ def verdict(group, reviews):
         if not all(isinstance(item.get(k), str) and item[k].strip() for k in evidence):
             raise ValueError(f"review requires {evidence}")
         votes.append(decision)
+    if machine and len(votes) == 1:
+        return votes[0]
     if len(votes) > 3:
         raise ValueError("too many reviewers")
     for vote in votes:
@@ -42,7 +44,7 @@ def verdict(group, reviews):
     return "pending"
 
 
-def collect(root, plan, reviews):
+def collect(root, plan, reviews, machine=False):
     rows = []
     seen = set()
     for entry in order(plan["tasks"], plan["agents"], plan["rounds"]):
@@ -61,7 +63,9 @@ def collect(root, plan, reviews):
             for field in metrics(group):
                 if not math.isfinite(row[field]) or row[field] < 0:
                     raise ValueError(f"invalid {field} on {key}")
-            row["verdict"] = verdict(group, reviews.get(key, []))
+            row["verdict"] = verdict(group, reviews.get(key, []), machine)
+            if row.get("adaptation") and row["verdict"] == "literal":
+                row["verdict"] = "adapted"
         rows.append(row)
     if unknown := reviews.keys() - seen:
         raise ValueError(f"reviews outside the schedule {unknown}")
@@ -168,9 +172,9 @@ def evaluate(plan, rows, adapted):
     return {"meets_targets": eligible, "agents": result}
 
 
-def report(root, reviews):
+def report(root, reviews, machine=False):
     plan = json.loads((root / "manifest.json").read_text())
-    rows = collect(root, plan, reviews)
+    rows = collect(root, plan, reviews, machine)
     for row in rows:
         if plan["tasks"][row["task"]]["group"] == QA:
             for field in (
@@ -182,6 +186,8 @@ def report(root, reviews):
                 row.pop(field, None)
     return dict(
         protocol=plan,
+        assessment="external-machine-only" if machine else "independent-human",
+        human_validation="unsupported" if machine else "see review evidence",
         attempts=rows,
         literal=evaluate(plan, rows, False),
         including_adaptations=evaluate(plan, rows, True),
@@ -192,15 +198,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--reviews", type=Path)
+    parser.add_argument(
+        "--machine-only",
+        action="store_true",
+        help="one external machine review per attempt, no human validation",
+    )
     args = parser.parse_args()
     results = report(
-        args.root, json.loads(args.reviews.read_text()) if args.reviews else {}
+        args.root,
+        json.loads(args.reviews.read_text()) if args.reviews else {},
+        args.machine_only,
     )
-    write_json(args.root / "report.json", results)
+    output = "machine-report.json" if args.machine_only else "report.json"
+    write_json(args.root / output, results)
     print(
         json.dumps(
             {
                 "attempts": len(results["attempts"]),
+                "assessment": results["assessment"],
                 "missing": sum(r["status"] == "missing" for r in results["attempts"]),
                 "pending": sum(r["verdict"] == "pending" for r in results["attempts"]),
                 "literal": results["literal"]["meets_targets"],

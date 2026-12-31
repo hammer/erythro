@@ -9,7 +9,50 @@ import time
 from run import counters
 
 
-def command(agent, config, readonly, folder):
+def agy_readonly(workspace):
+    """Grant only source inspection for the duration of the Q&A invocation."""
+    if any(ch in str(workspace) for ch in "()*\n"):
+        raise ValueError("unsupported workspace path in permission rule")
+    return dict(
+        agentMode="",
+        toolPermission="request-review",
+        allowNonWorkspaceAccess=False,
+        enableTerminalSandbox=True,
+        permissions=dict(
+            allow=[f"read_file({workspace})"],
+            deny=[
+                "command(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)",
+            ],
+        ),
+    )
+
+
+def command(agent, config, readonly, folder, timeout):
+    if agent == "agy":
+        flags = (
+            ["--settings", json.dumps(agy_readonly(folder / "workspace"))]
+            if readonly
+            else ["--mode", "accept-edits"]
+        )
+        if config["effort"]:
+            flags.extend(["--effort", config["effort"]])
+        return [
+            "agy",
+            "--sandbox",
+            "--disable-slash-commands",
+            *flags,
+            "--model",
+            config["model"],
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            f"{timeout}s",
+            "--print",
+        ]
     if agent == "codex":
         return [
             "codex",
@@ -49,6 +92,60 @@ def command(agent, config, readonly, folder):
         "",
         "--disable-slash-commands",
     ]
+
+
+def agy_metrics(events, model):
+    """Measure Gemini model replies using only this invocation's stream."""
+    steps = {}
+    result = None
+    init = None
+    with events.open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event["event"] == "init":
+                if init is not None or event["init"]["model"] != model:
+                    raise ValueError("unexpected Antigravity session or model")
+                init = event["init"]
+            elif event["event"] == "step_update":
+                step = event["step_update"]
+                if step["state"] != "DONE" or "usage" not in step:
+                    continue
+                item = (step["step_type"], step["usage"])
+                if steps.setdefault(step["step_index"], item) != item:
+                    raise ValueError("Antigravity counters changed after DONE")
+            elif event["event"] == "result":
+                if result is not None:
+                    raise ValueError("multiple Antigravity results")
+                result = event["result"]
+    if init is None:
+        raise ValueError("missing Antigravity session")
+    if result is not None:
+        (events.parent / "answer.txt").write_text(result.get("response", ""))
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
+            actual = sum(usage.get(key, 0) for _, usage in steps.values())
+            if result["usage"].get(key, 0) != actual:
+                raise ValueError(f"Antigravity step and total {key} disagree")
+    replies = [usage for kind, usage in steps.values() if kind == "agent_response"]
+    if not replies:
+        raise ValueError("no measured Antigravity model responses")
+    cached = sum(u.get("cache_read_tokens", 0) for u in replies)
+    inputs = sum(u["input_tokens"] for u in replies) + cached
+    return dict(
+        calls=len(replies),
+        input=inputs,
+        cached_input=cached,
+        mean_input=round(inputs / len(replies), 2),
+        output=sum(u["output_tokens"] for u in replies),
+        auxiliary_input=sum(
+            u["input_tokens"] + u.get("cache_read_tokens", 0)
+            for k, u in steps.values()
+            if k != "agent_response"
+        ),
+        auxiliary_output=sum(
+            u["output_tokens"] for k, u in steps.values() if k != "agent_response"
+        ),
+        completed=bool(result and result["status"] == "SUCCESS"),
+    )
 
 
 def claude_metrics(events, model):
@@ -137,8 +234,8 @@ def run_session(proc, timeout, log, gpu):
     return row
 
 
-def invoke(folder, workspace, prompt, env, agent, config, readonly, timeout):
-    if not readonly:
+def invoke(folder, workspace, prompt, env, agent, config, readonly, timeout, relay):
+    if not readonly and not relay:
         if any(d["percent"] for d in devices().values()):
             raise ValueError("expected idle dedicated devices before the session")
     path = folder / "events.jsonl"
@@ -147,7 +244,7 @@ def invoke(folder, workspace, prompt, env, agent, config, readonly, timeout):
         (folder / "stderr").open("wb") as err,
         (folder / "devices.jsonl").open("w") as log,
         subprocess.Popen(
-            command(agent, config, readonly, folder) + [prompt],
+            command(agent, config, readonly, folder, timeout) + [prompt],
             cwd=workspace,
             stdin=subprocess.DEVNULL,
             stdout=events,
@@ -156,16 +253,28 @@ def invoke(folder, workspace, prompt, env, agent, config, readonly, timeout):
             start_new_session=True,
         ) as proc,
     ):
-        row = run_session(proc, timeout, log, not readonly)
+        row = run_session(proc, timeout, log, not readonly and not relay)
     try:
         if agent == "codex":
             row.update(counters(path, config["model"], config["effort"]))
+        elif agent == "agy":
+            row.update(agy_metrics(path, config["model"]))
         else:
             row.update(claude_metrics(path, config["model"]))
     except (ValueError, OSError, KeyError, StopIteration) as exc:
         (folder / "counter-error.txt").write_text(str(exc))
         if row["status"] == "finished":
             row["status"] = "unmeasured"
+    if agent == "agy":
+        # Soft denials still exit zero and return SUCCESS in headless mode.
+        notices = (folder / "stderr").read_text(errors="replace").lower().splitlines()
+        row["denial_notices"] = sum(
+            "headless" in line and "denied" in line for line in notices
+        )
+        if row["denial_notices"] and row["status"] == "finished":
+            row["status"] = "permission_blocked"
     if row["status"] == "finished" and not row["completed"]:
         row["status"] = "incomplete"
+    if relay and row["status"] == "finished":
+        row["status"] = "relay_pilot"
     return row

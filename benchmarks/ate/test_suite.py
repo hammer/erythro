@@ -143,3 +143,107 @@ class ThreeArmTrial(unittest.TestCase):
         self.assertEqual(record["status"], "timeout")
         self.assertGreater(record["seconds"], 0)
         self.assertNotEqual(record["exit_code"], 0)
+
+    def test_antigravity_uses_model_steps_and_reconciles_automatic_overhead(self):
+        def completed(idx, kind, x, y, cached):
+            usage = dict(input_tokens=x, output_tokens=y, cache_read_tokens=cached)
+            return dict(
+                event="step_update",
+                step_update=dict(
+                    step_index=idx, step_type=kind, state="DONE", usage=usage
+                ),
+            )
+
+        stream = [
+            dict(event="init", init=dict(model="neon")),
+            completed(1, "agent_response", 20, 7, 0),
+            dict(event="step_update", step_update=dict(step_type="tool", state="DONE")),
+            completed(3, "agent_response", 12, 8, 19),
+            completed(4, "checkpoint", 14, 1, 3),
+            dict(
+                event="result",
+                result=dict(
+                    response="done",
+                    status="SUCCESS",
+                    num_turns=1,
+                    usage=dict(input_tokens=46, output_tokens=16, cache_read_tokens=22),
+                ),
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "events"
+            events.write_text("".join(json.dumps(event) + "\n" for event in stream))
+            result = agents.agy_metrics(events, "neon")
+            self.assertEqual(result["calls"], 2)
+            self.assertEqual(result["input"], 51)
+            self.assertEqual(result["output"], 15)
+            self.assertEqual(result["auxiliary_input"], 17)
+            self.assertEqual(result["auxiliary_output"], 1)
+            self.assertEqual((events.parent / "answer.txt").read_text(), "done")
+            with self.assertRaises(ValueError):
+                agents.agy_metrics(events, "wrong-model")
+            stream.pop(1)
+            events.write_text("".join(json.dumps(event) + "\n" for event in stream))
+            with self.assertRaises(ValueError):
+                agents.agy_metrics(events, "neon")
+
+    def test_external_machine_assessment_never_implies_human_review(self):
+        decision = [
+            dict(
+                reviewer="checker-1", verdict="literal", citations="line-by-line check"
+            )
+        ]
+        self.assertEqual(report.verdict(suite.QA, decision), "pending")
+        self.assertEqual(report.verdict(suite.QA, decision, machine=True), "literal")
+        self.assertEqual(report.verdict(suite.QA, [], machine=True), "pending")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite.write_json(
+                root / "manifest.json",
+                dict(tasks={"Q5": dict(group=suite.QA)}, agents={"agy": {}}, rounds=1),
+            )
+            result = report.report(root, {}, machine=True)
+            self.assertEqual(result["human_validation"], "unsupported")
+            self.assertFalse(result["literal"]["meets_targets"])
+
+    def test_antigravity_file_only_mode_is_never_a_literal_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(
+                tasks={"Q5": dict(group=suite.QA)}, agents={"agy": {}}, rounds=1
+            )
+            entry = next(suite.order(plan["tasks"], plan["agents"], 1))
+            folder = root / entry["id"]
+            folder.mkdir(parents=True)
+            suite.write_json(
+                folder / "stats.json",
+                entry
+                | dict(
+                    status="finished",
+                    calls=4,
+                    mean_input=20,
+                    output=15,
+                    adaptation="guided native inspection",
+                ),
+            )
+            vote = {
+                entry["id"]: [
+                    dict(reviewer="checker", verdict="literal", citations="reviewed")
+                ]
+            }
+            rows = report.collect(root, plan, vote, machine=True)
+            self.assertEqual(rows[0]["verdict"], "adapted")
+            self.assertEqual(report.summarize(rows[:1], suite.QA, False)["accepted"], 0)
+            self.assertEqual(report.summarize(rows[:1], suite.QA, True)["accepted"], 1)
+
+    def test_modifying_workspace_is_detected_even_after_permissions_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file = root / "source"
+            file.write_text("fresh")
+            initial = suite.snapshot(root)
+            self.assertFalse(file.stat().st_mode & 0o222)
+            file.chmod(0o600)
+            file.write_text("changed")
+            self.assertNotEqual(initial, suite.snapshot(root))
+            root.chmod(0o700)
