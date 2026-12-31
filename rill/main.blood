@@ -85,7 +85,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
             .Compare(c) => std.json.encode(compare(p, c)?)
             .Probe(request) => balance_probe(p, request)?
             .Sample(recipe) => sample(p, recipe)?
-            .Pipeline(plan) => std.json.encode(pipeline(p, plan)?)
+            .Pipeline(plan) => provide { std.tasks.PoolTasks } { std.json.encode(pipeline(p, plan)?) }
         }
         std.sys.Stdio.write_out(output)?
     }
