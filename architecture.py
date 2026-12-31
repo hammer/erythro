@@ -70,8 +70,27 @@ def batches(options, mesh, source, validation_batches):
     return [belay.batch_on_mesh(belay.example(row, 0), mesh) for row in [*rows, *test]]
 
 
+def training_orders(steps, shuffle_seeds):
+    """Keep the training examples fixed while varying optimizer update order."""
+    orders = {"original": list(range(steps))}
+    for seed in shuffle_seeds:
+        order = np.random.default_rng(seed).permutation(steps).tolist()
+        if str(seed) in orders or order in orders.values():
+            raise ValueError(f"seed {seed} repeats a training batch order")
+        orders[str(seed)] = order
+    return orders
+
+
 def run_candidate(
-    engine, options, mesh, data, *, overlap=False, strict_training=False, extra_seeds=()
+    engine,
+    options,
+    mesh,
+    data,
+    *,
+    overlap=False,
+    strict_training=False,
+    extra_seeds=(),
+    shuffle_seeds=(),
 ):
     """Run an independent donated trainer with identical initialization and scoring."""
     if (
@@ -90,6 +109,8 @@ def run_candidate(
         raise ValueError(
             "the independent runner requires a static candidate and its own data"
         )
+    orders = training_orders(options.steps, shuffle_seeds)
+    seeds = [options.seed, *extra_seeds]
     start = perf_counter()
     m, config, optimizer_config = belay.dense_recipe(options, mesh)
     dtype = jnp.bfloat16 if options.compute == "bf16" else jnp.float32
@@ -173,11 +194,12 @@ def run_candidate(
     else:
         memory = belay.footprint(step.memory_analysis())
 
-    def trial(state, seed, start, initialized):
+    def trial(state, seed, order, start, initialized):
+        train_batches = [data[index] for index in orders[order]]
         if engine == "jax":
             leaves, tree = jax.tree.flatten(state)
             prepared = perf_counter()
-            for batch in data[: options.steps]:
+            for batch in train_batches:
                 leaves, metrics, _ = step(leaves, batch)
             jax.block_until_ready((leaves, metrics))
             trained = perf_counter()
@@ -186,10 +208,10 @@ def run_candidate(
             # The mapping only aliases initial buffers that are not needed after donation.
             params = state.params
             weights = project(state)
-            args = resident.place(weights, first)
+            args = resident.place(weights, train_batches[0])
             jax.block_until_ready(args)
             prepared = perf_counter()
-            result = resident.run(args, data[: options.steps])
+            result = resident.run(args, train_batches)
             jax.block_until_ready(result)
             trained = perf_counter()
             # Shape-only primal avoids retaining a donated buffer during transposition.
@@ -205,6 +227,7 @@ def run_candidate(
             raise ArithmeticError(score)
         return dict(
             seed=seed,
+            order=order,
             loss=score,
             validation_losses=losses,
             init=initialized - start,
@@ -215,15 +238,19 @@ def run_candidate(
             elapsed=end - start,
         )
 
-    trials = [trial(state, options.seed, start, initialized)]
-    del state
+    trials = []
+    for order in orders:
+        for seed in seeds:
+            if trials:
+                begin = perf_counter()
+                state = jax.block_until_ready(initialize(init_key(seed)))
+                initialized = perf_counter()
+            else:
+                begin = start
+            trials.append(trial(state, seed, order, begin, initialized))
+            del state
     if overlap:
         trials[0]["init"] = None
-    for seed in extra_seeds:
-        begin = perf_counter()
-        fresh = jax.block_until_ready(initialize(init_key(seed)))
-        trials.append(trial(fresh, seed, begin, perf_counter()))
-        del fresh
 
     def total(field):
         return sum(t[field] for t in trials)
@@ -238,7 +265,8 @@ def run_candidate(
         recipe=dict(
             config=config,
             strict_training=strict_training,
-            initialization_seeds=[options.seed, *extra_seeds],
+            initialization_seeds=seeds,
+            training_orders=orders,
             jax_version=jax.__version__,
             attention=options.attention,
             reference_window_bounds=options.reference_window_bounds,
@@ -279,6 +307,14 @@ def main():
         type=int,
         default=[],
         help="reuse each executable on a fresh initialization and unchanged data, repeatable",
+    )
+    p.add_argument(
+        "--shuffle-batches",
+        type=int,
+        action="append",
+        default=[],
+        metavar="SEED",
+        help="repeat all initializations on a permutation of the same training batches",
     )
     p.add_argument("--engine", choices=("jax", "erythro"), required=True)
     p.add_argument(
@@ -342,6 +378,7 @@ def main():
                 overlap=args.overlap,
                 strict_training=args.strict_training,
                 extra_seeds=args.extra_init_seed,
+                shuffle_seeds=args.shuffle_batches,
             )
             print(
                 json.dumps(

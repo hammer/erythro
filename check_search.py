@@ -18,6 +18,7 @@ def check(engine, mesh, options, data):
         overlap=True,
         strict_training=True,
         extra_seeds=(7,),
+        shuffle_seeds=(11,),
     )["trials"]
     # Keep the data fixed even when the standalone initializer uses seed 7.
     cold = architecture.run_candidate(
@@ -37,6 +38,22 @@ def check(engine, mesh, options, data):
         equal_nan=False,
         err_msg=f"fresh and reused {engine} disagree",
     )
+    # Check the third trial against an independent reorder with the original key.
+    order = np.random.default_rng(11).permutation(options.steps)
+    shuffled = [data[i] for i in order] + data[options.steps :]
+    replay = architecture.run_candidate(
+        engine, options, mesh, shuffled, strict_training=True
+    )["trials"][0]
+    if trials[0]["loss"] == trials[2]["loss"]:
+        raise AssertionError(f"{engine} ignored batch order")
+    np.testing.assert_allclose(
+        trials[2]["validation_losses"],
+        replay["validation_losses"],
+        rtol=1e-6,
+        atol=1e-6,
+        equal_nan=False,
+        err_msg=f"wrong training order or held-out batches in {engine}",
+    )
     return [trial["validation_losses"] for trial in trials]
 
 
@@ -55,5 +72,5 @@ if __name__ == "__main__":
             equal_nan=False,
         )
         print(
-            "Fresh and reused trainers agreed for both seeds on three validation batches."
+            "Fresh and reused trainers agreed across seeds and training orders on three validation batches."
         )

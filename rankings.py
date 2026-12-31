@@ -97,22 +97,33 @@ def compare(runs):
 
     # A screen should retain the best Grug design. Report the largest missed
     # improvement over all pairings of repeats, keeping exact ties at the cutoff.
-    def regret(screen, control, k):
+    def replay(screen, control, k):
         cutoff = sorted(row["loss"] for row in screen.values())[k - 1]
         selected = [name for name in base if screen[name]["loss"] <= cutoff]
         best = min(row["loss"] for row in control.values())
-        return min(control[name]["loss"] for name in selected) - best
+        missed = min(control[name]["loss"] for name in selected) - best
+        # Recorded candidate times omit cold costs if the first design is skipped.
+        full = sum(row["elapsed"] for row in control.values())
+        confirm = sum(control[name]["elapsed"] for name in selected)
+        screen_time = sum(row["elapsed"] for row in screen.values())
+        return missed, screen_time + confirm, full - confirm
 
-    worst_regret = {
-        k: max(
-            regret(screen, control, k)
+    worst_regret, confirmation = {}, {}
+    for k in range(1, len(base) + 1):
+        estimates = [
+            replay(screen, control, k)
             for screen in groups["erythro"]
             for control in groups["jax"]
+        ]
+        missed, combined, budget = zip(*estimates, strict=True)
+        worst_regret[k] = max(missed)
+        confirmation[k] = dict(
+            combined_seconds=[min(combined), max(combined)],
+            break_even_screen_seconds=[min(budget), max(budget)],
         )
-        for k in range(1, len(base) + 1)
-    }
     return dict(
         worst_grug_loss_missed=worst_regret,
+        confirmation_replay=confirmation,
         seed=anchor["seed"],
         data_hash=anchor["data_hash"],
         repeated=all(len(trials) >= 2 for trials in groups.values()),
@@ -124,31 +135,72 @@ def compare(runs):
 
 
 def compare_initializations(runs):
-    """Pair initializations by seed without mixing them with process repeats."""
+    """Keep process repeats separate from initialization and training order."""
     means = compare(runs)
-    seeds = next(iter(runs[0].values()))["recipe"]["initialization_seeds"]
+    anchor = next(iter(runs[0].values()))
+    recipe = anchor["recipe"]
+    seeds = recipe["initialization_seeds"]
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("expected distinct model initialization seeds")
-    paired = {seed: [] for seed in seeds}
+    original = list(range(anchor["steps"]))
+    orders = recipe.get("training_orders", {"original": original})
+    if (
+        orders.get("original") != original
+        or any(sorted(indices) != original for indices in orders.values())
+        or len(set(map(tuple, orders.values()))) != len(orders)
+    ):
+        raise ValueError("expected distinct permutations of the training batches")
+    grid = list(itertools.product(orders, seeds))
     for run in runs:
         for row in run.values():
-            if [t["seed"] for t in row["trials"]] != seeds:
-                raise ValueError("initialization sets differ")
-        for index, seed in enumerate(seeds):
-            paired[seed].append(
-                {
-                    name: row
-                    | {
-                        "loss": row["trials"][index]["loss"],
-                        "elapsed": row["trials"][index]["elapsed"],
-                    }
-                    for name, row in run.items()
-                }
+            if any(
+                row["recipe"].get(k) != recipe.get(k)
+                for k in ("initialization_seeds", "training_orders")
+            ):
+                raise ValueError("different trial designs across candidates")
+            trials = row["trials"]
+            if [(t.get("order", "original"), t["seed"]) for t in trials] != grid:
+                raise ValueError("initialization or batch order sets differ")
+            if any(
+                not math.isfinite(t["loss"]) or not 0 < t["elapsed"] < math.inf
+                for t in trials
+            ):
+                raise ValueError("invalid trial")
+            if not math.isclose(
+                row["loss"], sum(t["loss"] for t in trials) / len(grid)
+            ):
+                raise ValueError("trial losses do not match the reported mean")
+
+    def subset(indices):
+        def aggregate(row):
+            trials = [row["trials"][i] for i in indices]
+            return row | dict(
+                loss=sum(t["loss"] for t in trials) / len(indices),
+                elapsed=sum(t["elapsed"] for t in trials),
             )
-    return dict(
+
+        return compare(
+            [{name: aggregate(row) for name, row in run.items()} for run in runs]
+        )
+
+    result = dict(
         means=means,
-        by_initialization={seed: compare(rows) for seed, rows in paired.items()},
+        by_initialization={
+            seed: subset(range(i, len(grid), len(seeds)))
+            for i, seed in enumerate(seeds)
+        },
     )
+    if len(orders) > 1:
+        result["by_order"] = {}
+        for i, order in enumerate(orders):
+            indices = range(i * len(seeds), (i + 1) * len(seeds))
+            result["by_order"][order] = dict(
+                means=subset(indices),
+                by_initialization={
+                    seed: subset([j]) for seed, j in zip(seeds, indices, strict=True)
+                },
+            )
+    return result
 
 
 if __name__ == "__main__":
@@ -157,7 +209,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--by-initialization",
         action="store_true",
-        help="compare the means and each matching seed on the same data separately",
+        help="compare overall means, matched seeds and training batch orders",
     )
     args = parser.parse_args()
     analyze = compare_initializations if args.by_initialization else compare
