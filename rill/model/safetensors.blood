@@ -273,6 +273,8 @@ priv struct DeepSeekConfig {
     rope_scaling: YarnConfig = YarnConfig {}
     first_k_dense_replace: u64
     moe_intermediate_size: u64
+    moe_layer_freq: u64 = 1
+    scoring_func: str = "softmax"
     n_routed_experts: u64
     n_shared_experts: u64
     num_experts_per_tok: u64

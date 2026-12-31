@@ -83,6 +83,7 @@ def verify(root, plugin):
         attn_implementation="eager",
     )
     assert not any(info.values()), info
+    assert model.config.moe_layer_freq == 1 and model.config.scoring_func == "softmax"
     tokens = torch.arange(32, 49).unfold(0, 9, 8)
     error = verify_export(plugin, recipe, model, tokens, original["loss"])
     recipe["trial"]["initial_weights"] = "hf"
