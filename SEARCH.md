@@ -1,0 +1,57 @@
+# Compare architecture decisions
+
+A useful speedup gets the same promising candidates to the next stage sooner. [Issue #9](https://github.com/hammer/erythro/issues/9) tracks end-to-end trials. [Belay setup](BELAY.md#install) pins the reference code and dependencies. Run `blood build --release` again after editing Blood.
+
+## Check the harness
+
+```sh
+export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8
+for engine in jax erythro; do
+    .venv/bin/python architecture.py --engine "$engine" --overlap --validation-batches 4 \
+        --candidate base= --candidate 'deeper=--layers 3 --rope half --kv-heads 1 --attn-output-gate' \
+        -- --tiny --batch 16 --steps 4 --warmup 1 --compute fp32 --scan-layers \
+        --link-loss --link-attention --link-embedding >"tiny-$engine.log"
+done
+.venv/bin/python rankings.py tiny-{jax,erythro}.log
+unset JAX_PLATFORMS JAX_NUM_CPU_DEVICES
+```
+
+Each invocation runs **one** trainer. Each candidate starts from its own Grug initialization with a common seed. The same batches train every candidate in order. Erythro converts the final weights back to Grug. Both use the same Grug scorer without the training z-loss. The tiny example uses synthetic tokens to check the mechanics.
+
+## Try six edits on a public code sample
+
+Use [one idle GPU host](BELAY.md#set-up-one-h100-host) with the same checkout on each run. The example uses eight H100s. Run the processes sequentially. Allow one process to finish before the next one allocates GPU memory.
+
+```sh
+set -e
+run_search() {
+    local engine=$1 seed=$2 trial=$3
+    .venv/bin/python architecture.py --engine "$engine" --levanter "$BELAY/lib/levanter" \
+        --overlap --validation-batches 8 --candidate base= --candidate 'deep=--layers 8' \
+        --candidate 'half=--rope half' --candidate 'narrow=--hidden 1024' \
+        --candidate 'kv1=--kv-heads 1' --candidate 'gate=--attn-output-gate' \
+        -- --seed "$seed" --fresh --batch 16 --length 512 --steps 24 \
+        --attention gpu_fa4_cute --scan-layers --link-attention --link-loss \
+        --link-embedding --vocab-tile 2048 >"$seed-$engine-$trial.log"
+}
+for seed in 17 31; do
+    run_search erythro "$seed" 1
+    run_search jax "$seed" 1
+    run_search jax "$seed" 2
+    run_search erythro "$seed" 2
+    .venv/bin/python rankings.py "$seed"-{jax,erythro}-{1,2}.log
+done
+```
+
+[The runner](architecture.py) fits a 16,384-entry byte BPE vocabulary on Levanter’s Python sources in `src`. It shuffles files for training and reserves `tests` for validation. It takes the first nonoverlapping batches from the held-out stream and averages their batch losses equally. Scores, masks and segment IDs depend on the source revision. Use a clean pinned checkout. Headers and APIs may repeat between files. Larger models also do more work per token. This proxy measures a search workflow. The [release comparison](BELAY.md#what-would-qualify-as-a-belay-comparison) needs separate data and compute controls.
+
+For the [original short sweep](https://github.com/hammer/erythro/issues/9#issuecomment-8239667783), omit `--overlap --validation-batches 8`. This uses serial compilation and a single held-out batch. With `--overlap`, the initializer, trainer and scorer can compile concurrently. Scorer and trainer tracing stays ordered because library initialization can race. The shared interval appears once in `prepare`. The separate `init` field is null in this mode.
+
+Add `--strict-training` before the `--` separator for a second set of logs. This disables XLA excess precision for the training executable while keeping initialization and scoring fixed. Run the comparison separately for each policy. Include a production Grug control, since changing arithmetic can alter its answers too.
+
+## Read the comparison
+
+- The clock starts before constructing a candidate. It includes initialization, compilation, placement of state, all training updates, conversion back to Grug and validation. It ends at the host loss. Imports, the Blood build, tokenization, shared batch staging and the input fingerprint are outside it. Charge for those separately when comparing source edits. Keep candidate order fixed to charge first-use setup to the same design.
+- [The comparison tool](rankings.py) checks order, seed, step count, model, input fingerprint and recorded recipe. Verify the expected number of candidates and successful process exits. A shared truncated prefix could otherwise look complete. Keep one timing policy per comparison. Use fresh logs from one checkout.
+- Lower loss wins. Within each trainer, a pair is unresolved if the observed ranges overlap. When either trainer is uncertain, the pair is counted once as unresolved. Disjoint ranges in opposite orders count as a reversal. Possible winners have a minimum no worse than the smallest maximum. These are descriptive ranges. They are very narrow with few repeats. `repeated: false` means at least one trainer has only a single observation.
+- Replicate across seeds and orders. Report how often a shortlist contains Grug’s winner alongside time, memory and failures. A [second seed](https://github.com/hammer/erythro/issues/9#issuecomment-8239881206) changed the winner between trainers. Confirm finalists in Grug before discarding nearby alternatives.

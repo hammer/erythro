@@ -4,38 +4,40 @@
 
 Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It builds a model, differentiates it, and sends a [StableHLO](https://openxla.org/stablehlo/spec) program to XLA. On CPU it trains a two-layer decoder ported from [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter). On eight H100s it runs the dense [Marin Belay vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69) training step. [blax](https://github.com/esshka/blax) inspired the project. Erythro was written from scratch.
 
-[Run a first example](#try-it-on-cpu) · [Reproduce Belay](BELAY.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/2) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
+[Run a first example](#try-it-on-cpu) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
 
-## What got faster?
+## Can it pick the right architecture sooner?
 
-The biggest GPU gain came from **reusing Marin’s attention kernel**. In a [four-way test](https://github.com/hammer/erythro/issues/2#issuecomment-8238773044), linking Grug’s FlashAttention-4 (FA4) into Erythro more than halved the time per step. Grug is Marin’s JAX implementation of the training recipe. Both paths still use JAX’s device runtime and the same XLA compiler.
+**Keep Grug as the deciding trainer.** Grug is Marin’s JAX implementation. Erythro can screen dense variants, compare individual updates and test kernel changes. Both paths use JAX’s device runtime and XLA. Several of the fastest Erythro configurations also import Grug’s kernels.
 
-| Eight H100s, one [720-step synthetic run](https://github.com/hammer/erythro/issues/2#issuecomment-8238836665) | Erythro with linked FA4 | Grug with FA4 |
-| --- | ---: | ---: |
-| Median step after five warmups | **61.39 ms** | 65.57 ms |
-| Token positions per second at that median | **8.54 million** | 8.00 million |
-| Estimated memory per GPU | 16.39 GiB | **3.82 GiB** |
+The [architecture experiment](SEARCH.md) trains six small models on Levanter source code. It scores each on held-out test files. In the [first sweep](https://github.com/hammer/erythro/issues/9#issuecomment-8239667783) Erythro and Grug agreed on all 15 pairwise choices. With [a different seed](https://github.com/hammer/erythro/issues/9#issuecomment-8239881206) they agreed on nine. Grug preferred the attention output gate. Erythro narrowly preferred the base model. The two sweeps each took about 56 seconds per trainer on eight H100s. Repeating Grug changed two rankings even at fixed seed. Carry several finalists into confirmation runs.
 
-The run used 35.7 million parameters, BF16 compute, batch 128 and sequence length 4,096. Each update synchronized before the next. The timings exclude compilation, input preparation and validation. Memory is XLA’s estimate. The two implementations received identical random tokens and started from identical weights.
+## Where does Erythro save time or memory?
 
-**Keep JAX for production.** In that run the distance between the final weights was 69% of the Grug weight norm. [Matched replays](https://github.com/hammer/erythro/issues/2#issuecomment-8239078859) also found differences larger than Grug’s own repeat variation on individual updates. Matching training loss alone would miss them. The release training stream and all 16 Paloma validation splits are still untested.
+The [matched systems test](https://github.com/hammer/erythro/issues/6#issuecomment-8239627516) holds FlashAttention-4 (FA4) fixed. All rows use fresh synthetic tokens, BF16, batch 128 and length 4,096 on eight H100s. The median covers 32 synchronized updates after five warmups. Each row had its own Grug control.
+
+| Erythro configuration | Step | Grug step | Estimated GiB per GPU | Grug GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Unrolled, linked attention | 61.00 ms | 65.59 ms | 16.39 | 3.82 |
+| Also link loss and embedding gradient | **52.57 ms** | 64.94 ms | 10.56 | 3.82 |
+| Also loop over layers | 65.18 ms | 64.61 ms | 3.83 | 3.82 |
+| Also reduce the loss tile to 2,048 | 65.81 ms | 64.32 ms | **2.56** | 3.82 |
+
+The fastest step saved 19% of its control’s time. It needed 2.76 times as much estimated memory. The smallest configuration saved 33% in XLA’s memory estimate while taking 2.3% longer. Grug kept its release loss tile throughout. Compilation, input preparation and validation are outside this timer.
+
+[Two-way replay](https://github.com/hammer/erythro/issues/2#issuecomment-8239801932) found that even from identical weights and moments, individual updates can differ substantially. Disabling XLA excess precision on both trainers shrank some discrepancies and also moved the Grug control. Track gradient drift and rankings alongside speed. The [release data test](BELAY.md#what-would-qualify-as-a-belay-comparison) remains open.
 
 ## Choose the experiment that matches your edit
 
-| What changes? | What to try | Measured result |
-| --- | --- | --- |
-| Query scaling | `--runtime-scale --edit 1.125 --edit 0.875` | After the first compile, [two GPU updates](https://github.com/hammer/erythro/issues/2#issuecomment-8238976977) took 121 ms for Erythro and 131 ms for Grug. Both skip compilation. |
-| A short trial requiring recompilation | `--attention gpu_fa4_cute --link-attention --scan-layers` | Across [eight warm static edits](https://github.com/hammer/erythro/issues/2#issuecomment-8239140287), Erythro reached two updates in 2.08 s versus Grug’s 2.44 s. The edits forced recompilation at fixed shape. |
-| A full-length training run | `--attention gpu_fa4_cute --link-attention` | Fastest sustained step tested. Adding `--scan-layers` cut estimated memory to 9.72 GiB but increased the median step to 71.8 ms in the short run. |
-| Optimizer source | `.venv/bin/python edit_workflow.py` | [Two tiny CPU source edits](https://github.com/hammer/erythro/issues/2#issuecomment-8238559526) favored Grug after charging for Blood rebuilds. The two depth changes favored Erythro. |
-
-The loop matters most when XLA must compile a new graph. For the same eight static edits with the layers unrolled, Erythro took [3.56 s through two updates](https://github.com/hammer/erythro/issues/2#issuecomment-8238976977) against Grug’s 2.50 s. The loop brought Erythro down to 2.08 s.
-
-At 24 layers, [a CPU probe](https://github.com/hammer/erythro/issues/2#issuecomment-8238417436) found that the loop cut graph construction through parsing from 134 to 11 ms. Converting that text to MLIR bytecode added more time than it saved, so direct compilation still takes text. A small graph can still be expensive to run. With the original materialized attention, switching on the loop at full length slowed Erythro from 142 to 709 ms per step. Keep this combination for diagnosis.
-
-Follow the [Belay guide](BELAY.md) for the pinned Marin checkout, extra packages, runnable comparisons and measurement definitions. The edit timers include lowering, compilation when needed, and synchronized updates. They exclude shared state initialization and data transfer. The [CPU gradient check](test_runtime.py), [edit check](check_edits.py) and [restart check](check_belay.py) need no GPU.
-
-## Try it on CPU
+| What changes? | What to try |
+| --- | --- |
+| Architecture or optimizer | [Run a candidate sweep](SEARCH.md). Try [attention variants, packed convolution and grouped MuonH](VARIANTS.md). |
+| Query scaling | `--runtime-scale --edit 1.125 --edit 0.875`. Both trainers [reuse compiled executables](https://github.com/hammer/erythro/issues/2#issuecomment-8238976977). |
+| Layer stack | `--scan-layers` shrinks a uniform graph. On [eight warm static edits](https://github.com/hammer/erythro/issues/2#issuecomment-8239140287) at fixed shape, Erythro reached two updates in 2.08 s versus 2.44 s for Grug. |
+| Optimizer source | `.venv/bin/python edit_workflow.py` includes the Blood rebuild. [Two CPU source changes](https://github.com/hammer/erythro/issues/2#issuecomment-8238559526) favored Grug. |
+| Arrays and gradients | [Check custom derivatives, loops, rematerialization, distributed shards and Block AttnRes](ARRAYS.md). |
+| GPU kernels | [Bind a CPU or CUDA function and its pullback](FFI.md). |
+| Expert parallelism | [Compare routing, capacity drops, gradients and optimizer state](EXPERTS.md). Check [MXFP8 encoding and simulated products](MXFP8.md) separately. |## Try it on CPU
 
 Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, Python 3.12 and uv. The core example needs no Marin checkout, pretrained weights, GPU or cloud account.
 
@@ -80,8 +82,8 @@ flowchart TD
   A["Blood model and optimizer"] --> B["Typed equations and derivatives"]
   B --> C["StableHLO with mesh layouts"]
   C -->|Built-in attention| D["XLA compilation"]
-  C -->|Linked attention| E["MLIR linker"]
-  F["Grug attention and backward pass via JAX"] --> E
+  C -->|Linked kernels| E["MLIR linker"]
+  F["Grug attention, loss and embedding derivative via JAX"] --> E
   E --> D
   D --> G["Reusable executable on CPU or GPU"]
 ```
@@ -98,6 +100,6 @@ For smaller workloads, see [Snowball expert routing](snowball.blood), [Mochi pol
 
 ## Scope
 
-The examples use static shapes, trusted inputs and one local process. Use valid token IDs and contiguous documents with distinct segment IDs for linked FA4. The first-order layer loop is specific to a uniform decoder stack. General Python tracing, arbitrary loop differentiation, multi-host training, distributed checkpoints and a full MoE Belay run remain open.
+The examples use static shapes and trusted inputs. The paired Belay trainer runs in one process. The [distributed runtime](ARRAYS.md) has exercised a donated update, embedding gradients and a small decoder across two hosts. Use valid token IDs and contiguous documents with distinct segment IDs for linked FA4. The first-order layer loop is specific to a uniform decoder stack. General Python tracing, arbitrary loop differentiation, multi-host Belay training, distributed checkpoints and a full MoE Belay run remain open.
 
 Blood is pre-alpha. The runtime and linker use version-sensitive JAX and MLIR interfaces. Use [the pinned setup](BELAY.md) for comparisons. [Issue #1](https://github.com/hammer/erythro/issues/1) tracks training and validation on the actual Belay data.

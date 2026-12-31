@@ -2,9 +2,7 @@
 
 The first target is [vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69). Erythro emits a differentiated StableHLO training step from Blood. [The paired driver](belay.py) runs it alongside Marin’s donated Grug JAX step on the same local devices. Both receive independent copies of the same initialized parameters and AdamW state. JAX, jaxlib and XLA still provide device access, compilation and execution.
 
-Start with `--attention gpu_fa4_cute --link-attention` for the fastest Erythro configuration measured on eight H100s. The [four-way test](https://github.com/hammer/erythro/issues/2#issuecomment-8238773044) found a large slowdown when combining a layer loop with materialized attention. The defaults preserve the [original baseline](https://github.com/hammer/erythro/issues/1#issuecomment-8237555073). All published timings use synthetic inputs. A release comparison needs the same training stream and a held-out Paloma evaluation for both models.
-
-## Install
+For dense GPU work, start with `--attention gpu_fa4_cute --link-attention --link-loss --link-embedding`. The linked kernels use Grug’s JAX lowering inside Blood’s model and optimizer. [The timing and memory table](README.md#where-does-erythro-save-time-or-memory) compares unrolled and looped variants. [Search experiments](SEARCH.md) include a held-out score. They use public code as a proxy. The release comparison needs the matching training and evaluation data.## Install
 
 Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 18, uv and Python 3.12. Run from the Erythro repository. Use a new sibling directory for the pinned Marin checkout. These commands import the local sources directly because the driver uses private functions from this release.
 
@@ -148,7 +146,30 @@ Synthetic inputs have a repeated ID at the start of each row and an EOS boundary
 
 To inspect the memory effect of gradient accumulation without running updates, use `run_belay --compile-only --microbatches 4`. Repeat with one, two or eight microbatches in separate processes. This only compiles Erythro. It cannot predict allocation failures caused by other users of the device heap.
 
+### Compare the linked output layer
+
+The [loss linker](packed.py) imports Grug’s fused output projection, cross-entropy and gradients. It divides the weighted sum by the total score weight with a safe denominator for a fully masked batch. `--link-embedding` uses Grug’s scatter derivative with local rounding before the collective. Check the derivatives independently before running a model.
+
+```sh
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_loss.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_embedding.py
+JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=1 .venv/bin/python check_belay.py --linked --paloma-fixture
+```
+
+The third command checks a three-layer decoder, restarts after four updates and scores all 16 labels on synthetic caches. Use `--require-paloma` for coverage on a real run. The guard checks the pinned tag set, distinct root strings and finite macro scores. It cannot verify data provenance.
+
+For a full-shape systems run on eight H100s, use the GPU environment above.
+
+```sh
+.venv/bin/python belay.py --batch 128 --length 4096 --fresh --steps 37 --warmup 5 \
+    --attention gpu_fa4_cute --link-attention --link-loss --link-embedding
+```
+
+The default vocabulary tile is 8,192. Add `--scan-layers --vocab-tile 2048` to trade some speed for a lower allocation. The tile setting affects only Erythro. Hold the Grug tile constant when reproducing the table.
+
 ### Diagnose an update
+
+Use `--audit --replay both --trigger 0.5` to measure both incoming states and include repeated Grug updates. The audit records gradient norms, clipping and embedding moments. It captures the first threshold crossing on each path. `--replay precision` adds a second pair compiled with XLA excess precision disabled, starting from the same default Grug state. Compare `strict_pair` with the ordinary Erythro replay. `grug_delta` measures the effect of changing precision on Grug alone. Compare absolute parameter distances across policies because the relative denominator is the respective Grug update. The [same-state test](https://github.com/hammer/erythro/issues/2#issuecomment-8239965727) shows why. Diagnostic copies and synchronization invalidate performance comparisons.
 
 ```sh
 XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async run_belay --fresh --first jax --replay heads
@@ -186,6 +207,6 @@ A second option is to pass `--microbatches 4` on both the save and resume comman
 ### What would qualify as a Belay comparison?
 
 1. Run where the approved data lives. Use [the release’s document-shuffled `v16384_shuf` training cache](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/launch.py#L145-L154) and `hero-bpe-v16384`. Check cache provenance, tokenizer metadata and the first examples against Grug. Keep one microbatch for the primary comparison. Averaging microbatch means can change the objective with unequal loss weights.
-2. Supply `--train-cache PATH` and a separate `--eval-cache paloma/SUBSET=ROOT` for **every** [Paloma split](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/datasets/paloma.py#L25-L45) from the `2026.09.17` detokenized release. The driver checks that each requested tag loads. A partial list still yields a partial macro average. Verify all 16 splits independently.
+2. Supply `--train-cache PATH` and a separate `--eval-cache paloma/SUBSET=ROOT` for **every** [Paloma split](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/datasets/paloma.py#L25-L45) from the `2026.09.17` detokenized release. The driver checks that each requested tag loads. Add `--require-paloma` to reject a partial list. Verify all 16 splits independently.
 3. Run `--steps 720` and compare final `eval/paloma/macro_loss` and `eval/paloma/macro_bpb` across paired seeds. [Both parameter sets use Grug’s evaluator](belay_state.py) at compute precision with no training z-loss. Repeating native Grug runs establishes the variation to compare against. Report subdomain changes and runtime together.
 4. Separately time the complete researcher workflow, including builds, startup, loading, checkpoints and evaluation. Measure sustained asynchronous training separately. This driver deliberately synchronizes each update to compare the two implementations.
