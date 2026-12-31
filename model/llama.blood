@@ -22,6 +22,18 @@ pub fn Llama.has_lookahead(model: Llama) -> bool {
     model.deepseek is .Some(_) || model.shifted_labels
 }
 
+/// True when the model matches standard Hugging Face `LlamaForCausalLM` weights and math.
+pub fn Llama.is_hf_llama(m: Llama) -> bool {
+    if m.deepseek is .Some(_) { return false }
+    let v = m.variants
+    v.moe_experts == 0 && !v.layer_scale && !v.attn_xsa && !v.attn_output_gate &&
+        !v.qk_norm && !v.embed_norm && v.rope_global_layers && v.rope_full_head &&
+        !v.embed_gated_norm && !v.sublayer_gated_norm && !v.final_gated_norm &&
+        v.sliding_window == 0 && v.mla_latent == 0 && !v.mla_key_offset &&
+        !v.mla_k_norm && !v.mla_q_norm && !v.sconv_k && !v.sconv_attn && !v.sconv_mlp &&
+        v.attn_res_blocks == 0
+}
+
 /// Master weights and loss stay in FP32. Upcast rotates before widening Q and K.
 @derive(Copy)
 pub enum Precision { Full, Mixed, MixedUpcast }
@@ -334,7 +346,7 @@ priv fn embed_tokens(mut bank: Parameters, c: Llama, tokens: Tensor) -> Tensor n
         } else {
             embeddings.rows_accumulating(tokens, .F32)
         }
-        if c.deepseek is .Some(_) {
+        if c.deepseek is .Some(_) || !c.variants.embed_norm {
             hidden
         } else {
             let gain = bank.weight("model.embed_norm", [c.width])
@@ -476,6 +488,41 @@ priv fn score_outputs(c: Training, examples: bool) -> Program needs { Trace } {
 
 pub fn Training.score(c: Training) -> Artifact needs { Trace } {
     score_program(c).lower()
+}
+
+/// Build an unrolled batch-1 forward program returning `[1, length, vocab]` FP32 logits for generation.
+pub fn Training.inference_logits(c: Training) -> Artifact needs { Trace } {
+    assert c.validation_error() is .None
+    let m = c.model.clone()
+    m.batch = 1
+    m.shifted_labels = false
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
+        linked: false, cudnn: false, linked_loss: false, linked_embedding: false, audit: false }
+    let shape: Vec<u64> = [1, m.length]
+    let tokens = input("tokens", shape, .I32)
+    let segments = tokens.fill(0.0)
+    let allowed = causal_mask(segments, 0)
+    let pos = iota(shape, 1)
+    let compute_dt: DType = if compute is .Full { .F32 } else { .BF16 }
+    let scores_dt: DType = if compute is .Mixed { .BF16 } else { .F32 }
+    let bank = Parameters { recipe: .Vanilla(v), compute: compute_dt, scores: scores_dt, names: [], values: [] }
+    let x = embed_tokens(mut bank, m, tokens)
+    if m.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
+    if m.variants.attn_res_blocks > 0 { x = bank.start_history(m, x) }
+    for i in 0..m.layers {
+        x = block(m, mut bank, i, x, allowed, pos, segments)
+    }
+    let final_gain = bank.weight("model.norm", [m.width])
+    let head = bank.weight("lm_head", [m.vocab, m.width])
+    let final = if m.deepseek is .Some(_) { rms_norm(x, final_gain, 1.0e-6) } else { bank.norm(x, final_gain) }
+    if m.variants.final_gated_norm { final = gated_norm(mut bank, "model.final_gated_norm", final) }
+    let left = Dimensions { batch: [], reduce: [2] }
+    let right = Dimensions { batch: [], reduce: [1] }
+    let logits = contract_to(final, head, left, right, .F32, .F32)
+    let p = freeze([logits.named("logits")])
+    p.precision = c.precision.clone()
+    p.lower()
 }
 
 pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Trace } {

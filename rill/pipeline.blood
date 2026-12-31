@@ -376,7 +376,7 @@ priv struct PipelineReport {
     peak_bytes: Vec<u64> = []
 }
 
-priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, std.sys.IoError, std.Malformed, std.json.Bad, StorageError } {
+priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.sys.IoError, std.Malformed, std.json.Bad, StorageError } {
     let r = job.recipe
     let c = r.training
     let blocks: Vec<Block> = []
@@ -438,7 +438,7 @@ priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tas
                 all.insert(port.name.clone(), hemax.get_buffer(states[i], port.name)?)
             }
         }
-        export_weights(r.export_hf, p, weights, c, all)?
+        export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, weights, c, all)?
     }
     if r.profile_memory { stats.peak_bytes = p.peak_bytes(job.stages * job.owners)? }
     stats

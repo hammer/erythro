@@ -43,6 +43,31 @@ test "streaming token trials validate dense Llama lookahead, shuffle, and segmen
     assert bad_cudnn.validation_error() is .Some(_)
 }
 
+test "standard HF Llama omits embed_norm, validates export_hf, and builds batch-1 inference logits" {
+    let r = std.json.decode<Recipe>(r#"{"training":{"compute":"fp32","model":{"batch":2,"length":8,"vocab":64,"width":16,"hidden":24,"layers":2,"heads":4,"kv_heads":2,"shifted_labels":true,"variants":{"qk_norm":false,"embed_norm":false}}},"export_hf":"out-hf"}"#)?
+    assert r.training.model.is_hf_llama()
+    assert r.validation_error() is .None
+
+    let train_art = provide { hemax.Trace.Local } { r.training.compile() }
+    let has_embed_norm = for port in train_art.inputs {
+        if port.name == "model.embed_norm.weight" { break true }
+    } else {
+        false
+    }
+    assert !has_embed_norm
+
+    let logits_art = provide { hemax.Trace.Local } { r.training.inference_logits() }
+    assert logits_art.outputs.len() == 1
+    assert logits_art.outputs[0].name == "logits"
+    assert logits_art.outputs[0].shape == [1, 8, 64]
+
+    // With embed_norm enabled, standard HF export is rejected cleanly.
+    let non_hf = r.clone()
+    non_hf.training.model.variants.embed_norm = true
+    assert !non_hf.training.model.is_hf_llama()
+    assert non_hf.validation_error() is .Some(_)
+}
+
 test "a paired sweep cannot overwrite previous seeds' artifacts" {
     let r = Recipe { trial: hemax.NativeTrial { seeds: [17, 31] } }
     assert r.validation_error() is .None

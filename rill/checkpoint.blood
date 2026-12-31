@@ -168,3 +168,66 @@ pub fn load_state(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProg
     }
     (step, move state)
 }
+
+/// Load only model weights from a verified Rill checkpoint into `prog` (unstacking scanned layers if needed).
+pub fn load_checkpoint_weights(path: str, p: hemax.Pjrt, prog: hemax.PjrtProgram, layers: u64) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() < 28 { fail StorageError.Corrupt }
+    let crc_reader = std.bytes.Reader.new(data)
+    let .Some(payload) = crc_reader.take(data.len() - 4) else { fail StorageError.Corrupt }
+    if crc_reader.u32_le() != .Some(std.hash.crc32(payload)) { fail StorageError.Corrupt }
+
+    let r = std.bytes.Reader.new(data)
+    magic_check(mut r)?
+    let id_len = read_count(mut r)?
+    let .Some(_) = r.take(id_len) else { fail StorageError.Corrupt }
+    let step = read_count(mut r)?
+    if step > 16777216 { fail StorageError.InvalidState }
+    let slot_count = read_count(mut r)?
+
+    let expected: Map<str, hemax.Port> = Map.new()
+    for port in prog.inputs {
+        if hemax.is_parameter(port.name) { expected.insert(port.name.clone(), port.clone()) }
+    }
+
+    let state: Map<str, u64> = Map.new()
+    for _ in 0..slot_count {
+        let name_len = read_count(mut r)?
+        let .Some(name_bytes) = r.take(name_len) else { fail StorageError.Corrupt }
+        let name = std.bytes.to_str(name_bytes) catch { std.Malformed { .. } => fail StorageError.Corrupt }
+        let rank = read_count(mut r)?
+        let shape = Vec.with_capacity<u64>(rank)
+        let elem_count = 1u64
+        for _ in 0..rank {
+            let dim = read_count(mut r)?
+            shape.push(dim)
+            elem_count *= dim
+        }
+        let raw_start = r.pos()
+        let .Some(_) = r.take(elem_count * 4) else { fail StorageError.Corrupt }
+        if !hemax.is_parameter(name) { continue }
+
+        let values = Vec.with_capacity<f32>(elem_count)
+        for j in 0..elem_count {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(data, raw_start + 4 * j))
+            if !std.f32.is_finite(v) { fail StorageError.InvalidState }
+            values.push(v)
+        }
+        if expected.lookup(name) is .Some(port) {
+            if port.shape != shape { fail StorageError.Incompatible }
+            state.insert(name.clone(), p.put_f32(port.shape, values)?)
+        } else if name.starts_with("model.layers.") && !shape.is_empty() && shape[0] == layers {
+            let sub_shape = shape.slice(1, shape.len())
+            let per_layer = elem_count / layers
+            for i in 0..layers {
+                let unstacked = hemax.native_layer_key(name, i)
+                let .Some(port) = expected.lookup(unstacked) else { fail StorageError.Incompatible }
+                if port.shape != sub_shape { fail StorageError.Incompatible }
+                state.insert(unstacked, p.put_f32(port.shape, values.slice(i * per_layer, (i + 1) * per_layer))?)
+            }
+        }
+    }
+    if r.pos() != data.len() - 4 { fail StorageError.Corrupt }
+    if state.len() != expected.len() { fail StorageError.Incompatible }
+    state
+}

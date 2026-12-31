@@ -70,7 +70,7 @@ priv fn check_comparison(c: Comparison) needs { std.sys.Stdio } fails { hemax.Pj
 
 /// Alternate execution order across seeds, holding only one live training state.
 /// Score with held-out next-token cross-entropy, independent of training penalties.
-pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
+pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_comparison(c)?
     let begin = std.sys.Clock.now()
     let source = open_source(c.baseline.model, c.trial)?
