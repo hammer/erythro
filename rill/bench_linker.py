@@ -141,7 +141,10 @@ def check(args, work, n):
             )
     cfg = recipe["training"]
     cfg["axes"] = [dict(name="data", size=n)] if n > 1 else []
-    cfg["model"].update(vocab=256, length=8, width=16)
+    cfg["model"].update(vocab=32, length=8, width=16)
+    if n > 1:
+        compare_updates(args, work, n, recipe, "mesh")
+    cfg["model"].update(vocab=256)
     # Every shard gets several copies of token 7. Distinct row suffixes make
     # omission or duplication of a rank visible in the optimizer moments.
     train = work / "train.bin"
@@ -154,23 +157,38 @@ def check(args, work, n):
         trial=dict(steps=1, seeds=[31], data_seed=7, files=[str(train), str(held)])
     )
     cfg["optimizer"] = dict(warmup=0, clip=0, min_ratio=1)
+    compare_updates(args, work, n, recipe, "repeated")
+    if args.cuda and n == 1:
+        cfg.update(compute="bf16")
+        compare_updates(args, work, n, recipe, "repeated-bf16")
+
+
+def compare_updates(args, work, n, recipe, case):
+    recipe = recipe.copy()
+    cfg = recipe["training"]
     for arm in ["builtin", "stablehlo"] + (["ffi"] if args.ffi else []):
-        path = work / arm
+        path = work / f"{case}-{arm}"
         recipe.update(training=binding(cfg, arm, work, args), checkpoint=str(path))
         r, _, _ = invoke(args, work, n, recipe, work / "check", arm)
         run = r["runs"][0]
         state = slots(path)
-        scores = [run["initial_loss"], run["steps"][0]["train_loss"], run["loss"]]
+        scores = [
+            run["initial_loss"],
+            *[item["train_loss"] for item in run["steps"]],
+            run["loss"],
+        ]
         if arm == "builtin":
             ref, counts, losses = state, run["expert_counts"], scores
-            assert counts and np.linalg.norm(ref["mu/model.embed_tokens.weight"][7]) > 0
+            assert counts
+            if case.startswith("repeated"):
+                assert np.linalg.norm(ref["mu/model.embed_tokens.weight"][7]) > 0
         assert ref.keys() == state.keys() and run["expert_counts"] == counts
         np.testing.assert_allclose(scores, losses, rtol=2e-5, atol=2e-6)
         for k, x in state.items():
             np.testing.assert_allclose(x, ref[k], rtol=2e-5, atol=2e-6, err_msg=k)
         emit(
             dict(
-                test="parity",
+                test=case,
                 devices=n,
                 arm=arm,
                 slots=len(state),

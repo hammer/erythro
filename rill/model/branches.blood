@@ -23,7 +23,7 @@ pub fn Training.branches(c: Training) -> Map<str, str> {
     if v.moe_experts > 0 {
         active.insert("router", if ds { "deepseek_routes" } else { "decoder_routes" })
         let rows = m.batch / c.microbatches * m.length * v.moe_top_k
-        active.insert("experts", if gather_experts(rows, m.hidden, m.width) { "gathered_swiglu" } else { "tiled_swiglu" })
+        active.insert("experts", if c.linked_experts { "linked_swiglu" } else if gather_experts(rows, m.hidden, m.width) { "gathered_swiglu" } else { "tiled_swiglu" })
         if c.balance > 0.0 {
             active.insert("balance", if ds { "sequence_balance" } else { "balance_objective" })
         }
