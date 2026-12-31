@@ -22,3 +22,25 @@ pub fn expert_mesh(p: Program, owners: u64) -> Mesh {
         inputs: owner_layout(args, owners), outputs: owner_layout(results, owners)
     }
 }
+
+// Route the complete sorted token list to the owners, keeping the weights
+// sharded throughout. Each rebased label vector has one contiguous local
+// interval [0, experts / owners). The grouped loop skips both remote tails.
+// Summing disjoint partial results restores all rows. The transpose of
+// this exchange sums input gradients and leaves the bank gradients local.
+priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, down: Tensor, owners: u64) -> Tensor needs { Trace } {
+    let n = rows.shape()[0]
+    let width = rows.shape()[1]
+    let groups = gate.shape()[0]
+    assert owners > 1 && groups % owners == 0 && groups <= 16777216
+    let labels = sorted.expand([owners, n], [1])
+    let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
+    let tokens = if n % owners == 0 { rows.constrain(["expert", ""]) } else { rows }
+    let all = tokens.expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
+    let mark = checkpoint()
+    let hidden = grouped_dot(all, gate, ids).silu().mul(grouped_dot(all, up, ids))
+    let partial = mark.finish(grouped_dot(hidden, down, ids), [])
+    let gathered = partial.sum(0)
+    if n % owners == 0 { return gathered.constrain(["expert", ""]) }
+    gathered
+}

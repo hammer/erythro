@@ -77,7 +77,7 @@ pub fn linked_swiglu(rows: Tensor, ids: Tensor, gate: Tensor, up: Tensor, down: 
     project.apply([a.silu().mul(b), down, ids], rows.shape(), rows.dtype())
 }
 
-priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor, linked: bool) -> Tensor needs { Trace } {
+priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor, linked: bool, owners: u64) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
@@ -87,7 +87,9 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     let tokens = order.div(order.fill(k.to_f32()))
     let rows = x.rows_accumulating(tokens, .F32)
-    let values = if linked {
+    let values = if owners > 1 {
+        owner_swiglu(rows, sorted, gate, up, down, owners)
+    } else if linked {
         linked_swiglu(rows, sorted, gate, up, down)
     } else {
         grouped_swiglu(rows, sorted, gate, up, down)
@@ -108,7 +110,7 @@ priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, 
     if gather_experts(volume(selected.shape()), gate.shape()[1], gate.shape()[2]) {
         return gathered_swiglu(x, selected, scale, gate, up, down)
     }
-    tiled_swiglu(x, selected, scale, gate, up, down, false)
+    tiled_swiglu(x, selected, scale, gate, up, down, false, 1)
 }
 
 @derive(Copy, std.Json)
@@ -138,7 +140,7 @@ pub fn ExpertProbe.program(c: ExpertProbe) -> Program needs { Trace } {
     let y = if c.gather {
         gathered_swiglu(x, ids, scale, gate, up, down)
     } else {
-        tiled_swiglu(x, ids, scale, gate, up, down, c.linked)
+        tiled_swiglu(x, ids, scale, gate, up, down, c.linked, 1)
     }
     let g = vjp(y, cot, [x, scale, gate, up, down])
     freeze([y.cast(.F32).named("y"), g[0].cast(.F32).named("dx"), g[1].named("ds"),

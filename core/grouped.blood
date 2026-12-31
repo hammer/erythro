@@ -24,7 +24,16 @@ pub enum GroupProduct { Project, Transpose, Outer }
 /// Supply sorted rank-one I32 indices in [0, groups). Groups may be empty.
 pub fn grouped_dot(rows: Tensor, bank: Tensor, ids: Tensor) -> Tensor needs { Trace } {
     assert rows.is_float() && rows.dtype() == bank.dtype()
-    assert rows.rank() == 2 && bank.rank() == 3 && bank.shape()[2] == rows.shape()[1]
+    assert bank.rank() == 3 && bank.shape()[2] == rows.shape()[rows.last()]
+    // A leading owner dimension keeps intermediate projections local.
+    if rows.rank() == 3 {
+        let owners = rows.shape()[0]
+        let n = rows.shape()[1]
+        assert ids.dtype() == .I32 && ids.shape() == [owners, n]
+        assert n <= 2147483616 && bank.shape()[0] % owners == 0
+        return bind(.GroupDot(.Project, rows, bank, ids), [owners, n, bank.shape()[1]], rows.dtype())
+    }
+    assert rows.rank() == 2
     assert ids.dtype() == .I32 && ids.shape() == [rows.shape()[0]]
     assert ids.shape()[0] <= 2147483616
     bind(.GroupDot(.Project, rows, bank, ids), [rows.shape()[0], bank.shape()[1]], rows.dtype())
@@ -51,31 +60,93 @@ priv fn group_pullback(mut grads: Vec<Option<Tensor>>, op: GroupProduct, x: Tens
     accumulate(mut grads, w, dw.cast(dt))
 }
 
-priv fn pad_group_rows(mut s: str, name: str, x: Tensor, n: u64, d: u64, dt: str) {
-    s.push("    %grp_pad$name = stablehlo.pad %v${x.id}, %grp_scalar$name, low = [0, 0], high = [31, 0], interior = [0, 0] : (tensor<${n}x${d}x$dt>, tensor<$dt>) -> tensor<${n+31}x${d}x$dt>\n")
+priv fn pad_group_rows(mut s: str, name: str, x: str, n: u64, d: u64, dt: str) {
+    s.push("    %grp_pad$name = stablehlo.pad $x, %grp_scalar$name, low = [0, 0], high = [31, 0], interior = [0, 0] : (tensor<${n}x${d}x$dt>, tensor<$dt>) -> tensor<${n+31}x${d}x$dt>\n")
 }
 
 priv fn tile_rows(mut s: str, name: str, n: u64, d: u64, dt: str) {
     s.push("      %grp_tile$name = stablehlo.dynamic_slice %grp_pad$name, %grp_row, %grp_start, sizes = [32, $d] : (tensor<${n+31}x${d}x$dt>, tensor<i32>, tensor<i32>) -> tensor<32x${d}x$dt>\n")
 }
 
+// Express the local computation explicitly. Each shard gets one set of
+// activation rows, a disjoint bank and its own sorted, rebased labels.
+// The result has a leading owner dimension except for the weight gradient,
+// which directly restores the sharded expert axis.
+priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, ids: Tensor) -> str {
+    let a = p.equations[x.id].clone()
+    let b = p.equations[w.id].clone()
+    let c = p.equations[id].clone()
+    if a.shape.len() == 2 {
+        return group_loop(id, op, p.precision, a, b, c, GroupNames { x: "%v${x.id}", w: "%v${w.id}", ids: "%v${ids.id}", dest: "%v$id" }, false)
+    }
+    let owners = a.shape[0]
+    let n = a.shape[1]
+    let rows = layout_text(["expert", "", ""])
+    let labels = layout_text(["expert", ""])
+    let inputs = "${mlir_type(a)}, ${mlir_type(b)}, ${mlir_type(p.equations[ids.id])}"
+    let output = mlir_type(c)
+    a.shape[0] = 1
+    b.shape[0] /= owners
+    c.shape[0] /= owners
+    let local = mlir_type(c)
+    let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
+    s.push("in_shardings=[$rows, $rows, $labels] out_shardings=[$rows] manual_axes={\"expert\"} ")
+    s.push("(%owner_x: ${mlir_type(a)}, %owner_w: ${mlir_type(b)}, %owner_ids: tensor<1x${n}xi32>) {\n")
+    let x_type = mlir_type(a)
+    a.shape = [n, a.shape[2]]
+    s.push("      %a = stablehlo.reshape %owner_x : ($x_type) -> ${mlir_type(a)}\n")
+    s.push("      %labels = stablehlo.reshape %owner_ids : (tensor<1x${n}xi32>) -> tensor<${n}xi32>\n")
+    let right = "%owner_w"
+    if op is .Outer {
+        let w_type = mlir_type(b)
+        b.shape = [n, b.shape[2]]
+        s.push("      %b = stablehlo.reshape %owner_w : ($w_type) -> ${mlir_type(b)}\n")
+        right = "%b"
+    } else {
+        c.shape = [n, c.shape[2]]
+    }
+    s.push(group_loop(id, op, p.precision, a, b, c, GroupNames { x: "%a", w: right, ids: "%labels", dest: "%tile" }, true))
+    s.push("\n      %owned = stablehlo.reshape %tile : (${mlir_type(c)}) -> $local\n")
+    s.push("      sdy.return %owned : $local\n    } : ($inputs) -> ($output)")
+    s
+}
+
+priv fn group_boundary(mut s: str, name: str, labels: str, n: u64, limit: u64) {
+    let ty = "tensor<${n}xi32>"
+    s.push("    %limit$name = stablehlo.constant dense<$limit> : $ty\n")
+    s.push("    %before$name = stablehlo.compare LT, $labels, %limit$name, SIGNED : ($ty, $ty) -> tensor<${n}xi1>\n")
+    s.push("    %ints$name = stablehlo.convert %before$name : (tensor<${n}xi1>) -> $ty\n")
+    s.push("    %grp_$name = stablehlo.reduce(%ints$name init: %zero) applies stablehlo.add across dimensions = [0] : ($ty, tensor<i32>) -> tensor<i32>\n")
+}
+
+priv struct GroupNames { x: str, w: str, ids: str, dest: str }
+
 // One visit per nonempty tile. The first ID owns the current tile. Since
 // IDs are sorted, matching rows form a nonempty prefix. Advance by exactly
-// that prefix length. A short tile may overwrite future rows, which will be
-// recomputed by their owners. Pad the end to avoid dynamic-slice clamping.
-priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, ids: Tensor) -> str {
-    let a = p.equations[x.id]
-    let b = p.equations[w.id]
-    let result = mlir_type(p.equations[id])
+// that prefix length. Pad the end to avoid dynamic-slice clamping.
+priv fn group_loop(id: u64, op: GroupProduct, mode: str, a: Equation, b: Equation, c: Equation, names: GroupNames, owned: bool) -> str {
+    let x = names.x
+    let w = names.w
+    let ids = names.ids
+    let dest = names.dest
+    let result = mlir_type(c)
     let n = a.shape[0]
     let d = a.shape[1]
     let dt = spelling(a.dtype)
     let out = if op is .Transpose { b.shape[2] } else { b.shape[1] }
     let storage = if op is .Outer { result.clone() } else { "tensor<${n+31}x${out}x$dt>" }
-    let s = "%grp_start$id = stablehlo.constant dense<0> : tensor<i32>\n"
-    s.push("    %grp_end$id = stablehlo.constant dense<$n> : tensor<i32>\n")
+    let s = ""
+    if owned {
+        let count = if op is .Outer { c.shape[0] } else { b.shape[0] }
+        s.push("      %zero = stablehlo.constant dense<0> : tensor<i32>\n")
+        group_boundary(mut s, "start$id", ids, n, 0)
+        group_boundary(mut s, "end$id", ids, n, count)
+    } else {
+        s.push("%grp_start$id = stablehlo.constant dense<0> : tensor<i32>\n")
+        s.push("    %grp_end$id = stablehlo.constant dense<$n> : tensor<i32>\n")
+    }
     s.push("    %grp_sentinel$id = stablehlo.constant dense<-1> : tensor<i32>\n")
-    s.push("    %grp_labels$id = stablehlo.pad %v${ids.id}, %grp_sentinel$id, low = [0], high = [31], interior = [0] : (tensor<${n}xi32>, tensor<i32>) -> tensor<${n+31}xi32>\n")
+    s.push("    %grp_labels$id = stablehlo.pad $ids, %grp_sentinel$id, low = [0], high = [31], interior = [0] : (tensor<${n}xi32>, tensor<i32>) -> tensor<${n+31}xi32>\n")
     s.push("    %grp_scalarX$id = stablehlo.constant dense<0.0> : tensor<$dt>\n")
     pad_group_rows(mut s, "X$id", x, n, d, dt)
     if op is .Outer {
@@ -96,7 +167,7 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
     s.push("      %grp_count = stablehlo.reduce(%grp_bits init: %grp_start) applies stablehlo.add across dimensions = [0] : (tensor<32xi32>, tensor<i32>) -> tensor<i32>\n")
     s.push("      %grp_next_row = stablehlo.add %grp_row, %grp_count : tensor<i32>\n")
     tile_rows(mut s, "X$id", n, d, dt)
-    let precision = "precision = [${p.precision}, ${p.precision}]"
+    let precision = "precision = [$mode, $mode]"
     let x_ty = "tensor<32x${d}x$dt>"
     let y_ty = "tensor<32x${out}x$dt>"
     if op is .Outer {
@@ -118,16 +189,24 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
         let tile = "tensor<1x${rows}x${cols}x$dt>"
         let matrix = "tensor<${rows}x${cols}x$dt>"
         let axis: u64 = if op is .Project { 1 } else { 0 }
-        s.push("      %grp_one = stablehlo.dynamic_slice %v${w.id}, %grp_group, %grp_start, %grp_start, sizes = [1, $rows, $cols] : (${mlir_type(b)}, tensor<i32>, tensor<i32>, tensor<i32>) -> $tile\n")
+        s.push("      %grp_one = stablehlo.dynamic_slice $w, %grp_group, %grp_start, %grp_start, sizes = [1, $rows, $cols] : (${mlir_type(b)}, tensor<i32>, tensor<i32>, tensor<i32>) -> $tile\n")
         s.push("      %grp_weight = stablehlo.reshape %grp_one : ($tile) -> $matrix\n")
         s.push("      %grp_dot = stablehlo.dot_general %grp_tileX$id, %grp_weight, contracting_dims = [1] x [$axis], $precision : ($x_ty, $matrix) -> $y_ty\n")
-        s.push("      %grp_updated = stablehlo.dynamic_update_slice %grp_dest, %grp_dot, %grp_row, %grp_start : ($storage, $y_ty, tensor<i32>, tensor<i32>) -> $storage\n")
+        let values = "%grp_dot"
+        if owned {
+            let mask = "tensor<32x${out}xi1>"
+            s.push("      %grp_mask = stablehlo.broadcast_in_dim %grp_live, dims = [0] : (tensor<32xi1>) -> $mask\n")
+            s.push("      %grp_zero = stablehlo.constant dense<0.0> : $y_ty\n")
+            s.push("      %grp_kept = stablehlo.select %grp_mask, %grp_dot, %grp_zero : $mask, $y_ty\n")
+            values = "%grp_kept"
+        }
+        s.push("      %grp_updated = stablehlo.dynamic_update_slice %grp_dest, $values, %grp_row, %grp_start : ($storage, $y_ty, tensor<i32>, tensor<i32>) -> $storage\n")
     }
     s.push("      stablehlo.return %grp_next_row, %grp_updated : tensor<i32>, $storage\n    }\n")
     if op is .Outer {
-        s.push("    %v$id = stablehlo.reshape %grp_groups$id#1 : ($storage) -> $result")
+        s.push("    $dest = stablehlo.reshape %grp_groups$id#1 : ($storage) -> $result")
     } else {
-        s.push("    %v$id = stablehlo.slice %grp_groups$id#1 [0:$n:1, 0:$out:1] : ($storage) -> $result")
+        s.push("    $dest = stablehlo.slice %grp_groups$id#1 [0:$n:1, 0:$out:1] : ($storage) -> $result")
     }
     s
 }

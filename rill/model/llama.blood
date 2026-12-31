@@ -181,8 +181,9 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
         }
     }
     let linked = match bank.recipe { .Vanilla(config) => config.linked_experts, .Llama => false }
-    let branch = if linked {
-        tiled_swiglu(x, ids, scale, gate, up, down, true)
+    let owners = match bank.recipe { .Vanilla(config) => config.expert_parallel, .Llama => 1u64 }
+    let branch = if linked || owners > 1 {
+        tiled_swiglu(x, ids, scale, gate, up, down, linked, owners)
     } else {
         sparse_swiglu(x, ids, scale, gate, up, down)
     }
