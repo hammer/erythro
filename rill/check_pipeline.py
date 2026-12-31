@@ -12,13 +12,15 @@ import numpy as np
 from bench_linker import ROOT, RUN, slots
 
 
-def attempt(args, stages, owners, recipe, *, reject=False):
+def attempt(args, stages, owners, recipe, *, reject=False, profile_step=0):
     cmd = "pipeline" if stages else "train"
     config = (
         dict(stages=stages, owners=owners, recipe=recipe, window=3)
         if stages
         else recipe
     )
+    if profile_step:
+        config["profile_step"] = profile_step
     if args.cuda:
         cmd += "-cuda"
     env = dict(os.environ)
@@ -76,7 +78,23 @@ def check(args, root):
         recipe = json.loads(bound)
     for stages in args.stages:
         path = root / f"split-{stages}"
-        full = attempt(args, stages, 2, recipe | dict(checkpoint=str(path)))
+        full = attempt(
+            args, stages, 2, recipe | dict(checkpoint=str(path)), profile_step=2
+        )
+        measured = [step for step in full["steps"] if "profile" in step]
+        assert [step["step"] for step in measured] == [2]
+        step = measured[0]
+        transfers = 0
+        for direction in ("forward", "backward"):
+            parts = step["profile"][direction]
+            counts = [cfg["microbatches"]] * stages
+            if direction == "forward":
+                counts[-1] = 0  # The final stage recomputes and scores during backward.
+            assert [part["calls"] for part in parts] == counts
+            elapsed = sum(p["submit_ns"] + p["finish_ns"] for p in parts)
+            assert elapsed <= step[f"{direction}_group_ns"]
+            transfers += sum(p["transfer_submit_ns"] for p in parts)
+        assert transfers == step["transfer_submit_ns"]
         state = read(path, stages)
         assert state.keys() == ref.keys()
         np.testing.assert_allclose(
@@ -103,6 +121,7 @@ def check(args, root):
             stale.write_bytes(original)
         continued = attempt(args, stages, 2, run)
         assert [step["step"] for step in continued["steps"]] == [3, 4]
+        assert all("profile" not in step for step in continued["steps"])
         for i in range(stages):
             part = f"stage-{i}"
             assert (resumed / part).read_bytes() == (path / part).read_bytes()

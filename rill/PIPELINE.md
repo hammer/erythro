@@ -46,3 +46,26 @@ Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-
 For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Rill writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
 
 Tracing writes stage-local observations, one file per stage and microbatch containing routed layers. The row index in the filename is the microbatch index. Capturing inside the backward program observes the recomputed forward pass before the update. A staged timing includes requested transfers and file writes. Limit persistent traces when working with private data.
+
+## Account for one update
+
+Set `profile_step` on the outer pipeline specification to the absolute training step to inspect. Zero, the default, disables profiling. For example, to inspect step two of the CPU example above:
+
+~~~sh
+jq '.profile_step = 2' /tmp/staged.json > /tmp/profile.json
+./rill/run pipeline .pjrt /tmp/profile.json | jq '.steps[] | select(.profile)'
+~~~
+
+The extra clocks cover that update only. They preserve launch order, waits and the training graph. No extra device synchronization is requested. Within `profile`, the `forward` and `backward` arrays are indexed by stage ID, even though backward launches in reverse order. The final stage scores inside backward, so its separate forward call count is zero.
+
+| Host measurement | What it covers |
+| --- | --- |
+| `feed_ns` | Assemble the inputs, including any token staging |
+| `submit_ns` | Submit the executable and register its pending outputs |
+| `finish_ns` | Wait after prior finishes, validate outputs and register buffers |
+| `transfer_submit_ns` | Enqueue transfers from that stage |
+| `loss_read_ns` | Read and check the scalar loss |
+| `routes_ns` | Read routes, package arrays and write files if tracing is on |
+| `release_ns` | Check live buffers and release unused ones across the pipeline between groups and windows |
+
+Submission and finish times are **inside** the top-level group timings. A long first finish may hide much of another stage’s work. Use a device trace to compare actual activity. Transfer times likewise break down the existing top-level transfer total. To account for the rest of the update, sum the top-level group, transfer, zero, norm and Adam times, then add feed, loss, route and release times. The remainder includes scheduling and accounting overhead. Validation and checkpoints run outside the update.

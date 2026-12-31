@@ -8,6 +8,7 @@ priv struct Pipeline {
     stages: u64
     owners: u64
     window: u64 = 1
+    profile_step: u64 = 0
 }
 
 priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
@@ -132,6 +133,30 @@ priv fn stage_feed(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u
     feed
 }
 
+@derive(Copy, std.Json)
+priv struct StageTimes {
+    calls: u64 = 0
+    feed_ns: u64 = 0
+    submit_ns: u64 = 0
+    finish_ns: u64 = 0
+    transfer_submit_ns: u64 = 0
+    loss_read_ns: u64 = 0
+    routes_ns: u64 = 0
+}
+
+priv fn StageTimes.add_launch(mut totals: StageTimes, t: erythro.LaunchTiming) {
+    totals.calls += 1
+    totals.submit_ns += t.submit_ns
+    totals.finish_ns += t.finish_ns
+}
+
+@derive(std.Json)
+priv struct PipelineProfile {
+    forward: Vec<StageTimes> = []
+    backward: Vec<StageTimes> = []
+    release_ns: u64 = 0
+}
+
 @derive(std.Json)
 priv struct PipelineStep {
     step: u64
@@ -145,6 +170,8 @@ priv struct PipelineStep {
     transfer_submit_ns: u64 = 0
     update_ns: u64 = 0
     held: Option<f32> = .None
+    @std.Json(omit_empty)
+    profile: Option<PipelineProfile> = .None
 }
 
 priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError, StorageError } {
@@ -152,6 +179,12 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
     let c = r.training
     let start = std.sys.Clock.now()
     let stats = PipelineStep { step }
+    let enabled = train_step && step > 0 && step == job.profile_step
+    let times = PipelineProfile {}
+    if enabled {
+        times.forward = Vec.filled<StageTimes>(job.stages, StageTimes {})
+        times.backward = Vec.filled<StageTimes>(job.stages, StageTimes {})
+    }
     let sums: Vec<Map<str, u64>> = []
     if train_step {
         let jobs: Vec<erythro.PjrtProgram> = []
@@ -184,14 +217,19 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     let row = tick - i
                     let j = offset + row
                     let tokens = batch[j * size..(j + 1) * size]
+                    let before = if enabled { std.sys.Clock.now() } else { 0u64 }
                     let prog = blocks[i].forward
                     calls.push(prog.clone())
                     feeds.push(stage_feed(p, prog, states[i], Map.new(), tokens, hidden[row * job.stages + i], 0)?)
+                    if enabled { times.forward[i].feed_ns += std.sys.Clock.now() - before }
                 }
+                let timing: Vec<erythro.LaunchTiming> = []
+                if enabled { timing = Vec.filled<erythro.LaunchTiming>(last - first, erythro.LaunchTiming {}) }
                 let start_group = std.sys.Clock.now()
-                let results = p.execute_parallel(calls, feeds)?
+                let results = p.execute_group(calls, feeds, mut timing)?
                 stats.forward_group_ns += std.sys.Clock.now() - start_group
                 for i in first..last {
+                    if enabled { times.forward[i].add_launch(timing[i - first]) }
                     let out = results[i - first]
                     // Only a training pass needs activations for recomputation.
                     if !train_step { hidden[(tick - i) * job.stages + i] = 0 }
@@ -200,10 +238,14 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     } else {
                         let t = std.sys.Clock.now()
                         hidden[(tick - i) * job.stages + i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
-                        stats.transfer_submit_ns += std.sys.Clock.now() - t
+                        let elapsed = std.sys.Clock.now() - t
+                        stats.transfer_submit_ns += elapsed
+                        if enabled { times.forward[i].transfer_submit_ns += elapsed }
                     }
                 }
+                let release = if enabled { std.sys.Clock.now() } else { 0u64 }
                 collect_live(p, states, sums, hidden, dy)?
+                if enabled { times.release_ns += std.sys.Clock.now() - release }
             }
         }
         if train_step {
@@ -217,26 +259,37 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     let j = offset + row
                     let i = job.stages - 1 - k
                     let tokens = batch[j * size..(j + 1) * size]
+                    let before = if enabled { std.sys.Clock.now() } else { 0u64 }
                     let prog = blocks[i].backward
                     calls.push(prog.clone())
                     feeds.push(stage_feed(p, prog, states[i], sums[i], tokens, hidden[row * job.stages + i], dy[row])?)
+                    if enabled { times.backward[i].feed_ns += std.sys.Clock.now() - before }
                 }
+                let timing: Vec<erythro.LaunchTiming> = []
+                if enabled { timing = Vec.filled<erythro.LaunchTiming>(last - first, erythro.LaunchTiming {}) }
                 let begin = std.sys.Clock.now()
-                let results = p.execute_parallel(calls, feeds)?
+                let results = p.execute_group(calls, feeds, mut timing)?
                 stats.backward_group_ns += std.sys.Clock.now() - begin
                 for k in first..last {
                     let row = tick - k
                     let j = offset + row
                     let i = job.stages - 1 - k
+                    if enabled { times.backward[i].add_launch(timing[k - first]) }
                     let out = results[k - first]
                     let b = blocks[i]
-                    if k == 0 { loss += erythro.checked_loss(p, out)?.to_f64() }
+                    if k == 0 {
+                        let before = if enabled { std.sys.Clock.now() } else { 0u64 }
+                        loss += erythro.checked_loss(p, out)?.to_f64()
+                        if enabled { times.backward[i].loss_read_ns += std.sys.Clock.now() - before }
+                    }
                     if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
+                        let before = if enabled { std.sys.Clock.now() } else { 0u64 }
                         let m = c.model.clone()
                         m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
                         m.layers = b.stage.last
                         m.batch /= c.microbatches
                         dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$i-row-$j.npz")?
+                        if enabled { times.backward[i].routes_ns += std.sys.Clock.now() - before }
                     }
                     for key in out.keys_view() {
                         if key.starts_with("sum/") {
@@ -248,13 +301,19 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
                     if i > 0 {
                         let t = std.sys.Clock.now()
                         dy[row] = p.transfer(erythro.get_buffer(out, "dx")?, blocks[i - 1].backward)?
-                        stats.transfer_submit_ns += std.sys.Clock.now() - t
+                        let elapsed = std.sys.Clock.now() - t
+                        stats.transfer_submit_ns += elapsed
+                        if enabled { times.backward[i].transfer_submit_ns += elapsed }
                     }
                 }
+                let release = if enabled { std.sys.Clock.now() } else { 0u64 }
                 collect_live(p, states, sums, hidden, dy)?
+                if enabled { times.release_ns += std.sys.Clock.now() - release }
             }
         }
+        let release = if enabled { std.sys.Clock.now() } else { 0u64 }
         collect_live(p, states, sums, [], [])?
+        if enabled { times.release_ns += std.sys.Clock.now() - release }
         offset += rows
     }
     stats.loss = (loss / c.microbatches.to_f64()).to_f32()
@@ -287,6 +346,7 @@ priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Ma
         stats.adam_ns = std.sys.Clock.now() - adam_start
     }
     stats.update_ns = std.sys.Clock.now() - start
+    if enabled { stats.profile = .Some(move times) }
     stats
 }
 

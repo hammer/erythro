@@ -188,8 +188,24 @@ pub fn Pjrt.execute(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Map<s
 /// Submit independent executables before waiting for the first completion.
 /// Track pending tickets in the linear session so a failure drains outstanding
 /// launches at close. Every program must use its own disjoint group of devices.
-pub fn Pjrt.execute_parallel(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map<str, u64>>) -> Vec<Map<str, u64>> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    if programs.len() != feeds.len() { fail PjrtError.InvalidFeed }
+pub fn Pjrt.execute_parallel(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map<str, u64>>) -> Vec<Map<str, u64>> needs { PjrtLib, std.Unsafe, std.sys.Stdio, std.sys.Clock } fails { PjrtError } {
+    let disabled: Vec<LaunchTiming> = []
+    p.execute_group(programs, feeds, mut disabled)?
+}
+
+/// Host times for one launch. Finishing includes validation and only the
+/// wait exposed after all submissions and all preceding finishes.
+@derive(Copy)
+pub struct LaunchTiming {
+    submit_ns: u64 = 0
+    finish_ns: u64 = 0
+}
+
+/// Supply one timing record per program, or an empty vector to skip timing.
+/// Timed and untimed groups issue identical PJRT calls in the same order.
+pub fn Pjrt.execute_group(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map<str, u64>>, mut timing: Vec<LaunchTiming>) -> Vec<Map<str, u64>> needs { PjrtLib, std.Unsafe, std.sys.Stdio, std.sys.Clock } fails { PjrtError } {
+    let enabled = !timing.is_empty()
+    if programs.len() != feeds.len() || (enabled && timing.len() != programs.len()) { fail PjrtError.InvalidFeed }
     let used: Vec<u64> = []
     for prog in programs {
         if prog.owner != p.session { fail PjrtError.InvalidFeed }
@@ -200,7 +216,9 @@ pub fn Pjrt.execute_parallel(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map
     }
     let tickets: Vec<u64> = []
     for i in 0..programs.len() {
+        let start = if enabled { std.sys.Clock.now() } else { 0u64 }
         let pending = p.submit(programs[i], feeds[i])?
+        if enabled { timing[i].submit_ns = std.sys.Clock.now() - start }
         match pending {
             Launch { owner, ticket } => {
                 assert owner == p.session
@@ -209,9 +227,11 @@ pub fn Pjrt.execute_parallel(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map
         }
     }
     let outputs: Vec<Map<str, u64>> = []
-    for ticket in tickets {
-        let pending = Launch { owner: p.session, ticket }
+    for i in 0..tickets.len() {
+        let pending = Launch { owner: p.session, ticket: tickets[i] }
+        let start = if enabled { std.sys.Clock.now() } else { 0u64 }
         outputs.push(p.finish(move pending)?)
+        if enabled { timing[i].finish_ns = std.sys.Clock.now() - start }
     }
     outputs
 }
