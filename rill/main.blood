@@ -36,6 +36,11 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         std.sys.Stdio.write_out(output)?
         return
     }
+    if command == "prepare" {
+        let output = provide { std.tasks.PoolTasks } { run_prepare(std.os.args())? }
+        std.sys.Stdio.write_out(output)?
+        return
+    }
     let explain = std.sys.Env.arg(2) is .Some("--explain")
     if (command is "plan" | "resolve") && (std.sys.Env.arg(2) is .None || explain) && std.sys.Env.arg(3) is .None {
         let r = std.json.decode<Recipe>(read_input(std.sys.Env.arg(1) ?? "{}")?)?

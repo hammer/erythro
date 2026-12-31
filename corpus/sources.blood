@@ -1,0 +1,300 @@
+namespace corpus
+
+/// Projection and filtering options for streaming corpus source files.
+@derive(std.Json)
+pub struct SourceFilter {
+    pub text_field: str = "text"
+    pub min_chars: u64 = 0
+    pub max_chars: u64 = 0
+    pub filter_field: str = ""
+    pub min_score: Option<f64> = .None
+    pub filter_eq: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub enum SourceKind {
+    Text
+    Jsonl
+    JsonlZst
+    JsonlGzip
+}
+
+pub fn classify_source_path(path: str) -> Option<SourceKind> {
+    if path.ends_with(".jsonl.zst") || path.ends_with(".jsonl.zstd") || path.ends_with(".ndjson.zst") || path.ends_with(".ndjson.zstd") {
+        return .Some(.JsonlZst)
+    }
+    if path.ends_with(".jsonl.gz") || path.ends_with(".ndjson.gz") {
+        return .Some(.JsonlGzip)
+    }
+    if path.ends_with(".jsonl") || path.ends_with(".ndjson") {
+        return .Some(.Jsonl)
+    }
+    if path.ends_with(".txt") {
+        return .Some(.Text)
+    }
+    .None
+}
+
+priv fn walk_sources(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            walk_sources(full, mut out)?
+        } else if entry.kind is .File && classify_source_path(full) is .Some(_) {
+            out.push(move full)
+        }
+    }
+}
+
+/// Discover all supported source files under `path` (single file or directory) in sorted order.
+pub fn discover_source_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if !std.sys.Fs.exists(path)? {
+        fail .InvalidData { msg: "source path does not exist: $path" }
+    }
+    if classify_source_path(path) is .Some(_) {
+        return [path.clone()]
+    }
+    let out: Vec<str> = []
+    walk_sources(path, mut out)?
+    if out.is_empty() {
+        fail .InvalidData { msg: "no supported source files (.txt, .jsonl, .jsonl.zst, .jsonl.gz) found under $path" }
+    }
+    out
+}
+
+priv fn passes_text_bounds(text: str, filter: SourceFilter) -> bool {
+    let n = text.len()
+    if n == 0u64 { return false }
+    if filter.min_chars > 0u64 && n < filter.min_chars { return false }
+    if filter.max_chars > 0u64 && n > filter.max_chars { return false }
+    true
+}
+
+priv fn extract_jsonl_doc(line: [u8], filter: SourceFilter) -> Option<str> fails { std.json.Bad } {
+    // Skip empty or whitespace-only lines.
+    let lo = 0u64
+    let hi = line.len()
+    while lo < hi && (line[lo] == 32u8 || line[lo] == 9u8 || line[lo] == 13u8 || line[lo] == 10u8) { lo += 1u64 }
+    while hi > lo && (line[hi - 1u64] == 32u8 || line[hi - 1u64] == 9u8 || line[hi - 1u64] == 13u8 || line[hi - 1u64] == 10u8) { hi -= 1u64 }
+    if lo == hi { return .None }
+
+    let c = std.json.Cursor.new(line[lo..hi])
+    if !filter.filter_field.is_empty() {
+        let .Some(fv) = c.opt_field(filter.filter_field)? else { return .None }
+        if filter.min_score is .Some(min_s) {
+            if !(fv.kind()? is .Number) { return .None }
+            if fv.as_f64()? < min_s { return .None }
+        }
+        if filter.filter_eq is .Some(want) {
+            if !(fv.kind()? is .Str) { return .None }
+            if fv.as_str()? != want { return .None }
+        }
+    }
+    let .Some(tv) = c.opt_field(filter.text_field)? else { return .None }
+    if !(tv.kind()? is .Str) { return .None }
+    let text = tv.as_str()?
+    if !passes_text_bounds(text, filter) { return .None }
+    .Some(move text)
+}
+
+priv fn drain_jsonl_lines(
+    mut pending: Vec<u8>,
+    flush_eof: bool,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool fails { std.json.Bad, E } {
+    let start = 0u64
+    let n = pending.len()
+    for i in 0u64..n {
+        if pending[i] == 10u8 {
+            if extract_jsonl_doc(pending[start..i], filter)? is .Some(doc) {
+                batch_bytes += doc.len()
+                batch.push(move doc)
+                if batch.len() >= max_docs || batch_bytes >= max_bytes {
+                    let keep = sink(batch)?
+                    batch.clear()
+                    batch_bytes = 0u64
+                    if !keep {
+                        pending.clear()
+                        return false
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if start > 0u64 {
+        pending = pending[start..n].to_vec()
+    }
+    if flush_eof && !pending.is_empty() {
+        if extract_jsonl_doc(pending, filter)? is .Some(doc) {
+            batch_bytes += doc.len()
+            batch.push(move doc)
+        }
+        pending.clear()
+    }
+    true
+}
+
+priv fn stream_jsonl_plain(
+    path: str,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, E } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let total = std.sys.Fs.size(fd)?
+    let pending: Vec<u8> = []
+    let pos = 0u64
+    let step = 262144u64
+    while pos < total {
+        let take = std.num.min(step, total - pos)
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, take)?
+        for b in chunk { pending.push(b) }
+        pos += take
+        let keep = drain_jsonl_lines(mut pending, pos == total, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+        if !keep { return false }
+    }
+    true
+}
+
+priv fn stream_jsonl_zst(
+    path: str,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, CorpusError, E } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let total = std.sys.Fs.size(fd)?
+    let dec = std.compress.zstd.Decoder.new()
+    let pending: Vec<u8> = []
+    let pos = 0u64
+    let step = 262144u64
+    while pos < total {
+        let take = std.num.min(step, total - pos)
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, take)?
+        pos += take
+        let off = 0u64
+        while off < chunk.len() {
+            let (used, _) = dec.push_bounded(chunk[off..chunk.len()], 1048576u64, mut pending) catch {
+                e => fail .InvalidFormat { msg: "zstd decode failed in $path: $e" }
+            }
+            let keep = drain_jsonl_lines(mut pending, false, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            if !keep { return false }
+            if used == 0u64 { break }
+            off += used
+        }
+    }
+    let _ = dec.finish(mut pending) catch {
+        e => fail .InvalidFormat { msg: "zstd finish failed in $path: $e" }
+    }
+    drain_jsonl_lines(mut pending, true, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+}
+
+priv fn stream_jsonl_gzip(
+    path: str,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, CorpusError, E } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let total = std.sys.Fs.size(fd)?
+    let dec = std.compress.gzip.Decoder.new()
+    let pending: Vec<u8> = []
+    let pos = 0u64
+    let step = 262144u64
+    while pos < total {
+        let take = std.num.min(step, total - pos)
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, take)?
+        pos += take
+        let off = 0u64
+        while off < chunk.len() {
+            let (used, _) = dec.push_bounded(chunk[off..chunk.len()], 1048576u64, mut pending) catch {
+                e => fail .InvalidFormat { msg: "gzip decode failed in $path: $e" }
+            }
+            let keep = drain_jsonl_lines(mut pending, false, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            if !keep { return false }
+            if used == 0u64 { break }
+            off += used
+        }
+    }
+    let _ = dec.finish(mut pending) catch {
+        e => fail .InvalidFormat { msg: "gzip finish failed in $path: $e" }
+    }
+    drain_jsonl_lines(mut pending, true, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+}
+
+priv fn stream_text_file(
+    path: str,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, E } {
+    let text = std.sys.Fs.read_text(path)?
+    // Split plain text on blank lines (`\n\n` or `\r\n\r\n`) into documents.
+    let norm = text.replace("\r\n", "\n")
+    let parts = norm.split("\n\n")
+    for raw_doc in parts {
+        let trimmed = raw_doc.trim()
+        if !passes_text_bounds(trimmed, filter) { continue }
+        batch_bytes += trimmed.len()
+        batch.push(move trimmed)
+        if batch.len() >= max_docs || batch_bytes >= max_bytes {
+            let keep = sink(batch)?
+            batch.clear()
+            batch_bytes = 0u64
+            if !keep { return false }
+        }
+    }
+    true
+}
+
+/// Stream batches of projected, filtered documents across `files` in deterministic order.
+/// Stops early as soon as `sink` returns `false`.
+pub fn stream_document_batches(
+    files: [str],
+    filter: SourceFilter,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, CorpusError, E } {
+    let batch: Vec<str> = []
+    let batch_bytes = 0u64
+    for path in files {
+        let .Some(kind) = classify_source_path(path) else { continue }
+        let keep = match kind {
+            .Text => stream_text_file(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            .Jsonl => stream_jsonl_plain(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            .JsonlZst => stream_jsonl_zst(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            .JsonlGzip => stream_jsonl_gzip(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+        }
+        if !keep { return }
+    }
+    if !batch.is_empty() {
+        let _ = sink(batch)?
+    }
+}
