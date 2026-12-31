@@ -65,7 +65,11 @@ def vanilla():
 
 def configure_variants(model, options):
     """Apply dense architecture edits to Grug before initializing weights."""
-    kv_heads = options.kv_heads or model.num_kv_heads
+    kv_heads = (
+        model.num_heads
+        if options.mla_latent
+        else options.kv_heads or model.num_kv_heads
+    )
     if model.num_heads % kv_heads:
         raise ValueError("KV heads must divide the number of query heads")
     return dataclasses.replace(
@@ -76,7 +80,12 @@ def configure_variants(model, options):
         intermediate_dim=options.hidden or model.intermediate_dim,
         attn_xsa=options.attn_xsa,
         attn_output_gate=options.attn_output_gate,
-        qk_norm=options.qk_norm,
+        qk_norm=options.qk_norm and options.mla_norm is None,
+        mla=options.mla_latent is not None,
+        mla_kv_latent_dim=options.mla_latent or model.mla_kv_latent_dim,
+        mla_key_offset=options.mla_key_offset,
+        mla_q_norm=options.mla_norm == "query",
+        mla_k_norm=options.mla_norm == "key",
         rope_global_layers=options.rope != "none",
         rope_full_head=options.rope != "half",
         embed_gated_norm=options.embed_gated_norm,
@@ -95,6 +104,13 @@ def variant_fields(model):
         for key, default in VANILLA_VARIANTS.items()
         if getattr(model, key) != default
     }
+    if model.mla:
+        variants.update(
+            mla_latent=model.mla_kv_latent_dim,
+            mla_key_offset=model.mla_key_offset,
+            mla_q_norm=model.mla_q_norm,
+            mla_k_norm=model.mla_k_norm,
+        )
     if model.sconv:
         variants["sconv_kernel"] = model.sconv_kernel
         for site in model.sconv_sites:
@@ -140,7 +156,13 @@ def named(model, scan_layers):
                 put(f"{path}.{site}", conv.weight, i)
         if layers.attn.attn_gate is not None:
             put(f"{path}.self_attn.attn_gate", layers.attn.attn_gate, i, transpose=True)
-        for key in ("q", "k", "v", "o"):
+        projections = ("q", "k", "v", "o")
+        if model.config.mla:
+            projections = ("q", "dkv", "uk", "uv", "o")
+            put(
+                f"{path}.self_attn.kv_latent_norm", layers.attn.kv_latent_norm.weight, i
+            )
+        for key in projections:
             put(
                 f"{path}.self_attn.{key}_proj",
                 getattr(layers.attn, "w_" + key),
@@ -1004,6 +1026,21 @@ def parse_args(argv=None):
     parser.add_argument(
         "--qk-norm", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument(
+        "--mla-latent",
+        type=int,
+        help="compress keys and values through a shared latent of this width",
+    )
+    parser.add_argument(
+        "--mla-key-offset",
+        action="store_true",
+        help="take half the key channels from the previous token within a segment",
+    )
+    parser.add_argument(
+        "--mla-norm",
+        choices=("query", "key"),
+        help="normalize only one side of MLA attention",
+    )
     parser.add_argument("--rope", choices=("full", "half", "none"), default="full")
     parser.add_argument("--embed-gated-norm", action="store_true")
     parser.add_argument("--sublayer-gated-norm", action="store_true")
@@ -1058,6 +1095,15 @@ def parse_args(argv=None):
     for size in (options.kv_heads, options.hidden):
         if size is not None and size < 1:
             parser.error("KV heads and intermediate width must be positive")
+    if options.mla_latent is not None:
+        if options.mla_latent < 1 or options.kv_heads is not None:
+            parser.error(
+                "--mla-latent requires a positive width and replaces --kv-heads"
+            )
+        if options.mla_norm and not options.qk_norm:
+            parser.error("choose --mla-norm or --no-qk-norm")
+    elif options.mla_norm or options.mla_key_offset:
+        parser.error("--mla-norm and --mla-key-offset require --mla-latent")
     if options.sconv_kernel is not None and (
         options.sconv_kernel < 1 or not options.sconv_sites
     ):

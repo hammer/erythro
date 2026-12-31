@@ -11,14 +11,18 @@ pub struct Variants {
     embed_gated_norm: bool = false
     sublayer_gated_norm: bool = false
     final_gated_norm: bool = false
+    mla_latent: u64 = 0
+    mla_key_offset: bool = false
+    mla_k_norm: bool = false
+    mla_q_norm: bool = false
     sconv_kernel: u64 = 4
     sconv_k: bool = false
     sconv_attn: bool = false
     sconv_mlp: bool = false
 }
 
-priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants) -> Tensor needs { Trace } {
-    let normed = if edits.qk_norm { normalize(x, 1.0e-6).cast(x.dtype()) } else { x }
+priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants, one_sided_norm: bool) -> Tensor needs { Trace } {
+    let normed = if edits.qk_norm || one_sided_norm { normalize(x, 1.0e-6).cast(x.dtype()) } else { x }
     if !edits.rope_global_layers { return normed }
     if edits.rope_full_head { return rotary(normed.cast(.F32), pos, 10000.0).cast(x.dtype()) }
     let width = x.shape()[3]
@@ -26,4 +30,16 @@ priv fn grug_qk(x: Tensor, pos: Tensor, edits: Variants) -> Tensor needs { Trace
     let first = normed.slice(3, 0, width / 2, 1)
     let second = normed.slice(3, width / 2, width, 1)
     rotary(first.cast(.F32), pos, 10000.0).cast(x.dtype()).concat(second, 3)
+}
+
+/// Shift only the first half of each head before QK normalization and RoPE.
+/// A fresh document sees zeros instead of the preceding document's final key.
+priv fn offset_keys(keys: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+    let s = keys.shape()
+    let first = keys.slice(3, 0, s[3] / 2, 1)
+    let rest = keys.slice(3, s[3] / 2, s[3], 1)
+    let previous = first.pad(1, 1, 0, 0).slice(1, 0, s[1], 1)
+    let ids = segments.pad(1, 1, 0, 0).slice(1, 0, s[1], 1)
+    let same = ids.equal(segments).expand(first.shape(), [0, 1])
+    same.choose(previous, first.fill(0.0)).concat(rest, 3)
 }

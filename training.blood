@@ -38,6 +38,9 @@ priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
     if name.contains("_gated_norm.") || name.ends_with(".attn_gate.weight") {
         return Vec.filled(rank, "")
     }
+    if name.ends_with(".uk_proj.weight") || name.ends_with(".uv_proj.weight") {
+        return Vec.filled(rank, "")
+    }
     if c.scan_layers && name.contains("model.layers.") {
         if rank == 2 { return ["", ""] }
         assert rank == 3

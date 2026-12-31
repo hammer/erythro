@@ -21,7 +21,7 @@ GATES = (
 )
 
 
-def check(mesh, flags, compute, seed, scan):
+def check(mesh, flags, compute, seed, scan, *, strict=False):
     options = belay.parse_args(
         ["--batch", "16", "--tiny", "--fresh", "--seed", str(seed), *flags]
     )
@@ -71,7 +71,7 @@ def check(mesh, flags, compute, seed, scan):
 
         state = eqx.tree_at(taps, state, replace_fn=perturb)
 
-    @jax.jit
+    @jax.jit(compiler_options={"xla_allow_excess_precision": False} if strict else None)
     def grug(params, batch):
         (loss, _), grads = belay.train._loss_and_grads(params, batch, mp, 1.0e-4)
         return loss, grads
@@ -91,6 +91,7 @@ def check(mesh, flags, compute, seed, scan):
         model=dict(
             batch=options.batch,
             hidden=model.intermediate_dim,
+            kv_heads=model.num_kv_heads,
             **belay.variant_fields(model),
         ),
         optimizer=dict(b1=0.0, clip=0.0),
@@ -99,7 +100,7 @@ def check(mesh, flags, compute, seed, scan):
         axes=[dict(name=k, size=v) for k, v in mesh.shape.items()],
         fsdp=True,
     )
-    step = jit("train", json.dumps(config))
+    step = jit("train", json.dumps(config), strict=strict)
     actual = jax.device_get(step(feed | belay.batch_inputs(batch, 1)))
     loss_delta = abs(float(actual["loss"]) - float(expected))
     relative = {}
@@ -111,6 +112,7 @@ def check(mesh, flags, compute, seed, scan):
     print(
         compute,
         "scan" if scan else "flat",
+        "strict" if strict else "default",
         " ".join(flags),
         "loss delta",
         loss_delta,
@@ -132,15 +134,48 @@ def check(mesh, flags, compute, seed, scan):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="disable excess precision on both compilers",
+    )
+    parser.add_argument(
+        "--stress-mla",
+        action="store_true",
+        help="isolate interaction of MLA with XSA and perturbed key taps",
+    )
     args = parser.parse_args()
     with jax.set_mesh(mesh := belay.compact_grug_mesh(replica_axis_size=1)):
-        for i, case in enumerate(
-            [
+        query = ["--mla-latent", "8", "--mla-norm", "query"]
+        if args.stress_mla:
+            for compute in ("fp32", "bf16"):
+                check(
+                    mesh,
+                    [*query, "--attn-xsa", "--sconv-sites", "k"],
+                    compute,
+                    args.seed,
+                    False,
+                    strict=args.strict,
+                )
+        else:
+            cases = [
                 ["--rope", "half", "--attn-xsa", *GATES],
                 ["--rope", "none", "--no-qk-norm", *GATES],
                 ["--attn-xsa"],
                 ["--sconv-sites", "k", "attn", "mlp", "--sconv-kernel", "3"],
+                [
+                    "--mla-latent",
+                    "6",
+                    "--mla-key-offset",
+                    "--mla-norm",
+                    "key",
+                    "--rope",
+                    "none",
+                ],
+                query,
             ]
-        ):
-            for compute in ("fp32", "bf16"):
-                check(mesh, case, compute, args.seed, i % 2 == 0)
+            for i, case in enumerate(cases):
+                for compute in ("fp32", "bf16"):
+                    check(
+                        mesh, case, compute, args.seed, i % 2 == 0, strict=args.strict
+                    )

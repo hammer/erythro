@@ -101,17 +101,29 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     if edits.sublayer_gated_norm { z = gated_norm(mut bank, "$path.attn_gated_norm", z) }
     let attn = "$path.self_attn"
     let wq = bank.weight("$attn.q_proj", [c.width, c.width])
-    let wk = bank.weight("$attn.k_proj", [kv_width, c.width])
-    let wv = bank.weight("$attn.v_proj", [kv_width, c.width])
+    let source = z
+    let key_path = "$attn.k_proj"
+    let value_path = "$attn.v_proj"
+    if edits.mla_latent > 0 {
+        assert c.kv_heads == c.heads
+        let down = bank.weight("$attn.dkv_proj", [edits.mla_latent, c.width])
+        let gain = bank.weight("$attn.kv_latent_norm", [edits.mla_latent])
+        source = bank.norm(linear(z, down), gain)
+        key_path = "$attn.uk_proj"
+        value_path = "$attn.uv_proj"
+    }
+    let wk = bank.weight(key_path, [kv_width, source.shape()[2]])
+    let wv = bank.weight(value_path, [kv_width, source.shape()[2]])
     let wo = bank.weight("$attn.o_proj", [c.width, c.width])
     let q = linear(z, wq).reshape([c.batch, c.length, c.heads, dim])
-    let k = linear(z, wk)
+    let k = linear(source, wk)
     if edits.sconv_k {
         let taps = bank.weight("$attn.sconv_k", [edits.sconv_kernel, kv_width])
         k = k.short_conv(taps, segments)
     }
     k = k.reshape([c.batch, c.length, c.kv_heads, dim])
-    let v = linear(z, wv).reshape(k.shape())
+    if edits.mla_key_offset { k = offset_keys(k, segments) }
+    let v = linear(source, wv).reshape(k.shape())
     let ctx = match bank.recipe {
         .Llama => {
             let rq = rotary(q, pos, 10000.0).cast(bank.scores)
@@ -119,8 +131,8 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
             attention(rq, rk, v, allowed, bank.scores)
         }
         .Vanilla(config) => {
-            let rq = grug_qk(q, pos, edits).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
-            let rk = grug_qk(k, pos, edits)
+            let rq = grug_qk(q, pos, edits, edits.mla_q_norm).mul(config.mult.cast(q.dtype()).expand(q.shape(), []))
+            let rk = grug_qk(k, pos, edits, edits.mla_k_norm)
             if config.linked {
                 packed_attention(rq, rk, v, allowed)
             } else {

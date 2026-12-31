@@ -14,6 +14,8 @@ All layers use global attention. The defaults retain the vanilla model. Each arc
 | Flag | What changes |
 | --- | --- |
 | `--kv-heads 1`, `--hidden 32` | Choose a divisor of the query head count for KV heads and a positive MLP intermediate width. These example sizes are for the tiny fixture. |
+| `--mla-latent 6` | Share a normalized six-channel latent between the key and value projections. Each query head gets its own expanded K/V pair. This replaces `--kv-heads`. |
+| `--mla-key-offset`, `--mla-norm key` or `--mla-norm query` | In MLA, shift the first half of each key by one position within its document or normalize just one projection. The shift precedes normalization and rotary embedding. |
 | `--attn-xsa` | Subtract the component of each attention result parallel to that token's value. |
 | `--attn-output-gate` | Multiply each head's result by twice a learned sigmoid gate. Its initial scale is one. |
 | `--rope half`, `--rope none`, `--no-qk-norm` | Rotate the first half of each head or skip rotary embedding. QK normalization is independent. |
@@ -21,6 +23,15 @@ All layers use global attention. The defaults retain the vanilla model. Each arc
 | `--sconv-sites k attn mlp --sconv-kernel 3` | Apply a causal convolution at any subset of keys, attention output and MLP output. Segments bound the taps. The key width must divide evenly over devices. |
 
 [The gradient check](check_variants.py) changes initially neutral gates and taps, then compares loss, the recovered Grug parameters and every raw gradient on a packed batch. It covers selected scanned and unrolled configurations in FP32 and BF16. Small arithmetic differences can accumulate over many independent updates. Use `--replay` to measure one matched incoming step separately.
+
+### Reproduce an MLA precision discrepancy
+
+```sh
+.venv/bin/python check_variants.py --stress-mla --strict
+.venv/bin/python check_variants.py --stress-mla
+```
+
+The second command exposes a known failure on eight logical CPU devices with seed 17. Combining query-normalized MLA with XSA and perturbed convolution taps gave 2.84% relative gradient error on one input norm, above the 2.5% screen. The same batch with excess precision disabled on both compilers gave 0.68% worst error. FP32 passed both. This isolates sensitivity to compilation settings. It leaves the exact source of the drift open. The normal training driver uses the compiler defaults.
 
 ## Test grouped updates
 
