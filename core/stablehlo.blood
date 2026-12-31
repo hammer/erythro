@@ -76,6 +76,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             .Linked(_) => return call_text(p, id, types)
         }
         .Argsort(ids) => return argsort_text(id, ids, result)
+        .ExpertExchange(x) => return exchange_text(p, id, x)
         .GroupDot(op, x, w, ids) => return group_text(p, id, op, x, w, ids)
         .Fmha(_, _, _) => return fmha_text(p, id, id, .None)
         .FmhaGrad(y, g) => return fmha_text(p, id, y.id, .Some(g))

@@ -1,0 +1,54 @@
+namespace erythro
+
+/// Dispatch token-sharded rows to every owner. The transpose sums per-owner
+/// partials and scatters back to the original token shards.
+pub fn gather_expert_rows(x: Tensor, owners: u64) -> Tensor needs { Trace } {
+    assert x.is_float() && x.rank() == 2 && owners > 1 && x.shape()[0] % owners == 0
+    bind(.ExpertExchange(x), prepend(owners, x.shape()), x.dtype())
+}
+
+pub fn scatter_expert_rows(x: Tensor) -> Tensor needs { Trace } {
+    let dims = x.shape()
+    assert x.is_float() && x.rank() == 3 && dims[0] > 1 && dims[1] % dims[0] == 0
+    bind(.ExpertExchange(x), [dims[1], dims[2]], x.dtype())
+}
+
+// The leading owner dimension maps to ranks, never to local storage. Using
+// explicit transposed collectives avoids allocating a full all-reduce result
+// merely to slice it down to the local rows.
+priv fn exchange_text(p: Program, id: u64, x: Tensor) -> str {
+    let a = p.equations[x.id]
+    let y = p.equations[id]
+    let gather = a.shape.len() == 2
+    let dims = if gather { y.shape.clone() } else { a.shape.clone() }
+    let owners = dims[0]
+    let n = dims[1]
+    let width = dims[2]
+    let dt = spelling(a.dtype)
+    let token = layout_text(["expert", ""])
+    let expert = layout_text(["expert", "", ""])
+    let rows = "tensor<${n / owners}x${width}x$dt>"
+    let all = "tensor<${n}x${width}x$dt>"
+    let local = "tensor<1x${n}x${width}x$dt>"
+    let groups = "replica_groups = dense<[${axes(owners)}]> : tensor<1x${owners}xi64>"
+    let channel = "channel_handle = #stablehlo.channel_handle<handle = ${id+1}, type = 1>"
+    let attrs = "$channel, $groups, use_global_device_ids"
+    let s = "%v$id = sdy.manual_computation(%v${x.id}) "
+    if gather {
+        s.push("in_shardings=[$token] out_shardings=[$expert] manual_axes={\"expert\"} (%part: $rows) {\n")
+        s.push("      %all = \"stablehlo.all_gather\"(%part) <{all_gather_dim = 0 : i64, $attrs}> : ($rows) -> $all\n")
+        s.push("      %owned = stablehlo.reshape %all : ($all) -> $local\n")
+        s.push("      sdy.return %owned : $local\n")
+    } else {
+        s.push("in_shardings=[$expert] out_shardings=[$token] manual_axes={\"expert\"} (%part: $local) {\n")
+        s.push("      %all = stablehlo.reshape %part : ($local) -> $all\n")
+        s.push("      %rows = \"stablehlo.reduce_scatter\"(%all) <{scatter_dimension = 0 : i64, $attrs}> ({\n")
+        s.push("      ^bb0(%a: tensor<$dt>, %b: tensor<$dt>):\n")
+        s.push("        %sum = stablehlo.add %a, %b : tensor<$dt>\n")
+        s.push("        stablehlo.return %sum : tensor<$dt>\n")
+        s.push("      }) : ($all) -> $rows\n")
+        s.push("      sdy.return %rows : $rows\n")
+    }
+    s.push("    } : (${mlir_type(a)}) -> (${mlir_type(y)})")
+    s
+}

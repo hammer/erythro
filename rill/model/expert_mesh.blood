@@ -35,8 +35,11 @@ priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, dow
     assert owners > 1 && groups % owners == 0 && groups <= 16777216
     let labels = sorted.expand([owners, n], [1])
     let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
-    let tokens = if n % owners == 0 { rows.constrain(["expert", ""]) } else { rows }
-    let all = tokens.expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
+    let all = if n % owners == 0 {
+        gather_expert_rows(rows, owners)
+    } else {
+        rows.expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
+    }
     let partial = if linked {
         linked_swiglu(all, ids, gate, up, down)
     } else {
@@ -44,9 +47,8 @@ priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, dow
         let hidden = grouped_dot(all, gate, ids).silu().mul(grouped_dot(all, up, ids))
         mark.finish(grouped_dot(hidden, down, ids), [])
     }
-    let gathered = partial.sum(0)
-    if n % owners == 0 { return gathered.constrain(["expert", ""]) }
-    gathered
+    if n % owners == 0 { return scatter_expert_rows(partial) }
+    partial.sum(0)
 }
 
 /// Shard every row-bearing argument in the standalone test when the batch

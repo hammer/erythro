@@ -68,6 +68,7 @@ priv fn rewire(op: Primitive, f: Tensor -> Tensor from { f }) -> Primitive {
         .Pullback(x, g, name) => .Pullback(f(x), f(g), name.clone())
         .Objective(x, w, i, m) => .Objective(f(x), f(w), f(i), f(m))
         .Argsort(ids) => .Argsort(f(ids))
+        .ExpertExchange(x) => .ExpertExchange(f(x))
         .GroupDot(product, x, w, ids) => .GroupDot(product, f(x), f(w), f(ids))
         .Fmha(q, k, v) => .Fmha(f(q), f(k), f(v))
         .FmhaGrad(y, g) => .FmhaGrad(f(y), f(g))

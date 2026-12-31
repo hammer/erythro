@@ -71,6 +71,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         }
         .Sibling(_, _) => assert false
         .Argsort(_) => {}
+        .ExpertExchange(x) => accumulate(mut grads, x, bind(.ExpertExchange(g), x.shape(), x.dtype()))
         .GroupDot(op, x, w, ids) => group_pullback(mut grads, op, x, w, ids, g)
         .Fmha(q, k, v) => fmha_pullback(mut grads, q, k, v, y, g)
         .FmhaGrad(_, _) => assert false
