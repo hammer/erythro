@@ -160,10 +160,13 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let sizes: Vec<str> = Vec.filled(k + 1, "1")
             return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$k], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$k], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
-        .Gather(x, ids) => {
+        .Gather(x, ids, _) => {
             let k = p.equations[ids.id].shape.len()
-            let width = eq.shape[k]
-            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = $k>, slice_sizes = array<i64: 1, $width>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+            let axis = p.equations[x.id].shape.len() - 2
+            let dims = axes(axis)
+            let sizes: Vec<str> = Vec.filled(axis + 1, "1")
+            sizes.push("${eq.shape[k]}")
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
         .Scatter(g, ids) | .Put(g, ids) | .TakeGrad(g, ids, _) => {
             let k = p.equations[ids.id].shape.len()
@@ -174,7 +177,9 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
                 let dims = axes(k)
                 "inserted_window_dims = [$k], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$k]"
             } else {
-                "update_window_dims = [$k], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0]"
+                let axis = eq.shape.len() - 2
+                let dims = axes(axis)
+                "update_window_dims = [$k], inserted_window_dims = [$axis], input_batching_dims = $dims, scatter_indices_batching_dims = $dims, scatter_dims_to_operand_dims = [$axis]"
             }
             let zero = if eq.dtype is .I32 { "0" } else { "0.0" }
             let s = "%zero$id = stablehlo.constant dense<$zero> : $result\n    "

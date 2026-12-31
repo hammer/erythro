@@ -41,6 +41,61 @@ class IndexingTests(unittest.TestCase):
         for key in expected:
             np.testing.assert_array_equal(actual[key], expected[key], err_msg=key)
 
+    def test_mapped_segmented_convolution(self):
+        fn = jit("sconv-vmap")
+        rng = np.random.default_rng(71)
+        data = {
+            p.name: rng.integers(-8, 9, size=p.shape).astype(np.float32)
+            for p in fn.inputs
+        }
+        data["segments"] = np.array(
+            [
+                [[0, 0, 1, 2, 2, 2, 3], [1, 1, 1, 1, 1, 1, 1]],
+                [[0, 0, 0, 0, 0, 1, 2], [0, 1, 2, 3, 4, 5, 6]],
+                [[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 2, 2, 3, 3]],
+            ],
+            np.int32,
+        )
+
+        def reference(x, weight, segments, cot):
+            t = jnp.arange(x.shape[1])
+            lag = t[:, None] - t[None, :]
+            within = segments[:, :, None] == segments[:, None, :]
+            valid = within & (lag >= 0) & (lag < weight.shape[0])
+
+            def apply(values, taps):
+                coeff = jnp.where(valid[..., None], taps[lag], 0)
+                return jnp.einsum("btic,bic->btc", coeff, values)
+
+            y, transpose = jax.vjp(apply, x, weight)
+            dx, dw = transpose(cot)
+            return dict(y=y, dx=dx, dw=dw)
+
+        actual = fn(data)
+        for key, expected in jax.vmap(reference)(**data).items():
+            np.testing.assert_array_equal(actual[key], expected, err_msg=key)
+
+    def test_mapped_bf16_gather_with_wide_scatter(self):
+        fn = jit("embedding-vmap", strict=True)
+        rng = np.random.default_rng(81)
+        data = {p.name: rng.normal(size=p.shape).astype(np.float32) for p in fn.inputs}
+        shape = data["tokens"].shape
+        data["tokens"] = rng.integers(0, 3, size=shape, dtype=np.int32)
+        data["cot"] = rng.integers(-70, 70, size=data["cot"].shape).astype(jnp.bfloat16)
+
+        def reference(table, tokens, cot):
+            # Prior workaround forced FP32 scatter by widening the entire lookup.
+            def lookup(x):
+                wide = x.astype(jnp.bfloat16).astype(jnp.float32)
+                return wide[tokens].astype(jnp.bfloat16)
+
+            y, transpose = jax.vjp(lookup, table)
+            return dict(output=y, grad=transpose(cot)[0])
+
+        actual = fn(data)
+        for key, expected in jax.vmap(jax.vmap(reference))(**data).items():
+            np.testing.assert_array_equal(actual[key], expected, err_msg=key)
+
     def test_bitcast_and_compare_signed_and_unsigned(self):
         x = np.array([[-0.0, 0.0, -2.5], [10.25, -np.inf, np.inf]], dtype=np.float32)
         words = np.array(

@@ -11,11 +11,13 @@ priv fn example(name: str) -> Program needs { Trace } fails { MapError, Usage } 
         "remat" | "remat-save" | "remat-off" => remat_probe(name)
         "bits" => bitcast_probe().vmap(2)?
         "indexing" => indexing_probe().vmap(2)?.vmap(3)?
+        "sconv-vmap" => short_conv_probe(.F32).vmap(3)?
         "sconv" => short_conv_probe(.F32)
         "sconv-bf16" => short_conv_probe(.BF16)
         "mx-tiles" => mx_tiles_probe()
         "mx-linear" => mx_linear_probe(.F32)
         "mx-linear-bf16" => mx_linear_probe(.BF16)
+        "embedding-vmap" => embedding_probe_with_accumulator(.F32).vmap(2)?.vmap(3)?
         "embedding" => embedding_probe()
         "attention" => attention_probe(.F32, .F32)
         "attention-bf16" => attention_probe(.BF16, .F32)

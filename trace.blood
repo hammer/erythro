@@ -48,7 +48,7 @@ pub enum Primitive {
     Max(Tensor, u64)
     Pick(Tensor, Tensor)
     Put(Tensor, Tensor)
-    Gather(Tensor, Tensor)
+    Gather(Tensor, Tensor, DType)
     Scatter(Tensor, Tensor)
 }
 
@@ -265,8 +265,14 @@ pub fn Tensor.custom_vjp(y: Tensor, source: Tensor, saved: Tensor, symbol: str) 
 
 /// Row gather. Indices must lie in [0, table.shape[0]).
 pub fn Tensor.rows(table: Tensor, ids: Tensor) -> Tensor needs { Trace } {
+    table.rows_accumulating(ids, table.dtype())
+}
+
+/// Gather in the table dtype, choosing the scatter-add accumulator separately.
+pub fn Tensor.rows_accumulating(table: Tensor, ids: Tensor, accumulator: DType) -> Tensor needs { Trace } {
     assert table.rank() == 2 && ids.dtype() == .I32
+    assert accumulator == table.dtype() || (table.dtype() is .BF16 && accumulator is .F32)
     let shape = ids.shape()
     shape.push(table.shape()[1])
-    bind(.Gather(table, ids), shape, table.dtype())
+    bind(.Gather(table, ids, accumulator), shape, table.dtype())
 }

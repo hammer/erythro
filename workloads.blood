@@ -1,9 +1,11 @@
 namespace erythro
 
-pub fn embedding_probe() -> Program needs { Trace } {
+pub fn embedding_probe() -> Program needs { Trace } { embedding_probe_with_accumulator(.BF16) }
+
+priv fn embedding_probe_with_accumulator(dtype: DType) -> Program needs { Trace } {
     let ids = input("tokens", [4, 16], .I32)
     let table = input("table", [128, 32], .F32)
-    let y = table.cast(.BF16).rows(ids)
+    let y = table.cast(.BF16).rows_accumulating(ids, dtype)
     let cot = input("cot", y.shape(), .BF16)
     freeze([y.named("output"), vjp(y, cot, [table])[0].named("grad")])
 }

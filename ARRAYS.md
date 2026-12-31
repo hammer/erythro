@@ -23,6 +23,12 @@ The [indexing test](test_indexing.py) runs two nested batch transforms and compa
 
 [`x.short_conv(weight, segments)`](short_conv.blood) accepts a batch of sequences of channel vectors, weights indexed by lag and channel, and I32 segment IDs. The first tap multiplies the current position. Give each document a distinct ID within its row. The operation composes slicing, padding and masked arithmetic. For an independent FP32 and BF16 check against Levanter, load the [pinned Belay environment](BELAY.md) and run `JAX_PLATFORMS=cpu .venv/bin/python check_short_conv.py`.
 
+## Embedding lookups
+
+Use `table.rows(ids)` to gather rows and accumulate their gradients in the table dtype. `table.rows_accumulating(ids, .F32)` keeps a BF16 forward lookup and sums repeated contributions in FP32 before rounding back to BF16. Both forms support nested `vmap` across independent tables.
+
+The dense Belay trainer uses FP32 accumulation by default. Choose `--link-embedding` to match Grug’s per-shard rounding under partitioning. This uses [a custom VJP](trace.blood) to call [Grug’s pullback](packed.py), which rounds each local FP32 scatter result to the table dtype before cross-shard reduction. The two orders can produce different BF16 gradients. In the [Belay environment](BELAY.md), run `JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 .venv/bin/python check_embedding.py` to compare the linked lookup and gradient with Grug.
+
 ## Scans and placement
 
 Differentiate the step before scanning. Use `step.scan(n).lower()` for local execution or `step.scan(n).partition(mesh)` for a named mesh. Input and output names identify carried state. Supply layouts for the full time-major input shapes, including a length-`n` Boolean `enabled` array. If donation is enabled, use returned state for the next scan. [The example](scan.blood) also uses `delta.constrain(["data", "model"])` to set the layout of an intermediate and its cotangent within each step. Constraints require partitioning.

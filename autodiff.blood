@@ -130,7 +130,10 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         }
         .Pick(x, ids) => accumulate(mut grads, x, bind(.Put(g, ids), x.shape(), x.dtype()))
         .Put(g0, ids) => accumulate(mut grads, g0, g.pick(ids))
-        .Gather(x, ids) => accumulate(mut grads, x, bind(.Scatter(g, ids), x.shape(), x.dtype()))
+        .Gather(x, ids, dt) => {
+            let dx = bind(.Scatter(g.cast(dt), ids), x.shape(), dt)
+            accumulate(mut grads, x, dx.cast(x.dtype()))
+        }
         .Scatter(x, ids) => accumulate(mut grads, x, g.rows(ids))
     }
 }

@@ -225,7 +225,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
         let hidden = if local {
             embeddings.rows(tokens).custom_vjp(embeddings, tokens, "embedding_vjp")
         } else {
-            embeddings.cast(.F32).rows(tokens).cast(compute)
+            embeddings.rows_accumulating(tokens, .F32)
         }
         let gain = bank.weight("model.embed_norm", [c.width])
         bank.norm(hidden, gain)
