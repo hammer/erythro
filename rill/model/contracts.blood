@@ -17,7 +17,11 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
         if c.axes.len() > 1 || c.fsdp { return .Some("cudnn_attention supports one batch axis without fsdp") }
         if c.model.variants.sliding_window != 0 { return .Some("cudnn_attention does not support sliding_window") }
         let dim = c.model.width / c.model.heads
-        if dim % 8 != 0 || dim > 128 {
+        if c.model.deepseek is .Some(d) {
+            if !fmha_widths(d.qk_nope + d.qk_rope, d.value) {
+                return .Some("DeepSeek cuDNN requires aligned QK and value widths up to 128, or 192 and 128")
+            }
+        } else if dim % 8 != 0 || dim > 128 {
             return .Some("cudnn_attention requires a head width divisible by 8 and at most 128")
         }
     }

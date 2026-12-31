@@ -58,3 +58,17 @@ test "cuDNN training and scoring omit the packed input and never materialize a q
         assert !a.mlir.contains("func.call @packed")
     }
 }
+
+test "DeepSeek MLA stages use their own QK and value widths for cuDNN attention" {
+    let t = tiny_deepseek()
+    t.compute = "bf16"
+    t.cudnn_attention = true
+    t.model.deepseek = .Some(DeepSeek { qk_nope: 128, qk_rope: 64, value: 128, dense_hidden: 32 })
+    let stage = Stage { first: 1, last: 2, mode: "accumulate", expert_parallel: 2 }
+    assert stage.validation_error(t) is .None
+    let a = provide { Trace.Local } { stage.compile(t) }
+    assert a.mlir.contains("@__cudnn$$fmhaSoftmax(")
+    assert a.mlir.contains("@__cudnn$$fmhaSoftmaxBackward(")
+    t.model.deepseek = .Some(DeepSeek { qk_nope: 128, qk_rope: 64, value: 127 })
+    expect_error(t, "QK")
+}

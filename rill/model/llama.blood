@@ -216,7 +216,8 @@ priv fn deepseek_block(d: DeepSeek, m: Llama, mut bank: Parameters, index: u64, 
     let wb = bank.weight("$attn.kv_b_proj", [m.heads * kdim, rank])
     let wo = bank.weight("$attn.o_proj", [m.width, m.heads * d.value])
     let a = LatentAttention { query: wq, compress: wa, norm: gain, expand: wb, output: wo }
-    let residual = x.add(latent_attention(d, m, a, z, pos, allowed))
+    let cudnn = match bank.recipe { .Vanilla(config) => config.cudnn, .Llama => false }
+    let residual = x.add(latent_attention(d, m, a, z, pos, allowed, cudnn))
     let mid = bank.weight("$path.post_attention_layernorm", [m.width])
     let h = rms_norm(residual, mid, 1.0e-6)
     let mlp = if index < m.variants.moe_dense_layers {

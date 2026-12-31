@@ -59,7 +59,7 @@ We checked the same MoE workload on one, two and eight H100s. The [results](http
 
 ## Measure GPU performance
 
-Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head width divisible by 8 and at most 128, and at most one data axis. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
+Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head widths divisible by 8 and at most 128, and at most one data axis. DeepSeek MLA on Hopper also accepts [192 query/key channels and 128 value channels](https://docs.nvidia.com/cudnn/operations/Attention/). Run `./erythro fmha-check-cuda .pjrt 192 128` on the target host first. It compares the forward output and all three gradients to materialized FP32 causal attention, using the query/key width for scaling. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
 
 The following checks require a dedicated host. The optional Python drivers use the standard library, select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
 

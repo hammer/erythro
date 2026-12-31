@@ -28,7 +28,7 @@ priv fn deepseek_error(d: DeepSeek, c: Training) -> Option<str> {
     if v != expected {
         return .Some("deepseek requires qk_norm off and no additional decoder edits")
     }
-    if c.cudnn_attention || c.linked_attention || c.runtime_scale || c.qk_mult != 1.0 {
+    if c.linked_attention || c.runtime_scale || c.qk_mult != 1.0 {
         return .Some("deepseek uses native latent attention with its own query scale")
     }
     if c.linked_loss || c.z_loss != 0.0 {
@@ -81,7 +81,7 @@ priv struct LatentAttention {
     output: Tensor
 }
 
-priv fn latent_attention(d: DeepSeek, m: Llama, a: LatentAttention, x: Tensor, positions: Tensor, allowed: Tensor) -> Tensor needs { Trace } {
+priv fn latent_attention(d: DeepSeek, m: Llama, a: LatentAttention, x: Tensor, positions: Tensor, allowed: Tensor, cudnn: bool) -> Tensor needs { Trace } {
     let rank = m.variants.mla_latent
     let qdim = d.qk_nope + d.qk_rope
     let kdim = d.qk_nope + d.value
@@ -96,7 +96,11 @@ priv fn latent_attention(d: DeepSeek, m: Llama, a: LatentAttention, x: Tensor, p
     let query = q.slice(3, 0, d.qk_nope, 1).concat(rq, 3)
     let key = kv.slice(3, 0, d.qk_nope, 1).concat(rk, 3)
     let value = kv.slice(3, d.qk_nope, kdim, 1)
-    let ctx = attention(query, key, value, allowed, .F32)
+    let ctx = if cudnn {
+        fmha(query, key, value)
+    } else {
+        attention(query, key, value, allowed, .F32)
+    }
     linear(ctx.reshape([m.batch, m.length, m.heads * d.value]), a.output)
 }
 

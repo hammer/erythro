@@ -7,11 +7,11 @@ priv fn relative_l2(x: Tensor, reference: Tensor) -> Tensor needs { Trace } {
     delta.mul(delta).total().div(reference.mul(reference).total()).sqrt()
 }
 
-priv fn fmha_errors(kv: u64, width: u64) -> Artifact needs { Trace } {
+priv fn fmha_errors(kv: u64, width: u64, value: u64) -> Artifact needs { Trace } {
     let q = input("q", [2, 128, 4, width], .F32).cast(.BF16)
     let k = input("k", [2, 128, kv, width], .F32).cast(.BF16)
-    let v = input("v", k.shape(), .F32).cast(.BF16)
-    let cot = input("cot", q.shape(), .F32).cast(.BF16)
+    let v = input("v", [2, 128, kv, value], .F32).cast(.BF16)
+    let cot = input("cot", [2, 128, 4, value], .F32).cast(.BF16)
     let y = fmha(q, k, v)
     let g = vjp(y, cot, [q, k, v])
     let mask = causal_mask(scalar(0.0).cast(.I32).expand([2, 128], []), 0)
@@ -26,12 +26,14 @@ priv fn fmha_errors(kv: u64, width: u64) -> Artifact needs { Trace } {
     graph.lower()
 }
 
-priv fn fmha_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn fmha_check(p: Pjrt, qk: u64, vo: u64) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
     let errors: Map<str, f32> = Map.new()
     let rng = std.rand.seeded(81)
-    for kv in [4u64, 2u64] {
-        let width = if kv == 4 { 64u64 } else { 128u64 }
-        let graph = provide { Trace.Local } { fmha_errors(kv, width) }
+    let groups: Vec<u64> = if qk == 0 { [4, 2] } else { [4] }
+    for kv in groups {
+        let width = if qk > 0 { qk } else if kv == 4 { 64u64 } else { 128u64 }
+        let value = if vo > 0 { vo } else { width }
+        let graph = provide { Trace.Local } { fmha_errors(kv, width, value) }
         let step = p.prepare(graph)?
         let feed: Map<str, u64> = Map.new()
         for port in step.inputs {
@@ -41,7 +43,8 @@ priv fn fmha_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.
         }
         let outputs = p.execute(step, feed)?
         for port in step.outputs {
-            let name = "kv$kv/d$width/${port.name}"
+            let dims = if value == width { "d$width" } else { "qk$width/v$value" }
+            let name = "kv$kv/$dims/${port.name}"
             let error = p.read_f32(get_buffer(outputs, port.name)?, [])?[0]
             // Same relative L2 threshold as the GPU checks in check_attention.py.
             if !(error < 0.04) {
