@@ -47,3 +47,18 @@ let y = boundary.finish(update, [])
 Use the returned `y` in the loss. Passing `[hidden]` in place of `[]` retains the first projection. Reverse mode traces a fresh copy of the required operations up to each retained value. An optimization barrier ties those operations to the incoming cotangent. The interface targets a single tensor result and first derivatives. Markers nested inside replayed regions are inlined. Measure compiled memory at the intended shape because XLA schedules the replay.
 
 Run `.venv/bin/python -m unittest test_remat` to compare the output, gradients and XLA temporary allocation on a six-block MLP. For the unrolled decoder, pass `--remat-layers` to [belay.py](belay.py) or set `remat_layers` in the training configuration. The separate `--scan-layers` path already recomputes its body during the reverse loop. Choose one.
+
+## Differentiate a recurrent step
+
+[Recurrence](recurrence.blood) transforms a pure tensor step and its pullback into forward and reverse loops. In a fresh trace, bind the single floating-point carry as the first input. Every other input is a time-major stream. The body returns one tensor of the same shape and dtype as the carry.
+
+```blood
+let h = input("state", [4, 3], .F32)
+let w = input("weight", [3, 3], .F32)
+let y = h.dot(w).sin()
+recurrence(h, y).scan(3).scan(2).lower()
+```
+
+Here `weight` has shape `[2, 3, 3, 3]`. Supply `cot` of shape `[4, 3]` to seed the final carry. Outputs are `result`, `grad/state` and `grad/weight`. Integer or Boolean streams receive no gradient. Nested reverse loops reconstruct the inner carry history one outer iteration at a time.
+
+Use `.partition(mesh)` in place of `.lower()` for boundary sharding. The step currently requires self-contained primitives with no linked kernels, manual intermediate constraints or captured values. This is a first-order terminal transformation. [The CPU check](test_recurrence.py) exercises distinct matrices, inputs and masks at each position and compares every derivative with explicit unrolling.
