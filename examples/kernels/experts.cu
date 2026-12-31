@@ -32,6 +32,14 @@ __device__ void load(T* dst, const T* src, int stride, int rows, int cols) {
   constexpr int vectors_per_row = width / v;
   const int index = threadIdx.x % (step * tile / v);
   const int row = index / vectors_per_row, col = index % vectors_per_row * v;
+  if (stride % v != 0 || cols % v != 0) {
+    #pragma unroll
+    for (int i = 0; i < v; ++i) {
+      dst[row * (width + v) + col + i] =
+          (row < rows && col + i < cols) ? src[row * stride + col + i] : T(0.0f);
+    }
+    return;
+  }
   const auto values = row < rows && col < cols
                           ? *reinterpret_cast<const int4*>(src + row * stride + col)
                           : make_int4(0, 0, 0, 0);
@@ -71,12 +79,19 @@ __global__ void grouped(const T* left, const T* right, const int32_t* labels,
   for (int offset = 0; offset < min(tile, rows - row);) {
     const int first = row + offset;
     const int group = outer ? int(blockIdx.z) : labels[first];
-    if (group < 0 || group >= e) return;
     int live = min(tile - offset, rows - first);
     if (!outer) {
       const auto match = __ballot_sync(0xffffffffu,
           lane < live && labels[first + lane] == group);
       live = __ffs(~match) ? __ffs(~match) - 1 : tile;
+    }
+    // Rebasing a globally sorted list gives each rank a negative
+    // prefix and a suffix above the local bank. Both contribute zero.
+    if (group < 0 || group >= e) {
+      for (int i = warp; i < live && lane < valid_cols; i += 4)
+        dest[int64_t(first + i) * cols + col + lane] = T(0.0f);
+      offset += live;
+      continue;
     }
     const int lo = outer ? boundary(labels, m, group) : 0;
     const int hi = outer ? boundary(labels, m, group + 1) : d;
@@ -152,8 +167,8 @@ bool compatible(Buffer x, Buffer w, Labels labels, Buffer y) {
          a[0] == c[0] && a[0] == labels.dimensions()[0] &&
          a[1] == b[2] && b[1] == c[1] && b[0] > 0 && b[0] <= 65535 &&
          a[0] > 0 && a[0] <= 65535 * tile &&
-         b[1] > 0 && b[1] <= 65535 * tile && b[1] % step == 0 &&
-         b[2] > 0 && b[2] <= 65535 * tile && b[2] % step == 0;
+         b[1] > 0 && b[1] <= 65535 * tile &&
+         b[2] > 0 && b[2] <= 65535 * tile;
 }
 
 template <Product op, class T>

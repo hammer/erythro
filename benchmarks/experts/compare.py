@@ -120,6 +120,7 @@ def main():
     parser.add_argument(
         "--gather", action="store_true", help="include the gathered oracle"
     )
+    parser.add_argument("--expert-parallel", type=int, choices=(1, 2), default=1)
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--tokens", type=int, default=2048)
@@ -131,7 +132,15 @@ def main():
     args = parser.parse_args()
     q = {
         key: vars(args)[key]
-        for key in ("tokens", "width", "hidden", "experts", "k", "bf16")
+        for key in (
+            "tokens",
+            "width",
+            "hidden",
+            "experts",
+            "k",
+            "bf16",
+            "expert_parallel",
+        )
     }
     if (
         min(args.tokens, args.width, args.hidden, args.k, args.samples) < 1
@@ -139,9 +148,11 @@ def main():
         or args.k > args.experts
     ):
         parser.error("invalid shape or sample count")
-    if args.library and (not args.cuda or args.width % 16 or args.hidden % 16):
+    if args.library and not args.cuda:
+        parser.error("the linked CUDA kernel requires --cuda")
+    if args.expert_parallel == 2 and (args.gather or args.torch or args.experts % 2):
         parser.error(
-            "the linked CUDA kernel requires --cuda and widths divisible by 16"
+            "two owners require an even number of experts. Gather and Torch are local controls."
         )
     if args.torch and args.cuda and not args.bf16:
         parser.error("CUDA torch._grouped_mm requires --bf16")

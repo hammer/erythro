@@ -27,12 +27,13 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
         fail PjrtError.InvalidTrial
     }
     let trace = std.sys.Clock.now()
-    let graph = provide { Trace.Local } { c.program().lower() }
+    let graph = provide { Trace.Local } { c.compile() }
     let compile = std.sys.Clock.now()
     let program = p.prepare_linked(link_files(move graph, q.kernels)?)?
     let compile_ns = std.sys.Clock.now() - compile
     let feed: Map<str, u64> = Map.new()
-    for port in program.inputs {
+    for i in 0..program.inputs.len() {
+        let port = program.inputs[i]
         let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
         if port.name == "ids" {
             let r = std.bytes.Reader.new(data)
@@ -41,7 +42,7 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
                 if id < 0 || id >= c.experts.to_i32() { fail PjrtError.InvalidFeed }
             }
         }
-        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, -1, port.dtype)?)
+        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
     }
     let first = std.sys.Clock.now()
     let results = p.execute(program, feed)?
@@ -56,7 +57,7 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
     }
     let stats = ExpertStats {
         trace_ns: compile - trace, compile_ns, first_ns, samples_ns,
-        peak_bytes: if gpu { p.peak_bytes(1)? } else { [] }
+        peak_bytes: if gpu { p.peak_bytes(c.expert_parallel)? } else { [] }
     }
     std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
     for port in program.outputs {

@@ -112,13 +112,14 @@ pub fn link_artifact(a: Artifact, kernels: Vec<Kernel>) -> Result<Artifact, str>
             }
             .Ffi(_, target, options) => {
                 if !valid_symbol(target) { return .Err("invalid FFI target for @$name") }
-                if name != "embedding_vjp" || a.mesh.is_empty() || (a.mesh.len() == 1 && a.mesh[0].size == 1) {
+                if (name != "embedding_vjp" && !expert_kernel(name)) || a.mesh.is_empty() || (a.mesh.len() == 1 && a.mesh[0].size == 1) {
                     ffi_wrapper(k, target, options)?
                 } else {
                     if !options.layouts.is_empty() || !options.attributes.is_empty() || options.alias is .Some(_) {
-                        return .Err("multi-device embedding FFI requires default options")
+                        return .Err("multi-device FFI requires default options")
                     }
-                    mesh_embedding(k, target, a.mesh)?
+                    if expert_kernel(name) { mesh_expert(k, target, a.mesh)? }
+                    else { mesh_embedding(k, target, a.mesh)? }
                 }
             }
         }

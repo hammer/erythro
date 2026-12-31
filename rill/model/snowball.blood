@@ -66,12 +66,16 @@ pub fn grouped_swiglu(rows: Tensor, sorted_ids: Tensor, gate: Tensor, up: Tensor
 /// The gate and up projections have identical signatures and share a symbol.
 pub fn linked_swiglu(rows: Tensor, ids: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
     assert gate.shape() == up.shape() && gate.shape()[0] == down.shape()[0]
-    assert gate.shape()[2] == rows.shape()[1] && down.shape()[1] == rows.shape()[1]
-    assert gate.shape()[1] == down.shape()[2] && ids.shape() == [rows.shape()[0]]
+    let width = rows.shape()[rows.last()]
+    assert gate.shape()[2] == width && down.shape()[1] == width
+    let dims = ids.shape()
+    dims.push(width)
+    assert gate.shape()[1] == down.shape()[2] && rows.shape() == dims
     assert ids.dtype() == .I32 && rows.dtype() == gate.dtype() && rows.dtype() == up.dtype() && rows.dtype() == down.dtype()
     let expand = LinkedCall { target: "expert_expand", backward: "expert_expand_vjp" }
     let project = LinkedCall { target: "expert_contract", backward: "expert_contract_vjp" }
-    let inner: Vec<u64> = [rows.shape()[0], gate.shape()[1]]
+    let inner = ids.shape()
+    inner.push(gate.shape()[1])
     let a = expand.apply([rows, gate, ids], inner, rows.dtype())
     let b = expand.apply([rows, up, ids], inner, rows.dtype())
     project.apply([a.silu().mul(b), down, ids], rows.shape(), rows.dtype())
@@ -88,7 +92,7 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     let tokens = order.div(order.fill(k.to_f32()))
     let rows = x.rows_accumulating(tokens, .F32)
     let values = if owners > 1 {
-        owner_swiglu(rows, sorted, gate, up, down, owners)
+        owner_swiglu(rows, sorted, gate, up, down, owners, linked)
     } else if linked {
         linked_swiglu(rows, sorted, gate, up, down)
     } else {
@@ -124,6 +128,7 @@ pub struct ExpertProbe {
     bf16: bool = false
     gather: bool = false
     linked: bool = false
+    expert_parallel: u64 = 1
 }
 
 /// Compare the same inputs, outputs and all differentiable arguments on
@@ -140,7 +145,7 @@ pub fn ExpertProbe.program(c: ExpertProbe) -> Program needs { Trace } {
     let y = if c.gather {
         gathered_swiglu(x, ids, scale, gate, up, down)
     } else {
-        tiled_swiglu(x, ids, scale, gate, up, down, c.linked, 1)
+        tiled_swiglu(x, ids, scale, gate, up, down, c.linked, c.expert_parallel)
     }
     let g = vjp(y, cot, [x, scale, gate, up, down])
     freeze([y.cast(.F32).named("y"), g[0].cast(.F32).named("dx"), g[1].named("ds"),

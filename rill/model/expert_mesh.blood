@@ -28,7 +28,7 @@ pub fn expert_mesh(p: Program, owners: u64) -> Mesh {
 // interval [0, experts / owners). The grouped loop skips both remote tails.
 // Summing disjoint partial results restores all rows. The transpose of
 // this exchange sums input gradients and leaves the bank gradients local.
-priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, down: Tensor, owners: u64) -> Tensor needs { Trace } {
+priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, down: Tensor, owners: u64, linked: bool) -> Tensor needs { Trace } {
     let n = rows.shape()[0]
     let width = rows.shape()[1]
     let groups = gate.shape()[0]
@@ -37,10 +37,39 @@ priv fn owner_swiglu(rows: Tensor, sorted: Tensor, gate: Tensor, up: Tensor, dow
     let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
     let tokens = if n % owners == 0 { rows.constrain(["expert", ""]) } else { rows }
     let all = tokens.expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
-    let mark = checkpoint()
-    let hidden = grouped_dot(all, gate, ids).silu().mul(grouped_dot(all, up, ids))
-    let partial = mark.finish(grouped_dot(hidden, down, ids), [])
+    let partial = if linked {
+        linked_swiglu(all, ids, gate, up, down)
+    } else {
+        let mark = checkpoint()
+        let hidden = grouped_dot(all, gate, ids).silu().mul(grouped_dot(all, up, ids))
+        mark.finish(grouped_dot(hidden, down, ids), [])
+    }
     let gathered = partial.sum(0)
     if n % owners == 0 { return gathered.constrain(["expert", ""]) }
     gathered
+}
+
+/// Shard every row-bearing argument in the standalone test when the batch
+/// divides evenly. Expert banks and bank gradients always split over experts.
+pub fn ExpertProbe.compile(c: ExpertProbe) -> Artifact needs { Trace } {
+    let p = c.program()
+    if c.expert_parallel == 1 { return p.lower() }
+    assert c.expert_parallel == 2 && c.experts % 2 == 0 && !c.gather
+    let mesh = expert_mesh(p, c.expert_parallel)
+    let (args, results) = p.ports()
+    for arg in args {
+        if arg.shape.len() == 3 || c.tokens % c.expert_parallel == 0 {
+            let layout = Vec.filled<str>(arg.shape.len(), "")
+            layout[0] = "expert"
+            mesh.inputs.insert(arg.name.clone(), layout)
+        }
+    }
+    for result in results {
+        if result.shape.len() == 3 || c.tokens % c.expert_parallel == 0 {
+            let layout = Vec.filled<str>(result.shape.len(), "")
+            layout[0] = "expert"
+            mesh.outputs.insert(result.name.clone(), layout)
+        }
+    }
+    p.partition(mesh)
 }
