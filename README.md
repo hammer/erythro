@@ -36,13 +36,14 @@ Rill handles the experimental controls. It initializes parameters, shares exampl
 | Goal | Guide |
 | --- | --- |
 | Train on local data | [Rill](rill/README.md) · [Dense versus sparse](MOE.md) |
+| Split a model across GPUs | [DeepSeek-V2-Lite](rill/DEEPSEEK.md) · [Pipeline stages and expert ownership](rill/PIPELINE.md) |
 | Change a layer or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit](VALIDATION.md) |
 | Write a tensor program | [Arrays and gradients](ARRAYS.md) · [Run a graph](PJRT.md#use-pjrt-in-a-blood-workload) |
-| Replace a training kernel | [StableHLO and typed handlers](examples/kernels/README.md) · [Custom calls](FFI.md) |
+| Replace a training kernel | [StableHLO and typed handlers](examples/kernels/README.md) · [Custom calls](FFI.md) · [H100 measurements](https://github.com/hammer/erythro/issues/16#issuecomment-8258507978) |
 | Run on GPUs | [Install a plugin](PLUGINS.md) · [Local data parallelism](rill/README.md#local-data-parallelism) · [cuDNN attention](rill/README.md#measure-gpu-performance) |
-| Measure iteration cost | [Reuse compiled programs](PJRT.md#reuse-compiled-programs) · [Agent benchmarks](benchmarks/ate/README.md) |
+| Measure iteration cost | [Reuse compiled programs](PJRT.md#reuse-compiled-programs) · [Compare coding agents](benchmarks/ate/SUITE.md) |
 
-The project is experimental. [One-, two- and eight-H100 tests](https://github.com/hammer/erythro/issues/15#issuecomment-8244574473) cover small data-parallel jobs on one host. Each device holds all model and optimizer state. These measurements do not predict large-model scaling.
+Rill has two ways to use eight GPUs on one host. The [data-parallel example](https://github.com/hammer/erythro/issues/15#issuecomment-8244574473) gives every GPU a copy of the model and optimizer. For [DeepSeek-V2-Lite](https://github.com/hammer/erythro/issues/17#issuecomment-8258654162), each pair of GPUs trains a different group of layers and splits that group’s experts. This let Rill update the released 15.7-billion-parameter model on eight H100s. Try the [CPU comparison](rill/PIPELINE.md) first to check that your change survives a stage boundary and a restart.
 
 ## Origins and independent comparisons
 
