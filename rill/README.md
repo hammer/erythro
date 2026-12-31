@@ -158,6 +158,24 @@ Exit codes are 0 for agreement, 1 for a difference and 2 for a failed check or i
 
 Use one seed, one CPU microbatch, built-in kernels and unrolled layers. Omit output paths and runtime instrumentation. Each probe observes one update regardless of trial duration, with a limit of two million graph output elements. Instrumentation may change compilation and fusion. Confirm the intended configuration separately with ordinary training.
 
+### Compare two builds across four updates
+
+For edits intended to preserve the model, keep the trusted executable at a separate path. With NumPy and CPU PJRT installed, run the full comparison from the workspace root.
+
+```sh
+python rill/check_regression.py .pjrt --baseline /path/to/clean/rill/run --candidate rill/run
+```
+
+The [driver](check_regression.py) runs tiny DeepSeek with FP32 and BF16 activations at lengths 8 and 7. Each build takes the same three paths for each case.
+
+- `sample` records the first update and checks the observations described above.
+- `train` runs four layers for four optimizer updates on one CPU device.
+- `pipeline` partitions the same training job across four stages with two expert owners each. The even and odd token counts exercise different communication paths.
+
+Both training paths compare per-step losses and gradient norms, final held-out loss and every named checkpoint slot with the corresponding path in the trusted build. Comparing each path to its own reference catches changes common to both. Use [pipeline validation](PIPELINE.md) separately for agreement between paths and restart checks.
+
+Each JSON line identifies a case and the first exact and out-of-tolerance differences. For floating-point values the default criterion is `math.isclose` with absolute tolerance `2e-6` and relative tolerance `2e-5`. Add `--require-exact` to fail on any numerical change. Rerun with `--seed 31` for a different initialization and token stream. Exit statuses are 0 for a pass, 1 for a difference under the selected criterion and 2 for a failed check. The CPU checks use synthetic inputs and built-in kernels. Validate accelerator kernels on the intended devices.
+
 ## Follow an update
 
 Start with the change you want to make. The modules below are in execution order. To inspect a definition with Blood, try `blood show Training.compile` from the workspace root. Add `--callers` to find its users.

@@ -12,7 +12,7 @@ import numpy as np
 from bench_linker import ROOT, RUN, slots
 
 
-def attempt(args, stages, owners, recipe, *, reject=False, profile_step=0):
+def attempt(args, stages, owners, recipe, *, reject=False, profile_step=0, binary=RUN):
     cmd = "pipeline" if stages else "train"
     config = (
         dict(stages=stages, owners=owners, recipe=recipe, window=3)
@@ -27,7 +27,7 @@ def attempt(args, stages, owners, recipe, *, reject=False, profile_step=0):
     devices = max(stages * owners, 1)
     if args.cuda:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(devices)))
-    invocation = [RUN, cmd, args.pjrt_dir, json.dumps(config)]
+    invocation = [binary, cmd, args.pjrt_dir, json.dumps(config)]
     if recipe["training"].get("linked_experts"):
         invocation.append("--allow-ffi")
     result = subprocess.run(invocation, capture_output=True, env=env, text=True)
