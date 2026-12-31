@@ -1,6 +1,6 @@
 namespace erythro
 
-/// Per-program layout. The dense decoder partitions batches over one named
+/// Per-program layout. The decoder partitions batches over one named
 /// axis, with optional storage sharding of the large projection matrices.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -33,6 +33,14 @@ priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
         return [c.batch_axis.clone(), ""]
     }
     if name is "hidden" | "dx" { return [c.batch_axis.clone(), "", ""] }
+    if name.contains(".mlp.experts.") {
+        let dims: Vec<str> = Vec.filled(rank, "")
+        if c.fsdp {
+            let width_axis = if name.ends_with(".down_proj.weight") { rank - 2 } else { rank - 1 }
+            dims[width_axis] = c.batch_axis.clone()
+        }
+        return dims
+    }
     if rank == 4 { return [c.batch_axis.clone(), "", "", ""] }
     if rank == 0 { return [] }
     if rank == 1 { return [""] }

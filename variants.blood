@@ -1,9 +1,13 @@
 namespace erythro
 
-/// Architecture edits on Grug's dense attention stack.
-@derive(Copy, Eq, std.Json)
+/// Decoder edits. Zero experts selects the dense feed-forward block.
+@derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Variants {
+    moe_experts: u64 = 0
+    moe_top_k: u64 = 0
+    moe_shared_hidden: u64 = 0
+    moe_dense_layers: u64 = 0
     layer_scale: bool = false
     attn_xsa: bool = false
     attn_output_gate: bool = false

@@ -58,11 +58,17 @@ priv fn balance(c: Router, margins: Tensor) -> Vec<Output> needs { Trace } {
     [beta.neg().named("bias"), lo.named("min"), hi.named("max")]
 }
 
+priv fn assignment_counts(ids: Tensor, experts: u64) -> Tensor needs { Trace } {
+    let shape = ids.shape()
+    shape.push(1)
+    let ones = scalar(1.0).cast(.I32).expand(shape, [])
+    bind(.Scatter(ones, ids), [experts, 1], .I32).reshape([experts])
+}
+
 /// Count assignments before capacity clipping. Grug weights their token
 /// fractions by the mean probability of each expert on the unbiased logits.
 priv fn load_metrics(mut out: Vec<Output>, c: Router, logits: Tensor, ids: Tensor) needs { Trace } {
-    let ones = scalar(1.0).cast(.I32).expand([c.tokens, c.k, 1], [])
-    let counts = bind(.Scatter(ones, ids), [c.experts, 1], .I32).reshape([c.experts])
+    let counts = assignment_counts(ids, c.experts)
     let histogram = counts.cast(.F32)
     let fraction = histogram.div(histogram.total().expand([c.experts], [])).scale(c.k.to_f32())
     let probs = logits.softmax().sum(0).div(histogram.fill(c.tokens.to_f32()))

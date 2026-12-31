@@ -21,6 +21,9 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
     if c.microbatches > 2147483647 { return .Some("microbatches must fit an i32 loop counter") }
     if c.scan_layers && c.model.layers > 2147483647 { return .Some("model.layers must fit an i32 scan counter") }
     if c.scan_layers && c.remat_layers { return .Some("choose one of scan_layers and remat_layers") }
+    if c.scan_layers && c.model.variants.moe_dense_layers > 0 {
+        return .Some("model.variants.moe_dense_layers needs a mixed layer stack. Disable scan_layers")
+    }
     if c.scan_layers && c.model.variants.sliding_window > 0 {
         return .Some("model.variants.sliding_window requires unrolled layers. Disable scan_layers")
     }
@@ -44,6 +47,23 @@ priv fn Llama.validation_error(m: Llama) -> Option<str> {
         return .Some("model.kv_heads must be a positive divisor of model.heads (${m.heads})")
     }
     let v = m.variants
+    if v.moe_experts == 0 {
+        if v.moe_top_k != 0 || v.moe_shared_hidden != 0 || v.moe_dense_layers != 0 {
+            return .Some("model.variants.moe_top_k, moe_shared_hidden and moe_dense_layers require moe_experts")
+        }
+    } else {
+        if v.moe_dense_layers >= m.layers {
+            return .Some("model.variants.moe_dense_layers must leave at least one routed layer")
+        }
+        // IDs are compared in f32 when selecting the lowest index on ties.
+        if v.moe_experts > 16777216 { return .Some("model.variants.moe_experts exceeds the exact router ID range") }
+        if v.moe_top_k == 0 || v.moe_top_k > v.moe_experts {
+            return .Some("model.variants.moe_top_k must be in 1..=moe_experts (${v.moe_experts})")
+        }
+        if m.batch > 2147483647 / m.length {
+            return .Some("model.batch * model.length must fit an i32 MoE assignment count")
+        }
+    }
     if v.sliding_window == 0 && (v.local_kv_heads != 0 || v.global_every != 1) {
         return .Some("model.variants.local_kv_heads and global_every require sliding_window")
     }

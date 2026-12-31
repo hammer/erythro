@@ -1,6 +1,6 @@
 namespace erythro
 
-/// Static configuration for the dense, untied, bias-free decoder.
+/// Static configuration for an untied, bias-free decoder.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Llama {
@@ -42,6 +42,7 @@ priv struct Parameters {
     values: Vec<Tensor>
     depth: u64 = 0
     rows: Vec<Tensor> = []
+    routes: Vec<Tensor> = []
     history: Option<ResidualHistory> = .None
 }
 
@@ -123,13 +124,42 @@ priv fn scale_branch(mut bank: Parameters, path: str, delta: Tensor) -> Tensor n
     delta.mul(gain.shift(1.0).expand(delta.shape(), [2]))
 }
 
+priv fn dense_swiglu(mut bank: Parameters, path: str, h: Tensor, hidden: u64) -> Tensor needs { Trace } {
+    let width = h.shape()[h.last()]
+    let gate = bank.weight("$path.gate_proj", [hidden, width])
+    let up = bank.weight("$path.up_proj", [hidden, width])
+    let down = bank.weight("$path.down_proj", [width, hidden])
+    linear(linear(h, gate).silu().mul(linear(h, up)), down)
+}
+
+priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: Tensor) -> Tensor needs { Trace } {
+    let n = c.variants.moe_experts
+    if n == 0 || index < c.variants.moe_dense_layers {
+        return dense_swiglu(mut bank, path, h, c.hidden)
+    }
+    let k = c.variants.moe_top_k
+    let router = bank.weight("$path.router", [n, c.width])
+    let gate = bank.weight("$path.experts.gate_proj", [n, c.hidden, c.width])
+    let up = bank.weight("$path.experts.up_proj", [n, c.hidden, c.width])
+    let down = bank.weight("$path.experts.down_proj", [n, c.width, c.hidden])
+    let x = h.reshape([c.batch * c.length, c.width])
+    let logits = linear(x, router).cast(.F32)
+    let (ids, _, weights) = select_routes(logits, scalar(0.0).expand([n], []), k)
+    bank.routes.push(ids)
+    // Normalizing a single sigmoid to one would remove its learning signal.
+    let scale = if k == 1 { weights } else { normalized_gates(weights, 1.0) }
+    let routed = sparse_swiglu(x, ids, scale, gate, up, down).reshape(h.shape())
+    if c.variants.moe_shared_hidden == 0 { return routed }
+    routed.add(dense_swiglu(mut bank, "$path.shared", h, c.variants.moe_shared_hidden))
+}
+
 priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor, segments: Tensor) -> Tensor needs { Trace } {
     let path = if bank.depth > 0 { "model.layers" } else { "model.layers.$index" }
     let dim = c.width / c.heads
     let kv_width = dim * c.kv_heads
     let norm = bank.weight("$path.input_layernorm", [c.width])
     let z = bank.norm(x, norm)
-    let edits = c.variants
+    let edits = c.variants.clone()
     let local = local_layer(edits, index, c.layers)
     if local { edits.rope_global_layers = true }
     if edits.sublayer_gated_norm { z = gated_norm(mut bank, "$path.attn_gated_norm", z) }
@@ -191,10 +221,7 @@ priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Te
     let mid = bank.weight("$path.post_attention_layernorm", [c.width])
     let h = bank.norm(residual, mid)
     if edits.sublayer_gated_norm { h = gated_norm(mut bank, "$path.mlp_gated_norm", h) }
-    let gate = bank.weight("$path.mlp.gate_proj", [c.hidden, c.width])
-    let up = bank.weight("$path.mlp.up_proj", [c.hidden, c.width])
-    let down = bank.weight("$path.mlp.down_proj", [c.width, c.hidden])
-    let mlp = linear(linear(h, gate).silu().mul(linear(h, up)), down)
+    let mlp = feed_forward(c, mut bank, index, "$path.mlp", h)
     if edits.sconv_mlp {
         let taps = bank.weight("$path.sconv_mlp", [edits.sconv_kernel, c.width])
         mlp = mlp.short_conv(taps, segments)
@@ -304,7 +331,17 @@ pub fn Training.score(c: Training) -> Artifact needs { Trace } {
     let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
         linked: false, linked_loss: false, linked_embedding: false, audit: false }
     let forward = forward_pass(c.model, compute, .Vanilla(v), 0.0)
-    let p = freeze([forward.loss.named("loss")])
+    let outputs: Vec<Output> = [forward.loss.named("loss")]
+    if c.audit {
+        for i in 0..forward.bank.routes.len() {
+            let path = "model.layers.${i + c.model.variants.moe_dense_layers}.mlp"
+            let ids = forward.bank.routes[i]
+            let shape: Vec<u64> = [c.model.batch, c.model.length, c.model.variants.moe_top_k]
+            outputs.push(ids.reshape(shape).named("$path.routes"))
+            outputs.push(assignment_counts(ids, c.model.variants.moe_experts).named("$path.counts"))
+        }
+    }
+    let p = freeze(outputs)
     p.precision = c.precision.clone()
     p.lower()
 }

@@ -1,7 +1,7 @@
 namespace erythro
 
 /// Stable top K with the best remaining score for finite logits. Ties favor the lowest id.
-priv fn routing(x: Tensor, bias: Tensor, k: u64, renorm: f32) -> (Tensor, Tensor, Tensor) needs { Trace } {
+priv fn select_routes(x: Tensor, bias: Tensor, k: u64) -> (Tensor, Tensor, Tensor) needs { Trace } {
     let ranks = x.add(bias.expand(x.shape(), [1])).stop()
     let ids = iota(x.shape(), 1).cast(.F32)
     let slot = iota([x.shape()[0], k], 1)
@@ -20,15 +20,37 @@ priv fn routing(x: Tensor, bias: Tensor, k: u64, renorm: f32) -> (Tensor, Tensor
         // dimensions for this gather adds two all-gathers on a sharded batch.
         scores = target.choose(x.pick(picked).along(slot, 1), scores)
     }
-    let weights = scores.sigmoid()
+    (out, ranks.max(1), scores.sigmoid())
+}
+
+priv fn normalized_gates(weights: Tensor, renorm: f32) -> Tensor needs { Trace } {
     let denom = weights.sum(1).shift(1.0e-9).along(weights, 1)
-    (out, ranks.max(1), weights.mul(weights.fill(renorm).div(denom)))
+    weights.mul(weights.fill(renorm).div(denom))
+}
+
+priv fn routing(x: Tensor, bias: Tensor, k: u64, renorm: f32) -> (Tensor, Tensor, Tensor) needs { Trace } {
+    let (out, threshold, weights) = select_routes(x, bias, k)
+    (out, threshold, normalized_gates(weights, renorm))
 }
 
 priv fn expert_weights(w: Tensor, selected: Tensor) -> Tensor needs { Trace } {
     let shape = w.shape()
     let count = volume(selected.shape())
-    w.reshape([shape[0], shape[1] * shape[2]]).rows(selected).reshape([count, shape[1], shape[2]])
+    let table = w.reshape([shape[0], shape[1] * shape[2]])
+    table.rows_accumulating(selected, .F32).reshape([count, shape[1], shape[2]])
+}
+
+/// Apply one output-first SwiGLU bank to each token's selected experts.
+/// Repeated expert indices scatter-add gradients into the same master weight.
+priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor needs { Trace } {
+    let n = x.shape()[0]
+    let width = x.shape()[1]
+    let k = selected.shape()[1]
+    let rows = x.expand([n, k, width], [0, 2]).reshape([n * k, 1, width])
+    let gates = rows.dot(expert_weights(gate, selected).t()).silu()
+    let hidden = gates.mul(rows.dot(expert_weights(up, selected).t()))
+    let values = hidden.dot(expert_weights(down, selected).t()).reshape([n, k, width])
+    values.cast(.F32).mul(scale.expand(values.shape(), [0, 1])).sum(1).cast(x.dtype())
 }
 
 /// Gather only routed weights. This tests the mathematics of a small expert bank.
@@ -42,10 +64,7 @@ pub fn snowball() -> Program needs { Trace } {
     let down = input("down", [4, 6, 8], .F32)
     let logits = x.dot(router)
     let (selected, _, scale) = routing(logits, bias, 2, 2.5)
-    let rows = x.expand([5, 2, 8], [0, 2]).reshape([10, 1, 8])
-    let hidden = rows.dot(expert_weights(gate, selected)).silu().mul(rows.dot(expert_weights(up, selected)))
-    let values = hidden.dot(expert_weights(down, selected)).reshape([5, 2, 8])
-    let y = values.mul(scale.expand(values.shape(), [0, 1])).sum(1)
+    let y = sparse_swiglu(x, selected, scale, gate.t(), up.t(), down.t())
     let cot = input("cot", y.shape(), .F32)
     let grads = vjp(y, cot, [x, router, gate, up, down])
     freeze([
