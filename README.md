@@ -35,7 +35,7 @@ Try changing `candidate.balance` in `benchmarks/balance/code.json` from `0.01` t
 
 The project grew out of [Marin’s experiments with Levanter](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired Erythro, which was written from scratch. [PithTrain](https://arxiv.org/abs/2605.31463) inspired Rill’s focus on measuring the effort a coding agent spends understanding and changing a trainer.
 
-Rill runs on CPU or [one NVIDIA GPU](rill/README.md#one-nvidia-gpu). Erythro’s separate [multi-GPU experiments](BELAY.md) use JAX and kernels from Grug, Marin’s reference trainer. For Marin research, use small runs to narrow the choices and confirm promising designs in Grug. [The two trainers sometimes rank the same designs differently](SEARCH.md#how-stable-are-the-rankings).
+Rill runs on CPU or [one NVIDIA GPU](rill/README.md#one-nvidia-gpu). Its [data-parallel training path](rill/README.md#local-data-parallelism) has been tested on logical CPU devices. Multi-GPU validation is pending. Erythro’s separate [multi-GPU experiments](BELAY.md) use JAX and kernels from Grug, Marin’s reference trainer. For Marin research, use small runs to narrow the choices and confirm promising designs in Grug. [The two trainers sometimes rank the same designs differently](SEARCH.md#how-stable-are-the-rankings).
 
 ## Explore the project
 

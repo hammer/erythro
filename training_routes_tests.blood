@@ -12,7 +12,15 @@ test "route traces require real unrolled assignments for the complete training b
     expect_error(c, "remat_layers")
     c.remat_layers = false
     c.axes.push(Axis { name: "data", size: 2 })
-    expect_error(c, "axes")
+    let mesh = provide { Trace.Local } { c.compile() }
+    for out in mesh.outputs {
+        if out.name.ends_with(".routes") || out.name.ends_with(".gates") {
+            assert out.axes == ["data", "", ""]
+        }
+    }
+    c.fsdp = true
+    expect_error(c, "fsdp")
+    c.fsdp = false
     c.axes = []
     c.microbatches = 2
     expect_error(c, "microbatches")

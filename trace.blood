@@ -9,7 +9,7 @@ pub struct Tensor { priv id: u64 }
 @derive(Copy)
 pub enum Unary { Neg, Exp, Log, Sqrt, Rsqrt, Sin, Cos, Stop, Convert }
 
-@derive(Copy)
+@derive(Copy, Show)
 pub enum Binary { Add, Sub, Mul, Div, Pow, Eq, Lt, Le, And }
 
 @derive(std.EnumTag, TagNames)

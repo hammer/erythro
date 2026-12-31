@@ -1,10 +1,10 @@
 # Run Erythro from Blood through PJRT
 
-A Blood executable can trace a decoder, initialize its parameters, train it and score a held-out batch on one CPU device. It loads the [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through a [C++ adapter](pjrt_blood.cc). The plugin supplies XLA. The native runner needs no Python, NumPy, JAX, Marin or Grug.
+A Blood executable can trace a decoder, initialize its parameters, train it and score a held-out batch on a single host. The native CPU runner and [Rill](rill/README.md#local-data-parallelism) can split training batches across a local device mesh. It loads the [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through a [C++ adapter](pjrt_blood.cc). The plugin supplies XLA. The native runner needs no Python, NumPy, JAX, Marin or Grug.
 
 ## Build and run on Linux x86-64
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, g++, Bash, curl, GNU tar and coreutils. From the repository root run
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, g++, Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
 
 ```sh
 blood check && blood test && blood build --release
@@ -13,7 +13,9 @@ blood check && blood test && blood build --release
 ./erythro native .pjrt '{"compute":"fp32"}' '{"steps":8,"seeds":[31,17,37]}'
 ```
 
-[The installer](pjrt_artifacts.sh) verifies the SHA-256 digests of the OpenXLA header and [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before compiling or extracting anything. It rechecks cached inputs on subsequent builds. Rebuild the adapter when its sources change. Use a trusted directory because both shared libraries execute in the calling process. Graph-only commands and ordinary Blood tests work without the plugin.
+[The installer](pjrt_artifacts.sh) verifies the SHA-256 digests of the OpenXLA header and [GoMLX CPU archive v0.117.2](https://github.com/gomlx/pjrt-cpu-binaries/releases/tag/v0.117.2) before compiling or extracting anything. It checks the installation directory first. Missing files come from `${XDG_CACHE_HOME:-$HOME/.cache}/erythro/pjrt/<sha256>/` or a verified download. The CUDA installer shares the same cache. Concurrent installs lock each download and publish files by atomic rename. On a checksum error, remove only the file named in the error and retry. To exercise the offline and concurrent installation checks with the downloaded artifacts, run `./check_pjrt_cache.sh .pjrt`.
+
+Rebuild the Blood executables and C++ adapter together when upgrading. The mesh interface uses `ep2_*` symbols. Rebuild the optional Python extension too. Use a trusted directory because both shared libraries execute in the calling process. Graph-only commands and ordinary Blood tests work without the plugin.
 
 `native-check` executes the [Blood numerical checks](native.blood). They cover first and second derivatives, top-1 and top-2 routing, ties, expert counts, FP32 accumulation of a repeated-index BF16 embedding gradient, and rejection of stale or mismatched buffers.
 
@@ -51,6 +53,12 @@ assert p.read_f32(loss, [])? == [9.0]
 
 Blood checks names, shapes and dtypes at dispatch. Host transfers support contiguous FP32 and signed int32 slices. BF16 computation stays inside the graph. The [shared runtime](pjrt_core.h) owns PJRT objects and waits on completion events. Keep a client on its opening thread. After a donated update take the **returned** state and call `p.keep(state)?` to release every other buffer in that client. Closing the client releases remaining buffers and programs. A scanned stack is unstacked on the host at scoring time.
 
+### Compile and run on several devices
+
+Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](pjrt_options.h) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](test_pjrt_options.py) decodes them with jaxlib.
+
+For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](native_trial.blood) handles this for a [data-parallel recipe](rill/examples/mesh.json).
+
 ## Cross-check through jaxlib
 
 [The comparison](check_native.py) independently reproduces Blood's random streams and runs the same Blood graphs through the jaxlib host. With the [core environment](VALIDATION.md#install-the-jax-cpu-environment) active, run
@@ -76,7 +84,7 @@ python check_direct.py --pjrt-plugin "$plugin"
 
 The [Python build](build_pjrt.py) shares the verified header and plugin with the Blood build. Keep the printed plugin path for later runs. For an offline binding build with the pinned header already present, omit `--cpu` and supply a compatible plugin path at runtime.
 
-[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It checks host data types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every returned array against jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment) with the same Python ABI.
+[check_direct.py](check_direct.py) runs three donated updates per recipe, including a layer scan with microbatching and a BF16 expert model. It also runs an eight-partition MoE, checks a split recurrence and its derivatives, and tests types, shapes, routing, scoring, compiler errors and the absence of Marin and JAX imports. To compare every training and scoring output against single-device jaxlib, run the same check in the [core environment](VALIDATION.md#install-the-jax-cpu-environment) with the same Python ABI.
 
 ```sh
 JAX_PLATFORMS=cpu .venv/bin/python check_direct.py --pjrt-plugin "$plugin" --compare-jax
@@ -97,7 +105,7 @@ The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on th
 
 ## Runtime boundaries
 
-- The Erythro native CLI uses the CPU plugin. [Rill also supports a CUDA client](rill/README.md#one-nvidia-gpu) on a single visible device. Both use fixed query scaling, built-in kernels and unpartitioned graphs.
+- The Erythro native CLI uses the CPU plugin. [Rill also supports a CUDA client](rill/README.md#one-nvidia-gpu). Both trainers use fixed query scaling, built-in kernels and replicated training state. Multi-device training has been tested on logical CPU devices. Multi-GPU validation is pending.
 - For Python trials, read results with `np.asarray(value)`. The same donation and lifetime rules apply.
 - The direct runner uses built-in Blood kernels. The optional [reference kernels](reference_kernels.py), [distributed expert block](EXPERTS.md) and existing [fused Belay comparison](BELAY.md) still use JAX. Only the last of these requires Grug.
 - A different plugin can mean a different XLA build. Timing this path measures the installed runtimes end to end. It cannot isolate the cost of Python dispatch or predict the runtime of a production GPU job.

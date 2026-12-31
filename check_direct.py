@@ -67,6 +67,31 @@ def compare(left, right):
     return maximum
 
 
+def check_sharding(plugin):
+    """Gather non-leading splits and compare both activations and adjoints."""
+    plain, sharded = [
+        Executable(json.loads(emit(name)), plugin)
+        for name in ("recurrence", "mesh-recurrence")
+    ]
+    rng = np.random.default_rng(37)
+    feed = {
+        p.name: (
+            rng.integers(0, 2, size=p.shape).astype(bool)
+            if p.name == "enabled"
+            else rng.normal(0, 0.5, p.shape).astype(np.float32)
+        )
+        for p in plain.inputs
+    }
+    np.testing.assert_equal(sharded.program.partitions, 2)
+    error = compare(plain(feed), sharded(feed))
+    # A replicated argument has the same global shape but the wrong layout.
+    with np.testing.assert_raises_regex(ValueError, "wrong sharding"):
+        sharded.program.run([sharded.client.put(feed[p.name]) for p in sharded.inputs])
+    with np.testing.assert_raises_regex(ValueError, "partition axis"):
+        sharded.client.compile(json.loads(emit("diff"))["mlir"], 0, [0, -1], [], True)
+    return error
+
+
 def check_training(plugin, recipe, compare_jax):
     """Inspect all step outputs before allowing donation on the next update."""
     text = json.dumps(recipe)
@@ -78,7 +103,10 @@ def check_training(plugin, recipe, compare_jax):
     validation = batch(test)
     initial = score(parameters(state, scan) | validation)
     if compare_jax:
-        ref_step, ref_score = programs(cfg, text, "cpu", None)
+        # Keep the reference on one device to catch incorrect shard placement
+        # or missing cross-device reductions even when both hosts use XLA.
+        ref_cfg = cfg | dict(axes=[])
+        ref_step, ref_score = programs(ref_cfg, json.dumps(ref_cfg), "cpu", None)
         ref_state = initial_state(ref_step, 17, scan)
         error = compare(initial, ref_score(parameters(ref_state, scan) | validation))
     for tokens in train:
@@ -121,11 +149,14 @@ if __name__ == "__main__":
     parser.add_argument("--compare-jax", action="store_true")
     args = parser.parse_args()
     check_io(args.pjrt_plugin)
+    mesh_error = check_sharding(args.pjrt_plugin)
     base = dict(compute="fp32", donate=True, audit=True, optimizer=dict(clip=0, b1=0))
     routes = dict(moe_experts=4, moe_top_k=2, moe_shared_hidden=8)
     moe = dict(model=dict(hidden=8, variants=routes))
+    mesh = Path(__file__).parent / "rill/examples/mesh.json"
     recipes = {
         "dense": base,
+        "mesh": json.loads(mesh.read_text())["training"],
         "moe": base | moe,
         "scan": base | moe | dict(microbatches=2, scan_layers=True),
         "bf16": base | moe | dict(compute="bf16"),
@@ -134,6 +165,7 @@ if __name__ == "__main__":
         name: check_training(args.pjrt_plugin, recipe, args.compare_jax)
         for name, recipe in recipes.items()
     }
+    results["mesh_recurrence_max_abs"] = mesh_error
     forbidden = {"experiments.grug", "levanter", "marin"}
     if not args.compare_jax:
         forbidden.update(("jax", "jaxlib"))

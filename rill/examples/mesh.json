@@ -1,0 +1,17 @@
+{
+  "training": {
+    "axes": [{"name": "data", "size": 8}],
+    "microbatches": 2,
+    "compute": "fp32",
+    "precision": "HIGHEST",
+    "donate": true,
+    "audit": true,
+    "model": {
+      "batch": 16,
+      "hidden": 8,
+      "variants": {"moe_experts": 4, "moe_top_k": 2, "moe_shared_hidden": 8}
+    }
+  },
+  "trial": {"steps": 4, "seeds": [31], "data_seed": 7},
+  "validate_every": 2
+}

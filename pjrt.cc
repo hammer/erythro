@@ -1,4 +1,4 @@
-// NumPy adapters for the same single-device runtime used by Blood.
+// NumPy adapters for the same single-host runtime used by Blood.
 #include <map>
 
 #include <pybind11/numpy.h>
@@ -29,13 +29,13 @@ static std::vector<int64_t> shape(const py::array& array) {
   return std::vector<int64_t>(array.shape(), array.shape() + array.ndim());
 }
 
-static Buffer put_array(const Runtime& runtime, const py::array& array) {
+static Array put_array(const Runtime& runtime, const py::array& array, int64_t axis) {
   if (!(array.flags() & py::array::c_style))
     throw py::type_error("wrong host array layout");
-  return runtime.put(array.data(), element_type(array), shape(array));
+  return runtime.put(array.data(), element_type(array), shape(array), array.itemsize(), axis);
 }
 
-static void read_array(const Buffer& buffer, py::array dst) {
+static void read_array(const Array& buffer, py::array dst) {
   if (!(dst.flags() & py::array::c_style) || !dst.writeable())
     throw py::value_error("need a contiguous writable result array");
   buffer.read(dst.mutable_data(), dst.nbytes(), element_type(dst), shape(dst));
@@ -44,15 +44,16 @@ static void read_array(const Buffer& buffer, py::array dst) {
 PYBIND11_MODULE(_erythro_pjrt, m) {
   py::register_local_exception<PortTypeError>(m, "PortTypeError", PyExc_TypeError);
   py::class_<Runtime>(m, "Runtime")
-      .def(py::init<const std::string&>())
+      .def(py::init<const std::string&, size_t, bool>(), py::arg("path"),
+           py::arg("partitions") = 1, py::arg("logical_cpu") = false)
       .def_readonly("platform", &Runtime::platform)
       .def("compile", &Runtime::compile)
-      .def("put", &put_array);
-  py::class_<Buffer>(m, "Buffer")
+      .def("put", &put_array, py::arg("array"), py::arg("axis") = -1);
+  py::class_<Array>(m, "Buffer")
       .def("read", &read_array)
-      .def("validate", &Buffer::validate);
+      .def("validate", &Array::validate);
   py::class_<Program>(m, "Program")
-      .def_readonly("outputs", &Program::outputs)
+      .def_readonly("partitions", &Program::partitions)
       .def("run", &Program::run);
   m.attr("types") = py::dict(
       py::arg("f32") = int(PJRT_Buffer_Type_F32),

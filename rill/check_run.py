@@ -205,6 +205,91 @@ def check_pairs(work, train, directory, cuda):
     )
 
 
+def check_sharded(work, train):
+    """Keep the global stream fixed while sharding routes and donated state updates."""
+    training = dict(
+        compute="fp32",
+        precision="HIGHEST",
+        donate=True,
+        audit=True,
+        trace_routes=True,
+        balance=0.01,
+        model=dict(batch=4, hidden=8, variants=dict(moe_experts=4, moe_top_k=2)),
+    )
+    trial = dict(steps=3, seeds=[31], data_seed=7)
+    cfg = dict(training=training, trial=trial, validate_every=1, routes="single")
+    mesh = training | dict(axes=[dict(name="data", size=2)])
+    parallel = cfg | dict(training=mesh, routes="parallel", checkpoint="end-mesh")
+    control = train(cfg)["runs"][0]
+    report = train(parallel)
+    np.testing.assert_equal(report["plan"]["partitions"], 2)
+    run = report["runs"][0]
+    np.testing.assert_allclose(losses(run), losses(control), rtol=2e-5, atol=2e-6)
+    np.testing.assert_equal(run["expert_counts"], control["expert_counts"])
+    for step in range(1, trial["steps"] + 1):
+        name = f"step-{step:08d}.npz"
+        with (
+            np.load(work / "single" / name) as ref,
+            np.load(work / "parallel" / name) as actual,
+        ):
+            np.testing.assert_array_equal(actual["expert_ids"], ref["expert_ids"])
+            np.testing.assert_allclose(
+                actual["gate_weights"], ref["gate_weights"], rtol=2e-5, atol=2e-6
+            )
+    # Restart on the original topology and check every byte of optimizer state.
+    train(parallel | dict(routes="partial", checkpoint="begin-mesh", stop_after=1))
+    train(
+        parallel
+        | dict(routes="partial", resume="begin-mesh", checkpoint="restored-mesh")
+    )
+    if (work / "end-mesh").read_bytes() != (work / "restored-mesh").read_bytes():
+        raise AssertionError(
+            "partitioned restart changed parameters or optimizer state"
+        )
+    train(cfg | dict(resume="begin-mesh"), reject=True)
+
+
+def check_finite(work, directory):
+    # Top-k consumes every expert, so the selection code has intentional -Inf masks.
+    shape = dict(layers=1, width=8, heads=2, hidden=8)
+    moe = shape | dict(variants=dict(moe_experts=2, moe_top_k=2))
+    recipe = dict(
+        training=dict(compute="fp32", donate=True, model=moe), trial=dict(steps=2)
+    )
+    args = [RILL, "train", directory]
+    unchecked = invoke(work, *args, json.dumps(recipe))
+    checked = invoke(work, *args, json.dumps(recipe | dict(check_finite=True)))
+    np.testing.assert_allclose(
+        losses(checked["runs"][0]), losses(unchecked["runs"][0]), rtol=2e-5, atol=2e-6
+    )
+
+    # Finite inputs that overflow at different points, including an optimizer
+    # update after a finite loss. A failed step must never replace a checkpoint.
+    for config, expected in [
+        (dict(qk_mult=3.4e38), "nonfinite validation: forward"),
+        (
+            dict(compute="fp32", optimizer=dict(lr=3.2e38, warmup=0, decay=100.0)),
+            "nonfinite step 1: optimizer",
+        ),
+    ]:
+        bad = dict(
+            training=config | dict(model=shape),
+            check_finite=True,
+            checkpoint="unstable",
+        )
+        result = subprocess.run(
+            [*args, json.dumps(bad)], cwd=work, text=True, capture_output=True
+        )
+        if (
+            result.returncode <= 0
+            or f"{expected} %v" not in result.stderr
+            or "tensor<" not in result.stderr
+        ):
+            raise AssertionError(f"missing {expected} diagnostic: {result.stderr}")
+        if (work / "unstable").exists():
+            raise AssertionError("saved a nonfinite step")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pjrt-dir", type=Path, required=True)
@@ -220,6 +305,9 @@ if __name__ == "__main__":
                 work, RILL, command, directory, json.dumps(recipe), reject=reject
             )
 
+        if not args.cuda:
+            check_sharded(work, train)
+            check_finite(work, directory)
         check_pairs(work, train, directory, args.cuda)
         final = check_resume(work, train)
         compared = check_scan(work, train, directory, args.cuda)

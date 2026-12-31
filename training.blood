@@ -34,6 +34,7 @@ priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
         if c.microbatches > 1 { return ["", c.batch_axis.clone(), ""] }
         return [c.batch_axis.clone(), ""]
     }
+    if name.ends_with(".routes") || name.ends_with(".gates") { return [c.batch_axis.clone(), "", ""] }
     if name is "hidden" | "dx" { return [c.batch_axis.clone(), "", ""] }
     if name.contains(".mlp.experts.") {
         let dims: Vec<str> = Vec.filled(rank, "")
@@ -82,7 +83,7 @@ priv fn training_layout(c: Training, p: Program) -> Mesh {
     Mesh { axes: c.axes.clone(), inputs, outputs }
 }
 
-pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
+priv fn training_program(c: Training) -> Program needs { Trace } {
     assert c.validation_error() is .None
     let m = c.model.clone()
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
@@ -97,6 +98,11 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     let p = vanilla_step(m, compute, config, c.z_loss, c.optimizer, c.microbatches)
     p.donate = c.donate
     p.precision = c.precision.clone()
+    p
+}
+
+pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
+    let p = training_program(c)
     if c.axes.is_empty() { return p.lower() }
     p.partition(training_layout(c, p))
 }

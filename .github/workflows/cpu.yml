@@ -36,6 +36,8 @@ jobs:
           blood build rill.main --release -o rill/run
           ./rill/run plan rill/examples/trace.json
           ./build_native.sh "$RUNNER_TEMP/pjrt"
+          ./check_pjrt_cache.sh "$RUNNER_TEMP/pjrt"
+          env -i PATH=/nonexistent ./rill/run train "$RUNNER_TEMP/pjrt" rill/examples/mesh.json
           env -i PATH=/nonexistent ./rill/run train "$RUNNER_TEMP/pjrt" rill/examples/moe.json
           env -i PATH=/nonexistent ./erythro native-check "$RUNNER_TEMP/pjrt"
           env -i PATH=/nonexistent ./erythro native "$RUNNER_TEMP/pjrt" \

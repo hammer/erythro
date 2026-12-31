@@ -126,10 +126,17 @@ def programs(config, spec, backend, plugin):
             )
         from direct import Executable
 
-        def bind(name):
-            return Executable(json.loads(emit(name, spec)), plugin, backend=backend)
-
-        return bind("train"), bind("score")
+        if config["fsdp"]:
+            raise ValueError("the direct scorer requires replicated model state")
+        step = Executable(json.loads(emit("train", spec)), plugin, backend=backend)
+        # Compile the unsharded scorer on replica zero of the same PJRT client.
+        score = Executable(
+            json.loads(emit("score", spec)),
+            plugin,
+            backend=backend,
+            partitions=step.program.partitions,
+        )
+        return step, score
 
     from host import Runtime, jit, load_module
 
@@ -149,11 +156,10 @@ def experiment(recipe, steps, seeds, data_seed=0, files=(), backend="cpu", plugi
     start = perf_counter()
     spec = json.dumps(recipe, allow_nan=False)
     config = json.loads(emit("config", spec))
-    for name in ("runtime_scale", "axes"):
-        if config[name]:
-            raise ValueError(
-                f"standalone requires one device and fixed scaling, remove {name}"
-            )
+    if config["runtime_scale"]:
+        raise ValueError("standalone requires fixed scaling, remove runtime_scale")
+    if config["axes"] and not plugin:
+        raise ValueError("standalone mesh trials require --pjrt-plugin")
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("supply distinct initialization seeds")
     train, test = examples(config, steps, data_seed, files)

@@ -209,6 +209,10 @@ priv fn function(p: Program, signature_name: str, layout: Option<Mesh>) -> Artif
 }
 
 priv fn linked_function(p: Program, signature_name: str, layout: Option<Mesh>, call: Option<KernelCall>) -> Artifact {
+    function_body(p, signature_name, layout, call, [])
+}
+
+priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, call: Option<KernelCall>, probes: Vec<u64>) -> Artifact {
     let slices = ""
     let inputs: Vec<Port> = []
     let outputs: Vec<Port> = []
@@ -259,10 +263,16 @@ priv fn linked_function(p: Program, signature_name: str, layout: Option<Mesh>, c
         names.push("%v$i")
         returns.push("${types[i]}$attrs")
     }
+    if !probes.is_empty() {
+        outputs.push(Port { name: "first_nonfinite", shape: [], dtype: "i32" })
+        names.push("%status0")
+        returns.push("tensor<i32>")
+    }
     let signature = std.text.join(args, ", ")
     let results = std.text.join(returns, ", ")
     let bare: Vec<str> = []
     for out in p.outputs { bare.push(types[out.value.id].clone()) }
+    if !probes.is_empty() { bare.push("tensor<i32>") }
     let declarations = packed_declarations(p, types)
     let seen: Set<str> = Set.new()
     for i in 0..p.equations.len() {
@@ -299,6 +309,7 @@ priv fn linked_function(p: Program, signature_name: str, layout: Option<Mesh>, c
         start = first + kernel.results.len()
     }
     emit_range(mut mlir, p, types, start, p.equations.len())
+    if !probes.is_empty() { finite_status(mut mlir, p, types, probes) }
     mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")
     Artifact { inputs, outputs, mlir }
 }

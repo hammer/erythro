@@ -346,7 +346,7 @@ priv fn train(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Pa
 }
 
 /// Score an unrolled decoder with the same forward math and no training z-loss.
-pub fn Training.score(c: Training) -> Artifact needs { Trace } {
+priv fn score_program(c: Training) -> Program needs { Trace } {
     assert c.validation_error() is .None
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
     let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
@@ -364,7 +364,11 @@ pub fn Training.score(c: Training) -> Artifact needs { Trace } {
     }
     let p = freeze(outputs)
     p.precision = c.precision.clone()
-    p.lower()
+    p
+}
+
+pub fn Training.score(c: Training) -> Artifact needs { Trace } {
+    score_program(c).lower()
 }
 
 pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Trace } {

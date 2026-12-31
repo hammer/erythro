@@ -4,6 +4,22 @@ priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     if path.starts_with("{") { path.clone() } else { std.sys.Fs.read_text(path)? }
 }
 
+priv enum Job { Train(Recipe), Compare(Comparison), Probe(str) }
+
+priv fn Job.partitions(job: Job) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
+    match job {
+        .Train(recipe) => {
+            check_recipe(recipe)?
+            recipe.training.local_partitions()
+        }
+        .Compare(c) => {
+            check_comparison(c)?
+            c.baseline.local_partitions()
+        }
+        .Probe(_) => 1
+    }
+}
+
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, StorageError } {
     let command = std.sys.Env.arg(0) ?? ""
     if (command is "plan" | "resolve") && std.sys.Env.arg(2) is .None {
@@ -13,7 +29,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
             std.sys.Stdio.write_out(std.json.encode(r))?
             return
         }
-        let graph = provide { erythro.Trace.Local } { r.training.compile() }
+        let (graph, _) = provide { erythro.Trace.Local } { update_graph(r) }
         std.sys.Stdio.write_out(std.json.encode(inspect(r.training, r.trial.steps, graph)))?
         return
     }
@@ -26,20 +42,22 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"
+    let job: Job = if probe {
+        .Probe(path.clone())
+    } else if paired {
+        .Compare(std.json.decode<Comparison>(read_input(path)?)?)
+    } else {
+        .Train(std.json.decode<Recipe>(read_input(path)?)?)
+    }
+    let partitions = job.partitions()?
     provide { std.mem.Arena, std.Unsafe, erythro.PjrtLib, std.sys.Clock.Live } {
-        let p = if gpu { erythro.open_cuda_pjrt(dir)? } else { erythro.open_pjrt(dir)? }
+        let p = if gpu { erythro.open_cuda_mesh(dir, partitions)? } else { erythro.open_cpu_mesh(dir, partitions)? }
         defer erythro.close_pjrt(move p)
-        if probe {
-            std.sys.Stdio.write_out(balance_probe(p, path)?)?
-            return
+        let output = match job {
+            .Train(recipe) => std.json.encode(train(p, recipe)?)
+            .Compare(c) => std.json.encode(compare(p, c)?)
+            .Probe(request) => balance_probe(p, request)?
         }
-        let text = read_input(path)?
-        if paired {
-            let result = compare(p, std.json.decode<Comparison>(text)?)?
-            std.sys.Stdio.write_out(std.json.encode(result))?
-            return
-        }
-        let report = train(p, std.json.decode<Recipe>(text)?)?
-        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out(output)?
     }
 }

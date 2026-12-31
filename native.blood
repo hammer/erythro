@@ -67,15 +67,19 @@ priv fn native_main(name: str) needs { std.sys.Clock, PjrtLib, std.sys.Stdio, st
         std.sys.Stdio.eprintln("usage: native DIR [TRAINING [TRIAL]] or native-check DIR")
         fail PjrtError.InvalidTrial
     }
-    let client = open_pjrt(dir)?
+    let config = std.json.decode<Training>(std.sys.Env.arg(2) ?? "{}")?
+    let trial = std.json.decode<NativeTrial>(std.sys.Env.arg(3) ?? "{}")?
+    if trial_error(config, trial) is .Some(reason) {
+        std.sys.Stdio.eprintln(reason)
+        fail PjrtError.InvalidTrial
+    }
+    let client = open_cpu_mesh(dir, config.local_partitions())?
     defer close_pjrt(move client)
     if name == "native-check" {
         native_check(client)?
         std.sys.Stdio.write_out(r#"{"passed":true}"#)?
         return
     }
-    let config = std.json.decode<Training>(std.sys.Env.arg(2) ?? "{}")?
-    let trial = std.json.decode<NativeTrial>(std.sys.Env.arg(3) ?? "{}")?
     let report = native_sweep(client, config, trial)?
     std.sys.Stdio.write_out(std.json.encode(report))?
 }

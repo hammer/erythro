@@ -6,6 +6,8 @@ pub struct Engine {
     plan: Plan
     update: erythro.PjrtProgram
     scorer: erythro.PjrtProgram
+    priv update_sites: Vec<str>
+    priv score_sites: Vec<str>
 }
 
 @derive(Copy, std.Json)
@@ -44,13 +46,21 @@ pub fn check_recipe(r: Recipe) needs { std.sys.Stdio } fails { erythro.PjrtError
     }
 }
 
+priv fn update_graph(r: Recipe) -> (erythro.Artifact, Vec<str>) needs { erythro.Trace } {
+    if r.check_finite { return r.training.checked_update() }
+    (r.training.compile(), [])
+}
+
 pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
     check_recipe(r)?
-    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let (a, update_sites) = provide { erythro.Trace.Local } { update_graph(r) }
     let plan = inspect(r.training, r.trial.steps, a)
     let update = p.prepare(a)?
-    let scorer = provide { erythro.Trace.Local } { p.prepare(r.training.score())? }
-    Engine { training: r.training.clone(), plan, update, scorer }
+    let (evaluation, score_sites) = provide { erythro.Trace.Local } {
+        if r.check_finite { r.training.checked_score() } else { (r.training.score(), Vec.new<str>()) }
+    }
+    let scorer = p.prepare(evaluation)?
+    Engine { training: r.training.clone(), plan, update, scorer, update_sites, score_sites }
 }
 
 priv fn scalar(p: erythro.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
@@ -100,8 +110,9 @@ pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, toke
     }
     let begin = std.sys.Clock.now()
     let feed = state.clone()
-    erythro.add_batch(p, mut feed, m, tokens, e.training.microbatches)?
+    erythro.add_training_batch(p, mut feed, e.training, tokens)?
     let result = p.execute(e.update, feed)?
+    if !e.update_sites.is_empty() { erythro.check_numerics(p, result, e.update_sites, "step $step")? }
     let train_loss = erythro.checked_loss(p, result)?
     if scalar(p, result, "step")? != step.to_f32() { fail StorageError.InvalidState }
     let learning_rate = scalar(p, result, "lr")?
@@ -119,7 +130,7 @@ pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, toke
 }
 
 pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
-    erythro.evaluate_native(p, e.update, e.scorer, e.training, state, held)?
+    erythro.evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
 priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64) -> Run needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {

@@ -8,11 +8,11 @@ extern service PjrtLib {
     fn error() -> Option<std.ffi.CStr> = "dlerror"
     fn unload(lib: u64) -> i32 = "dlclose"
     @indirect fn reason(fp: u64) -> std.ffi.CStr
-    @indirect fn open(fp: u64, plugin: [u8]) -> u64
+    @indirect fn open(fp: u64, plugin: [u8], partitions: u64) -> u64
     @indirect fn close(fp: u64, client: u64)
-    @indirect fn compile(fp: u64, client: u64, mlir: [u8], outputs: u64) -> u64
-    @indirect fn put_f32(fp: u64, client: u64, dtype: [u8], shape: [u64], data: [f32]) -> u64
-    @indirect fn put_i32(fp: u64, client: u64, dtype: [u8], shape: [u64], data: [i32]) -> u64
+    @indirect fn compile(fp: u64, client: u64, mlir: [u8], mesh: u64, inputs: [i64], outputs: [i64]) -> u64
+    @indirect fn put_f32(fp: u64, client: u64, axis: i64, dtype: [u8], shape: [u64], data: [f32]) -> u64
+    @indirect fn put_i32(fp: u64, client: u64, axis: i64, dtype: [u8], shape: [u64], data: [i32]) -> u64
     @indirect fn read_f32(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64], mut data: [f32]) -> u64
     @indirect fn read_i32(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64], mut data: [i32]) -> u64
     @indirect fn validate(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64]) -> u64
@@ -62,15 +62,25 @@ priv fn pjrt_check(id: u64, error: u64) -> u64 needs { PjrtLib, std.sys.Stdio } 
 /// Open the versioned adapter and its CPU plugin from a trusted installation.
 /// The caller must consume the linear client with close_pjrt, normally via defer.
 pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep1_open", "pjrt_cpu.so")?
+    open_cpu_mesh(dir, 1)?
+}
+
+/// Create logical CPU devices for one local PJRT mesh.
+pub fn open_cpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, c"ep2_open", "pjrt_cpu.so", partitions)?
 }
 
 /// Require one visible CUDA device. The CPU plugin cannot satisfy this request.
 pub fn open_cuda_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, c"ep1_open_cuda", "pjrt_cuda.so")?
+    open_cuda_mesh(dir, 1)?
 }
 
-priv fn open_plugin(dir: str, entry: std.ffi.CStr, plugin: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+/// Use all visible GPUs and require one per partition.
+pub fn open_cuda_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, c"ep2_open_cuda", "pjrt_cuda.so", partitions)?
+}
+
+priv fn open_plugin(dir: str, entry: std.ffi.CStr, plugin: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
     if dir.is_empty() { fail PjrtError.Loader }
     let path = "$dir/liberythro_pjrt.so"
     // RTLD_NOW resolves the adapter before we open a client.
@@ -81,15 +91,15 @@ priv fn open_plugin(dir: str, entry: std.ffi.CStr, plugin: str) -> Pjrt needs { 
     }
     errdefer PjrtLib.unload(lib)
     let open = symbol(lib, entry)?
-    let reason = symbol(lib, c"ep1_error")?
-    let close = symbol(lib, c"ep1_close")?
-    let compile = symbol(lib, c"ep1_compile")?
-    let put = symbol(lib, c"ep1_put")?
-    let read = symbol(lib, c"ep1_read")?
-    let validate = symbol(lib, c"ep1_validate")?
-    let run = symbol(lib, c"ep1_run")?
-    let retain = symbol(lib, c"ep1_retain")?
-    let client = pjrt_check(PjrtLib.open(open, "$dir/$plugin"), reason)?
+    let reason = symbol(lib, c"ep2_error")?
+    let close = symbol(lib, c"ep2_close")?
+    let compile = symbol(lib, c"ep2_compile")?
+    let put = symbol(lib, c"ep2_put")?
+    let read = symbol(lib, c"ep2_read")?
+    let validate = symbol(lib, c"ep2_validate")?
+    let run = symbol(lib, c"ep2_run")?
+    let retain = symbol(lib, c"ep2_retain")?
+    let client = pjrt_check(PjrtLib.open(open, "$dir/$plugin", partitions), reason)?
     Pjrt { library: lib, client, reason, close, compile, put, read, validate, run, retain }
 }
 
@@ -102,21 +112,51 @@ pub fn close_pjrt(move p: Pjrt) needs { PjrtLib } {
     }
 }
 
+// The C adapter uses -1 for replicated values and a zero-based dimension
+// for an even split. A single local mesh axis can occur at most once per port.
+priv fn pjrt_axes(ports: Vec<Port>, axes: Vec<Axis>) -> Vec<i64> fails { PjrtError } {
+    let result: Vec<i64> = []
+    for port in ports {
+        let dim = -1i64
+        for i in 0..port.axes.len() {
+            if port.axes[i].is_empty() { continue }
+            if axes.is_empty() || port.axes[i] != axes[0].name || dim != -1 || port.axes.len() != port.shape.len() {
+                fail PjrtError.InvalidFeed
+            }
+            dim = i.to_i64()
+        }
+        result.push(dim)
+    }
+    result
+}
+
 pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    if !a.mesh.is_empty() {
-        std.sys.Stdio.eprintln("the native PJRT adapter expects an unsharded program")
+    if a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size == 0) {
+        std.sys.Stdio.eprintln("direct PJRT supports one local mesh axis")
         fail PjrtError.InvalidFeed
     }
-    let id = pjrt_check(PjrtLib.compile(p.compile, p.client, a.mlir, a.outputs.len()), p.reason)?
+    let mesh = if a.mesh.is_empty() { 0u64 } else { a.mesh[0].size }
+    let inputs = pjrt_axes(a.inputs, a.mesh)?
+    let outputs = pjrt_axes(a.outputs, a.mesh)?
+    let id = pjrt_check(PjrtLib.compile(p.compile, p.client, a.mlir, mesh, inputs, outputs), p.reason)?
     PjrtProgram { id, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
 }
 
 pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    pjrt_check(PjrtLib.put_f32(p.put, p.client, "f32", shape, data), p.reason)?
+    p.put_f32_axis(shape, data, -1)?
 }
 
 pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    pjrt_check(PjrtLib.put_i32(p.put, p.client, "i32", shape, data), p.reason)?
+    p.put_i32_axis(shape, data, -1)?
+}
+
+/// Split a global row-major tensor along one dimension, or replicate with -1.
+pub fn Pjrt.put_f32_axis(p: Pjrt, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    pjrt_check(PjrtLib.put_f32(p.put, p.client, axis, "f32", shape, data), p.reason)?
+}
+
+pub fn Pjrt.put_i32_axis(p: Pjrt, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    pjrt_check(PjrtLib.put_i32(p.put, p.client, axis, "i32", shape, data), p.reason)?
 }
 
 pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {

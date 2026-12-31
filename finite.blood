@@ -1,0 +1,87 @@
+namespace erythro
+
+// Selected values either enter the graph or can create a fresh nonfinite.
+// Pure rearrangements need no second check. In particular MoE top-k uses
+// intentional -infinity sentinels in Fill, Choose and Max.
+priv fn checked_op(eq: Equation) -> Option<str> {
+    if !(eq.dtype is .F32 | .BF16) { return .None }
+    match eq.op {
+        .Input(name) => .Some("input $name")
+        .Apply(op, x) => .Some("${opname(op)} %v${x.id}")
+        .Zip(op, x, y) => .Some("$op %v${x.id}, %v${y.id}")
+        .Contract(x, y, _, _, _) => .Some("dot_general %v${x.id}, %v${y.id}")
+        .Sum(x, _) => .Some("sum %v${x.id}")
+        .Normalize(x, z) => .Some("normalize %v${x.id}, %v${z.id}")
+        .Sigmoid(x) => .Some("sigmoid %v${x.id}")
+        .TakeGrad(_, _, _) | .Scatter(_, _) | .Put(_, _) => .Some("scatter_add")
+        _ => .None
+    }
+}
+
+// Reduce every check on device. Reverse selection makes the first failed
+// equation in trace order win, regardless of the actual execution order.
+priv fn finite_status(mut s: str, p: Program, types: Vec<str>, ids: Vec<u64>) {
+    s.push("    %all_finite = stablehlo.constant dense<true> : tensor<i1>\n")
+    s.push("    %status${ids.len()} = stablehlo.constant dense<-1> : tensor<i32>\n")
+    for off in 0..ids.len() {
+        let n = ids.len() - 1 - off
+        let id = ids[n]
+        let shape = p.equations[id].shape
+        let predicate = "tensor<"
+        for dim in shape { predicate.push("${dim}x") }
+        predicate.push("i1>")
+        s.push("    %finite$id = stablehlo.is_finite %v$id : (${types[id]}) -> $predicate\n")
+        let ok = "%finite$id"
+        if !shape.is_empty() {
+            ok = "%ok$id"
+            let dims = axes(shape.len())
+            s.push("    $ok = stablehlo.reduce(%finite$id init: %all_finite) applies stablehlo.and across dimensions = $dims : ($predicate, tensor<i1>) -> tensor<i1>\n")
+        }
+        s.push("    %site$n = stablehlo.constant dense<$n> : tensor<i32>\n")
+        s.push("    %status$n = stablehlo.select $ok, %status${n+1}, %site$n : tensor<i1>, tensor<i32>\n")
+    }
+}
+
+priv fn checked_program(p: Program) -> (Artifact, Vec<str>) {
+    assert p.layers is .None && p.accumulation is .None
+    let ids: Vec<u64> = []
+    let sites: Vec<str> = []
+    let phase = "forward"
+    let loss = p.equations.len()
+    for output in p.outputs {
+        if output.name == "loss" { loss = output.value.id }
+    }
+    for i in 0..p.equations.len() {
+        let eq = p.equations[i]
+        if i == loss + 1 { phase = "backward" }
+        if eq.op is .Input("step") { phase = "optimizer" }
+        if checked_op(eq) is .Some(op) {
+            ids.push(i)
+            sites.push("$phase %v$i = $op : ${mlir_type(eq)}")
+        }
+    }
+    assert !ids.is_empty() && ids.len() <= 2147483647
+    let a = function_body(p, "public @main", .None, .None, ids)
+    a.mlir = "module {\n${a.mlir}}\n"
+    (move a, move sites)
+}
+
+/// Instrument the unrolled, single-device training update, including its gradients.
+pub fn Training.checked_update(c: Training) -> (Artifact, Vec<str>) needs { Trace } {
+    assert c.axes.is_empty()
+    checked_program(training_program(c))
+}
+
+/// Instrument held-out evaluation independently of the training update.
+pub fn Training.checked_score(c: Training) -> (Artifact, Vec<str>) needs { Trace } {
+    assert c.axes.is_empty()
+    checked_program(score_program(c))
+}
+
+pub fn check_numerics(p: Pjrt, result: Map<str, u64>, sites: Vec<str>, context: str) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let index = p.read_i32(get_buffer(result, "first_nonfinite")?, [])?[0]
+    if index == -1 { return }
+    if index < 0 || index.to_u64() >= sites.len() { fail PjrtError.InvalidFeed }
+    std.sys.Stdio.eprintln("nonfinite $context: ${sites[index.to_u64()]}")
+    fail PjrtError.InvalidTrial
+}

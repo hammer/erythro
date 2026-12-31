@@ -27,7 +27,9 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
         if c.scan_layers || c.remat_layers {
             return .Some("trace_routes and balance require scan_layers and remat_layers off")
         }
-        if !c.axes.is_empty() { return .Some("trace_routes and balance require one device with empty axes") }
+        if c.axes.len() > 1 || c.fsdp {
+            return .Some("trace_routes and balance support at most one batch axis, without fsdp")
+        }
         if c.trace_routes && c.microbatches > 1 { return .Some("trace_routes requires microbatches = 1") }
     }
     if c.scan_layers && c.model.layers > 2147483647 { return .Some("model.layers must fit an i32 scan counter") }

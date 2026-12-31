@@ -17,9 +17,10 @@ enum class Platform { Cpu, Cuda };
 struct Session {
   Runtime runtime;
   std::map<Id, Program> programs;
-  std::map<Id, Buffer> buffers;
+  std::map<Id, Array> buffers;
 
-  Session(std::string path, Platform target) : runtime(path) {
+  Session(std::string path, Platform target, size_t partitions)
+      : runtime(path, partitions, target == Platform::Cpu) {
     if (target == Platform::Cpu) {
       if (runtime.platform != "cpu")
         throw std::invalid_argument("expected CPU PJRT, got " + runtime.platform);
@@ -31,18 +32,18 @@ struct Session {
     devices.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
     devices.client = runtime.client.get();
     check(runtime.api, runtime.api->PJRT_Client_AddressableDevices(&devices));
-    if (devices.num_addressable_devices != 1)
+    if (devices.num_addressable_devices != partitions)
       throw std::invalid_argument(
-          "select one GPU with CUDA_VISIBLE_DEVICES before launching");
+          "select exactly as many visible GPUs as training partitions with CUDA_VISIBLE_DEVICES");
   }
 
-  Id save(Buffer buffer) {
+  Id save(Array buffer) {
     const Id id = next_id++;
     buffers.emplace(id, std::move(buffer));
     return id;
   }
 
-  Buffer& get(Id id) {
+  Array& get(Id id) {
     auto it = buffers.find(id);
     if (it == buffers.end()) throw std::invalid_argument("unknown PJRT buffer");
     return it->second;
@@ -92,75 +93,46 @@ PJRT_Buffer_Type type(std::string_view name) {
   throw std::invalid_argument("unknown Blood port dtype");
 }
 
-// CompileOptionsProto field 7 maps flag names to OptionOverrideProto. The
-// only payloads here are one-byte varints with short, fixed ASCII keys.
-enum class Override : char { Boolean = 0x10, Integer = 0x18 };
-
-void set_option(std::string& options, std::string_view key, Override type,
-                char value) {
-  if (key.size() + 6 >= 128 || value < 0)
-    throw std::invalid_argument("invalid short PJRT option");
-  options.push_back(0x3a);
-  options.push_back(static_cast<char>(key.size() + 6));
-  options.push_back(0x0a);
-  options.push_back(static_cast<char>(key.size()));
-  options.append(key);
-  options.append("\x12\x02", 2);
-  options.push_back(static_cast<char>(type));
-  options.push_back(value);
-}
-
-std::string strict_options(const std::string& platform) {
-  // Single replica, one partition, SPMD.
-  std::string options = "\x1a\x06\x20\x01\x28\x01\x30\x01";
-  set_option(options, "xla_allow_excess_precision", Override::Boolean, 0);
-  // Recompilation on resume must keep the order of repeated expert updates.
-  if (platform != "cpu") {
-    set_option(options, "xla_gpu_deterministic_ops", Override::Boolean, 1);
-    set_option(options, "xla_gpu_autotune_level", Override::Integer, 0);
-  }
-  return options;
-}
 }  // namespace
 
 // Symbol names include the ABI version. All fallible calls return zero on
 // failure. The diagnostic is valid until the next failure on this thread.
-extern "C" const char* ep1_error() noexcept { return reason; }
+extern "C" const char* ep2_error() noexcept { return reason; }
 
-static Id open_session(const char* path, size_t len, Platform target) noexcept {
+static Id open_session(const char* path, size_t len, Platform target, size_t count) noexcept {
   return checked([&] {
     if (!len) throw std::invalid_argument("missing PJRT library path");
     const Id id = next_id++;
-    sessions.try_emplace(id, std::string(path, len), target);
+    sessions.try_emplace(id, std::string(path, len), target, count);
     return id;
   });
 }
 
-extern "C" Id ep1_open(const char* path, size_t len) noexcept {
-  return open_session(path, len, Platform::Cpu);
+extern "C" Id ep2_open(const char* path, size_t len, size_t count) noexcept {
+  return open_session(path, len, Platform::Cpu, count);
 }
 
-extern "C" Id ep1_open_cuda(const char* path, size_t len) noexcept {
-  return open_session(path, len, Platform::Cuda);
+extern "C" Id ep2_open_cuda(const char* path, size_t len, size_t count) noexcept {
+  return open_session(path, len, Platform::Cuda, count);
 }
 
-extern "C" void ep1_close(Id session) noexcept { sessions.erase(session); }
+extern "C" void ep2_close(Id session) noexcept { sessions.erase(session); }
 
-extern "C" Id ep1_compile(Id session, const char* ir, size_t length,
-                           size_t outputs) noexcept {
+extern "C" Id ep2_compile(Id session, const char* ir, size_t length, size_t mesh,
+                           const int64_t* inputs, size_t nin,
+                           const int64_t* outputs, size_t nout) noexcept {
   return checked([&] {
     if (!length) throw std::invalid_argument("empty MLIR program");
     auto& s = sessions.at(session);
-    auto program = s.runtime.compile(std::string(ir, length), strict_options(s.runtime.platform));
-    if (program.outputs != outputs)
-      throw std::invalid_argument("wrong number of PJRT results");
+    auto program = s.runtime.compile(std::string(ir, length), mesh,
+        {inputs, inputs + nin}, {outputs, outputs + nout});
     const Id id = next_id++;
     s.programs.emplace(id, std::move(program));
     return id;
   });
 }
 
-extern "C" Id ep1_put(Id session, const char* dtype, size_t len,
+extern "C" Id ep2_put(Id session, int64_t axis, const char* dtype, size_t len,
                        const uint64_t* dims, size_t rank,
                        const void* data, size_t elements) noexcept {
   return checked([&] {
@@ -168,11 +140,11 @@ extern "C" Id ep1_put(Id session, const char* dtype, size_t len,
     auto kind = type({dtype, len});
     if (!elements || (kind != PJRT_Buffer_Type_F32 && kind != PJRT_Buffer_Type_S32))
       throw std::invalid_argument("expected a nonempty f32 or i32 array");
-    return s.save(s.runtime.put(data, kind, shape(dims, rank, elements)));
+    return s.save(s.runtime.put(data, kind, shape(dims, rank, elements), 4, axis));
   });
 }
 
-extern "C" Id ep1_read(Id session, Id buffer, const char* dtype, size_t len,
+extern "C" Id ep2_read(Id session, Id buffer, const char* dtype, size_t len,
                         const uint64_t* dims, size_t rank, void* data,
                         size_t elements) noexcept {
   return checked([&] {
@@ -185,7 +157,7 @@ extern "C" Id ep1_read(Id session, Id buffer, const char* dtype, size_t len,
   });
 }
 
-extern "C" Id ep1_validate(Id session, Id buffer, const char* dtype, size_t len,
+extern "C" Id ep2_validate(Id session, Id buffer, const char* dtype, size_t len,
                             const uint64_t* dims, size_t rank) noexcept {
   return checked([&] {
     sessions.at(session).get(buffer).validate(type({dtype, len}), shape(dims, rank));
@@ -193,13 +165,13 @@ extern "C" Id ep1_validate(Id session, Id buffer, const char* dtype, size_t len,
   });
 }
 
-extern "C" Id ep1_run(Id session, Id program, const Id* ids, size_t count,
+extern "C" Id ep2_run(Id session, Id program, const Id* ids, size_t count,
                        Id* out, size_t outputs) noexcept {
   return checked([&] {
     auto& s = sessions.at(session);
     auto& fn = s.programs.at(program);
-    if (outputs != fn.outputs) throw std::invalid_argument("wrong result count");
-    std::vector<Buffer> inputs;
+    if (outputs != fn.output_axes.size()) throw std::invalid_argument("wrong result count");
+    std::vector<Array> inputs;
     inputs.reserve(count);
     for (size_t i = 0; i < count; ++i) inputs.push_back(s.get(ids[i]));
     auto results = fn.run(inputs);
@@ -208,7 +180,7 @@ extern "C" Id ep1_run(Id session, Id program, const Id* ids, size_t count,
   });
 }
 
-extern "C" Id ep1_retain(Id session, const Id* ids, size_t count) noexcept {
+extern "C" Id ep2_retain(Id session, const Id* ids, size_t count) noexcept {
   return checked([&] {
     auto& s = sessions.at(session);
     std::set<Id> keep;

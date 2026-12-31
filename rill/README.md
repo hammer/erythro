@@ -23,17 +23,49 @@ blood build rill.main --release -o rill/run
 
 ## One NVIDIA GPU
 
-The optional CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
+The optional CUDA path uses the same binary and a separate, pinned PJRT plugin. Use a Linux x86-64 host with an NVIDIA driver compatible with CUDA 13, the toolkit, NCCL, cuDNN 9 and `unzip`. The installation check also needs `cmp` (diffutils). Set the library search path if those libraries are outside the system directories. The installer extracts the native shared object from a verified wheel. The trainer runs without importing Python or JAX.
 
 ```sh
 ./install_cuda.sh .pjrt
 export CUDA_VISIBLE_DEVICES=0
 export PATH="/usr/local/cuda/bin:$PATH"
 export XLA_FLAGS="--xla_gpu_cuda_data_dir=/usr/local/cuda"
+./install_cuda.sh --check .pjrt
 ./rill/run train-cuda .pjrt rill/examples/moe.json
 ```
 
-The adapter requires one visible GPU, requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
+The check verifies the wheel and extracted plugin, probes the driver and shared libraries, and looks for `ptxas` and `libdevice`. Run it on the training host. See [installation and caching](../PJRT.md#build-and-run-on-linux-x86-64) for offline use.
+
+The default recipe requires one visible GPU. The adapter requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
+
+## Local data parallelism
+
+To split a single training batch across eight logical CPU devices, run
+
+```sh
+./rill/run plan rill/examples/mesh.json
+./rill/run train .pjrt rill/examples/mesh.json
+```
+
+The [recipe](examples/mesh.json) trains an MoE on 16 sequences per update. Two microbatches of eight sequences give each partition one sequence at a time. Remove `training.axes` for a one-device control with the same data, seeds and schedule.
+
+- Set `training.axes` to `[{"name":"data","size":8}]` for eight partitions. The global batch must divide evenly by the microbatch count times the partition count. Both arms of a comparison must use the same partition count.
+- Every device holds the full model and optimizer state. The plan reports `resident_state_bytes` per device. Expert routing and balancing use the global microbatch. Route archives preserve the original batch order.
+- Validation runs on the first device with the full held-out batch. The runner currently copies this batch to all devices. A checkpoint saves one copy of the state. Resume with the same topology.
+
+The direct multi-device path has been tested on logical CPU devices. To test CUDA on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`. Multi-GPU correctness and scaling still need measurement.
+
+## Find a nonfinite value
+
+Set `check_finite` at the top level of a training recipe when a run diverges. Start small because checking intermediate values increases compilation and execution time.
+
+```sh
+./rill/run train .pjrt '{"check_finite":true,"training":{"compute":"fp32"},"trial":{"steps":2}}'
+```
+
+Rill checks floating-point inputs and arithmetic during training and validation. On NaN or infinity it reports the first failing check in graph order, including the phase, equation and tensor type. An optimizer overflow can fail the step even when the loss is finite. Rill stops before writing that step to the checkpoint. Intentional masks used to select experts are excluded.
+
+Use `train` or `train-cuda` with one device, no mesh, unrolled layers and one microbatch. Start a new trial with the same seed. The [instrumentation](../finite.blood) changes the graph fingerprint, so an ordinary checkpoint cannot resume into a checked graph.
 
 ## A reproducible edit
 
@@ -52,7 +84,7 @@ The default data counts upward from reserved starting tokens. To use files, set 
 ./rill/run compare .pjrt rill/examples/compare.json
 ```
 
-Use `compare-cuda` on one NVIDIA GPU. In the [example](examples/compare.json), the candidate adds a load-balancing penalty. Give [compare](compare.blood) two training configurations and a single trial. It validates both configurations before reading the data once, compiles both programs, then alternates which runs first for each seed. Only one training state is live at a time. Keep the batch size, sequence length and vocabulary identical. Different architectures may initialize parameters differently with the same seed.
+Use `compare-cuda` for the CUDA backend. In the [example](examples/compare.json), the candidate adds a load-balancing penalty. Give [compare](compare.blood) two training configurations and a single trial. It validates both configurations before reading the data once, compiles both programs, then alternates which runs first for each seed. Only one training state is live at a time. Keep the batch size, sequence length and vocabulary identical. Different architectures may initialize parameters differently with the same seed.
 
 `loss_delta` is candidate minus baseline held-out cross-entropy, so negative favors the candidate. Compare the initial losses too. A win counts a strictly lower final loss. These counts and the mean describe the submitted seeds, without a significance test. With different parameter counts or FLOPs this is a fixed-token comparison. Set `audit` to include per-layer counts for the final held-out batch in each outcome. The update times include transfer and step metrics. Total time includes both compilations. For a genuine data experiment, set `trial.files` as above. The tiny synthetic example checks the machinery.
 
@@ -89,4 +121,4 @@ The step report includes `gradient_norm` before clipping and `clip_scale`, the f
 
 Timing fields are monotonic nanoseconds. The update timer includes synchronous dispatch and reading step metrics. It excludes writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-The package depends on Erythro via its manifest. For a separate checkout, put Erythro at the root of a Blood workspace and register the Rill folder as a second member, as in [workspace.blood](../workspace.blood). The library does not import Python or Grug. This is a single-device research trainer. Production pipeline, context and expert parallelism require additional work.
+The package depends on Erythro via its manifest. For a separate checkout, put Erythro at the root of a Blood workspace and register the Rill folder as a second member, as in [workspace.blood](../workspace.blood). The library does not import Python or Grug. The trainer supports local data parallelism. Model state sharding, expert parallelism and cross-host training remain outside Rill.

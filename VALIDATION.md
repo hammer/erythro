@@ -120,7 +120,7 @@ Look for two `stablehlo.while` operations. The first walks the layers forward, s
 flowchart TD
   A["Blood model and optimizer"] --> B["Typed equations and derivatives"]
   B --> C["StableHLO with mesh layouts"]
-  C -->|Blood FFI| P["PJRT C API on CPU or a single GPU"]
+  C -->|Blood FFI| P["PJRT C API on a local CPU or CUDA mesh"]
   P --> D["XLA compilation"]
   C -->|Python host| H["PJRT C API or JAX runtime"]
   H --> D

@@ -34,10 +34,36 @@ test "a paired sweep cannot overwrite previous seeds' artifacts" {
 test "paired runs permit architecture changes on the same stream and reject a different vocabulary" {
     let c = std.json.decode<Comparison>(r#"{"baseline":{},"candidate":{"model":{"hidden":32,"variants":{"moe_experts":4,"moe_top_k":2}}},"trial":{"seeds":[15,17]}}"#)?
     assert c.validation_error() is .None
+    c.candidate.axes = [erythro.Axis { name: "data", size: 2 }]
+    assert c.validation_error() is .Some(_)
+    c.baseline.axes = c.candidate.axes.clone()
+    assert c.validation_error() is .None
     c.candidate.model.vocab = 128
     assert c.validation_error() is .Some(_)
     c.baseline.model.vocab = 128
     assert c.validation_error() is .None
     c.trial.seeds = [5, 5]
     assert c.validation_error() is .Some(_)
+}
+
+test "finite checks add one scalar after the normal outputs and leave ordinary graphs alone" {
+    let r = Recipe { training: erythro.Training { donate: true, model: erythro.Llama { layers: 1 } } }
+    let (plain, _) = provide { erythro.Trace.Local } { update_graph(r) }
+    r.check_finite = true
+    let (checked, sites) = provide { erythro.Trace.Local } { update_graph(r) }
+    assert !plain.mlir.contains("stablehlo.is_finite")
+    assert checked.mlir.contains("stablehlo.is_finite")
+    assert checked.outputs.len() == plain.outputs.len() + 1
+    for i in 0..plain.outputs.len() {
+        assert plain.outputs[i].name == checked.outputs[i].name
+    }
+    let diagnostic = checked.outputs[plain.outputs.len()]
+    assert diagnostic.dtype == "i32" && diagnostic.shape.is_empty()
+    let backward = false
+    for site in sites {
+        if site.starts_with("backward ") { backward = true }
+    }
+    assert backward
+    r.training.scan_layers = true
+    assert r.validation_error() is .Some(_)
 }

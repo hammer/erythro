@@ -9,23 +9,26 @@ import _erythro_pjrt as pjrt
 from artifact import DTYPES, Port
 
 
-def compile_options(strict):
-    """Encode the single-device subset of the pinned CompileOptionsProto."""
-    # Field 3 is ExecutableBuildOptionsProto. Set one replica (4), one
-    # partition (5), and SPMD (6). Field 7 is map<string, OptionOverrideProto>.
-    options = b"\x1a\x06\x20\x01\x28\x01\x30\x01"
-    if strict:
-        key = b"xla_allow_excess_precision"
-        # Map entry with the key in field 1 and bool_field=false in field 2.
-        entry = b"\x0a" + bytes([len(key)]) + key + b"\x12\x02\x10\x00"
-        options += b"\x3a" + bytes([len(entry)]) + entry
-    return options
+def split_axis(port, mesh):
+    """Return the one dimension split over a local mesh, or -1 for replication."""
+    axes = [i for i, name in enumerate(port.axes) if name]
+    if not axes:
+        return -1
+    if (
+        len(axes) != 1
+        or not mesh
+        or len(port.axes) != len(port.shape)
+        or port.axes[axes[0]] != mesh[0]["name"]
+        or port.shape[axes[0]] % mesh[0]["size"]
+    ):
+        raise ValueError(f"unsupported sharding for {port.name}")
+    return axes[0]
 
 
 @lru_cache
-def client(plugin: Path):
-    """Initialize one PJRT client per shared library."""
-    return pjrt.Runtime(str(plugin))
+def client(plugin: Path, partitions: int, logical_cpu: bool):
+    """Initialize one PJRT client per shared library and local topology."""
+    return pjrt.Runtime(str(plugin), partitions, logical_cpu)
 
 
 class DeviceArray:
@@ -52,12 +55,18 @@ class DeviceArray:
 
 
 class Executable:
-    """Compile one trusted, single-device Blood artifact and check every port."""
+    """Compile one trusted, single-host Blood artifact and check every port."""
 
-    def __init__(self, spec, plugin, *, backend="cpu", strict=True):
-        if spec["mesh"]:
-            raise ValueError("direct PJRT currently requires an unsharded graph")
-        self.client = client(Path(plugin).resolve(strict=True))
+    def __init__(self, spec, plugin, *, backend="cpu", strict=True, partitions=None):
+        mesh = spec["mesh"]
+        if len(mesh) > 1 or (mesh and mesh[0]["size"] <= 0):
+            raise ValueError("direct PJRT supports one local mesh axis")
+        count = mesh[0]["size"] if mesh else 0
+        self.client = client(
+            Path(plugin).resolve(strict=True),
+            partitions if partitions is not None else (count or 1),
+            backend == "cpu",
+        )
         platform = self.client.platform.lower()
         if platform != backend and not (
             backend == "gpu" and platform in ("cuda", "rocm")
@@ -67,9 +76,14 @@ class Executable:
             )
         self.inputs = tuple(Port(**port) for port in spec["inputs"])
         self.outputs = tuple(Port(**port) for port in spec["outputs"])
-        self.program = self.client.compile(spec["mlir"], compile_options(strict))
-        if self.program.outputs != len(self.outputs):
-            raise ValueError("PJRT output count differs from the Blood artifact")
+        self.input_axes = [split_axis(port, mesh) for port in self.inputs]
+        self.program = self.client.compile(
+            spec["mlir"],
+            count,
+            self.input_axes,
+            [split_axis(port, mesh) for port in self.outputs],
+            strict,
+        )
 
     def __call__(self, feed):
         expected = {p.name for p in self.inputs}
@@ -78,14 +92,14 @@ class Executable:
                 f"missing {expected - feed.keys()}, extra {feed.keys() - expected}"
             )
         inputs = []
-        for port in self.inputs:
+        for port, axis in zip(self.inputs, self.input_axes, strict=True):
             value = feed[port.name]
             port.check(value)
             if isinstance(value, DeviceArray):
                 inputs.append(value.buffer)
             else:
                 array = np.asarray(value, order="C")
-                inputs.append(self.client.put(array))
+                inputs.append(self.client.put(array, axis))
 
         results = self.program.run(inputs)
         return {
