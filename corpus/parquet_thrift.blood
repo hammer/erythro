@@ -1,0 +1,418 @@
+namespace corpus
+
+// Parquet physical types
+pub const PQ_TYPE_BOOLEAN: i32 = 0
+pub const PQ_TYPE_INT32: i32 = 1
+pub const PQ_TYPE_INT64: i32 = 2
+pub const PQ_TYPE_FLOAT: i32 = 4
+pub const PQ_TYPE_DOUBLE: i32 = 5
+pub const PQ_TYPE_BYTE_ARRAY: i32 = 6
+
+// Parquet field repetition types
+pub const PQ_REP_REQUIRED: i32 = 0
+pub const PQ_REP_OPTIONAL: i32 = 1
+pub const PQ_REP_REPEATED: i32 = 2
+
+// Parquet encodings
+pub const PQ_ENC_PLAIN: i32 = 0
+pub const PQ_ENC_PLAIN_DICTIONARY: i32 = 2
+pub const PQ_ENC_RLE: i32 = 3
+pub const PQ_ENC_DELTA_BINARY_PACKED: i32 = 5
+pub const PQ_ENC_DELTA_LENGTH_BYTE_ARRAY: i32 = 6
+pub const PQ_ENC_DELTA_BYTE_ARRAY: i32 = 7
+pub const PQ_ENC_RLE_DICTIONARY: i32 = 8
+
+// Parquet compression codecs
+pub const PQ_CODEC_UNCOMPRESSED: i32 = 0
+pub const PQ_CODEC_SNAPPY: i32 = 1
+pub const PQ_CODEC_GZIP: i32 = 2
+pub const PQ_CODEC_ZSTD: i32 = 6
+pub const PQ_CODEC_LZ4_RAW: i32 = 7
+
+// Parquet page types
+pub const PQ_PAGE_DATA: i32 = 0
+pub const PQ_PAGE_DICTIONARY: i32 = 2
+pub const PQ_PAGE_DATA_V2: i32 = 3
+
+pub struct ParquetSchemaElement {
+    pub phys_type: i32 = -1
+    pub repetition_type: i32 = 0
+    pub name: str = ""
+    pub num_children: i32 = 0
+}
+
+pub struct ParquetStatistics {
+    pub min_value: Option<Vec<u8>> = .None
+    pub max_value: Option<Vec<u8>> = .None
+    pub legacy_min: Option<Vec<u8>> = .None
+    pub legacy_max: Option<Vec<u8>> = .None
+    pub null_count: Option<i64> = .None
+}
+
+pub struct ParquetColumnMeta {
+    pub phys_type: i32 = -1
+    pub path_in_schema: Vec<str> = []
+    pub codec: i32 = 0
+    pub num_values: i64 = 0
+    pub total_uncompressed_size: i64 = 0
+    pub total_compressed_size: i64 = 0
+    pub data_page_offset: i64 = 0
+    pub dictionary_page_offset: Option<i64> = .None
+    pub statistics: Option<ParquetStatistics> = .None
+}
+
+pub struct ParquetColumnChunk {
+    pub file_offset: i64 = 0
+    pub meta: ParquetColumnMeta = ParquetColumnMeta {}
+}
+
+pub struct ParquetRowGroup {
+    pub columns: Vec<ParquetColumnChunk> = []
+    pub num_rows: i64 = 0
+}
+
+pub struct ParquetFileMeta {
+    pub version: i32 = 1
+    pub schema: Vec<ParquetSchemaElement> = []
+    pub num_rows: i64 = 0
+    pub row_groups: Vec<ParquetRowGroup> = []
+}
+
+@derive(Copy)
+pub struct ParquetDataPageHeader {
+    pub num_values: i32 = 0
+    pub encoding: i32 = 0
+    pub def_level_encoding: i32 = 3
+    pub rep_level_encoding: i32 = 3
+}
+
+@derive(Copy)
+pub struct ParquetDataPageHeaderV2 {
+    pub num_values: i32 = 0
+    pub num_nulls: i32 = 0
+    pub num_rows: i32 = 0
+    pub encoding: i32 = 0
+    pub def_levels_byte_length: i32 = 0
+    pub rep_levels_byte_length: i32 = 0
+    pub is_compressed: bool = true
+}
+
+@derive(Copy)
+pub struct ParquetDictPageHeader {
+    pub num_values: i32 = 0
+    pub encoding: i32 = 0
+}
+
+pub struct ParquetPageHeader {
+    pub page_type: i32 = 0
+    pub uncompressed_page_size: i32 = 0
+    pub compressed_page_size: i32 = 0
+    pub data_v1: Option<ParquetDataPageHeader> = .None
+    pub dict: Option<ParquetDictPageHeader> = .None
+    pub data_v2: Option<ParquetDataPageHeaderV2> = .None
+}
+
+/// Cursor over a Thrift Compact Protocol byte buffer.
+pub struct ThriftCursor {
+    pub data: Vec<u8>
+    pub pos: u64 = 0
+}
+
+pub fn ThriftCursor.new(data: [u8]) -> ThriftCursor {
+    ThriftCursor { data: data.to_vec(), pos: 0u64 }
+}
+
+priv fn ThriftCursor.read_u8(mut c: ThriftCursor) -> u8 fails { CorpusError } {
+    if c.pos >= c.data.len() {
+        fail .InvalidFormat { msg: "unexpected EOF in Parquet Thrift stream" }
+    }
+    let b = c.data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+pub fn ThriftCursor.read_varint(mut c: ThriftCursor) -> u64 fails { CorpusError } {
+    let result = 0u64
+    let shift = 0u64
+    loop {
+        if shift >= 64u64 {
+            fail .InvalidFormat { msg: "Thrift varint overflow" }
+        }
+        let b = c.read_u8()?
+        result |= (b & 127u8).to_u64() << shift
+        if (b & 128u8) == 0u8 { return result }
+        shift += 7u64
+    }
+}
+
+priv fn zigzag_i64(u: u64) -> i64 {
+    let half = (u >> 1u64).to_i64()
+    if (u & 1u64) == 0u64 { half } else { -half - 1i64 }
+}
+
+pub fn ThriftCursor.read_i32(mut c: ThriftCursor) -> i32 fails { CorpusError } {
+    zigzag_i64(c.read_varint()?).to_i32()
+}
+
+pub fn ThriftCursor.read_i64(mut c: ThriftCursor) -> i64 fails { CorpusError } {
+    zigzag_i64(c.read_varint()?)
+}
+
+pub fn ThriftCursor.read_bytes(mut c: ThriftCursor) -> Vec<u8> fails { CorpusError } {
+    let n = c.read_varint()?
+    if c.pos + n > c.data.len() {
+        fail .InvalidFormat { msg: "Thrift binary length exceeds buffer" }
+    }
+    let out = c.data[c.pos..(c.pos + n)].to_vec()
+    c.pos += n
+    out
+}
+
+pub fn ThriftCursor.read_str(mut c: ThriftCursor) -> str fails { CorpusError } {
+    let raw = c.read_bytes()?
+    std.bytes.to_str(raw) catch {
+        std.Malformed { .. } => fail .InvalidFormat { msg: "non-UTF-8 string in Parquet Thrift metadata" }
+    }
+}
+
+/// Read next Thrift Compact struct field header: returns `.None` on stop byte (0),
+/// or `.Some((field_id, field_type))`.
+priv fn ThriftCursor.next_field(mut c: ThriftCursor, mut last_id: i32) -> Option<(i32, u8)> fails { CorpusError } {
+    let b = c.read_u8()?
+    if b == 0u8 { return .None }
+    let ftype = b & 15u8
+    let delta = (b >> 4u8).to_i32()
+    let fid = if delta == 0i32 {
+        c.read_i32()?
+    } else {
+        last_id + delta
+    }
+    last_id = fid
+    .Some((fid, ftype))
+}
+
+priv fn ThriftCursor.read_list_header(mut c: ThriftCursor) -> (u64, u8) fails { CorpusError } {
+    let b = c.read_u8()?
+    let elem_type = b & 15u8
+    let sz_nibble = (b >> 4u8).to_u64()
+    let count = if sz_nibble == 15u64 { c.read_varint()? } else { sz_nibble }
+    (count, elem_type)
+}
+
+priv fn ThriftCursor.skip_value(mut c: ThriftCursor, ftype: u8, depth: u64) fails { CorpusError } {
+    if depth > 32u64 {
+        fail .InvalidFormat { msg: "Thrift nesting depth exceeded" }
+    }
+    match ftype {
+        1u8 | 2u8 => {}
+        3u8 => { let _ = c.read_u8()? }
+        4u8 | 5u8 | 6u8 => { let _ = c.read_varint()? }
+        7u8 => {
+            if c.pos + 8u64 > c.data.len() { fail .InvalidFormat { msg: "truncated Thrift double" } }
+            c.pos += 8u64
+        }
+        8u8 => {
+            let n = c.read_varint()?
+            if c.pos + n > c.data.len() { fail .InvalidFormat { msg: "truncated Thrift binary" } }
+            c.pos += n
+        }
+        9u8 | 10u8 => {
+            let (cnt, etype) = c.read_list_header()?
+            for _ in 0u64..cnt { c.skip_value(etype, depth + 1u64)? }
+        }
+        11u8 => {
+            let cnt = c.read_varint()?
+            if cnt > 0u64 {
+                let kv = c.read_u8()?
+                let ktype = kv >> 4u8
+                let vtype = kv & 15u8
+                for _ in 0u64..cnt {
+                    c.skip_value(ktype, depth + 1u64)?
+                    c.skip_value(vtype, depth + 1u64)?
+                }
+            }
+        }
+        12u8 => {
+            let last = 0i32
+            while c.next_field(mut last)? is .Some((_, ft)) {
+                c.skip_value(ft, depth + 1u64)?
+            }
+        }
+        13u8 => {
+            if c.pos + 16u64 > c.data.len() { fail .InvalidFormat { msg: "truncated Thrift UUID" } }
+            c.pos += 16u64
+        }
+        _ => fail .InvalidFormat { msg: "unknown Thrift compact type $ftype" }
+    }
+}
+
+priv fn read_schema_element(mut c: ThriftCursor) -> ParquetSchemaElement fails { CorpusError } {
+    let elem = ParquetSchemaElement {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { elem.phys_type = c.read_i32()? }
+            3i32 => { elem.repetition_type = c.read_i32()? }
+            4i32 => { elem.name = c.read_str()? }
+            5i32 => { elem.num_children = c.read_i32()? }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    elem
+}
+
+priv fn read_statistics(mut c: ThriftCursor) -> ParquetStatistics fails { CorpusError } {
+    let st = ParquetStatistics {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { st.legacy_max = .Some(c.read_bytes()?) }
+            2i32 => { st.legacy_min = .Some(c.read_bytes()?) }
+            3i32 => { st.null_count = .Some(c.read_i64()?) }
+            5i32 => { st.max_value = .Some(c.read_bytes()?) }
+            6i32 => { st.min_value = .Some(c.read_bytes()?) }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    st
+}
+
+priv fn read_column_meta(mut c: ThriftCursor) -> ParquetColumnMeta fails { CorpusError } {
+    let cm = ParquetColumnMeta {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { cm.phys_type = c.read_i32()? }
+            3i32 => {
+                let (cnt, _) = c.read_list_header()?
+                for _ in 0u64..cnt { cm.path_in_schema.push(c.read_str()?) }
+            }
+            4i32 => { cm.codec = c.read_i32()? }
+            5i32 => { cm.num_values = c.read_i64()? }
+            6i32 => { cm.total_uncompressed_size = c.read_i64()? }
+            7i32 => { cm.total_compressed_size = c.read_i64()? }
+            9i32 => { cm.data_page_offset = c.read_i64()? }
+            11i32 => { cm.dictionary_page_offset = .Some(c.read_i64()?) }
+            12i32 => { cm.statistics = .Some(read_statistics(mut c)?) }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    cm
+}
+
+priv fn read_column_chunk(mut c: ThriftCursor) -> ParquetColumnChunk fails { CorpusError } {
+    let cc = ParquetColumnChunk {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            2i32 => { cc.file_offset = c.read_i64()? }
+            3i32 => { cc.meta = read_column_meta(mut c)? }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    cc
+}
+
+priv fn read_row_group(mut c: ThriftCursor) -> ParquetRowGroup fails { CorpusError } {
+    let rg = ParquetRowGroup {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => {
+                let (cnt, _) = c.read_list_header()?
+                for _ in 0u64..cnt { rg.columns.push(read_column_chunk(mut c)?) }
+            }
+            3i32 => { rg.num_rows = c.read_i64()? }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    rg
+}
+
+/// Parse a Parquet `FileMetaData` Thrift struct from the raw footer bytes.
+pub fn parse_parquet_file_meta(footer: [u8]) -> ParquetFileMeta fails { CorpusError } {
+    let c = ThriftCursor.new(footer)
+    let fm = ParquetFileMeta {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { fm.version = c.read_i32()? }
+            2i32 => {
+                let (cnt, _) = c.read_list_header()?
+                for _ in 0u64..cnt { fm.schema.push(read_schema_element(mut c)?) }
+            }
+            3i32 => { fm.num_rows = c.read_i64()? }
+            4i32 => {
+                let (cnt, _) = c.read_list_header()?
+                for _ in 0u64..cnt { fm.row_groups.push(read_row_group(mut c)?) }
+            }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    fm
+}
+
+priv fn read_data_page_v1(mut c: ThriftCursor) -> ParquetDataPageHeader fails { CorpusError } {
+    let h = ParquetDataPageHeader {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { h.num_values = c.read_i32()? }
+            2i32 => { h.encoding = c.read_i32()? }
+            3i32 => { h.def_level_encoding = c.read_i32()? }
+            4i32 => { h.rep_level_encoding = c.read_i32()? }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    h
+}
+
+priv fn read_dict_page_header(mut c: ThriftCursor) -> ParquetDictPageHeader fails { CorpusError } {
+    let h = ParquetDictPageHeader {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { h.num_values = c.read_i32()? }
+            2i32 => { h.encoding = c.read_i32()? }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    h
+}
+
+priv fn read_data_page_v2(mut c: ThriftCursor) -> ParquetDataPageHeaderV2 fails { CorpusError } {
+    let h = ParquetDataPageHeaderV2 {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { h.num_values = c.read_i32()? }
+            2i32 => { h.num_nulls = c.read_i32()? }
+            3i32 => { h.num_rows = c.read_i32()? }
+            4i32 => { h.encoding = c.read_i32()? }
+            5i32 => { h.def_levels_byte_length = c.read_i32()? }
+            6i32 => { h.rep_levels_byte_length = c.read_i32()? }
+            7i32 => { h.is_compressed = ft == 1u8 }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    h
+}
+
+/// Parse one Parquet `PageHeader` at `pos` inside `buf`, returning `(header, next_pos)`.
+pub fn parse_parquet_page_header(buf: [u8], pos: u64) -> (ParquetPageHeader, u64) fails { CorpusError } {
+    let c = ThriftCursor { data: buf[pos..buf.len()].to_vec(), pos: 0u64 }
+    let ph = ParquetPageHeader {}
+    let last = 0i32
+    while c.next_field(mut last)? is .Some((fid, ft)) {
+        match fid {
+            1i32 => { ph.page_type = c.read_i32()? }
+            2i32 => { ph.uncompressed_page_size = c.read_i32()? }
+            3i32 => { ph.compressed_page_size = c.read_i32()? }
+            5i32 => { ph.data_v1 = .Some(read_data_page_v1(mut c)?) }
+            7i32 => { ph.dict = .Some(read_dict_page_header(mut c)?) }
+            8i32 => { ph.data_v2 = .Some(read_data_page_v2(mut c)?) }
+            _ => c.skip_value(ft, 0u64)?
+        }
+    }
+    (move ph, pos + c.pos)
+}

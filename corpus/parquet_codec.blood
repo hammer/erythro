@@ -1,0 +1,162 @@
+namespace corpus
+
+/// Pure-Blood Snappy block decompressor (RFC / Google Snappy format).
+pub fn snappy_decompress(src: [u8], max_out: u64) -> Vec<u8> fails { CorpusError } {
+    let n = src.len()
+    let pos = 0u64
+    let expected = 0u64
+    let shift = 0u64
+    loop {
+        if pos >= n || shift >= 64u64 {
+            fail .InvalidFormat { msg: "truncated Snappy uncompressed length" }
+        }
+        let b = src[pos]
+        pos += 1u64
+        expected |= (b & 127u8).to_u64() << shift
+        if (b & 128u8) == 0u8 { break }
+        shift += 7u64
+    }
+    if expected > max_out {
+        fail .InvalidFormat { msg: "Snappy output length $expected exceeds limit $max_out" }
+    }
+    let out = Vec.with_capacity<u8>(expected)
+    while pos < n {
+        let tag = src[pos]
+        pos += 1u64
+        let kind = tag & 3u8
+        if kind == 0u8 {
+            // Literal run.
+            let len_code = (tag >> 2u8).to_u64()
+            let lit_len = if len_code < 60u64 {
+                len_code + 1u64
+            } else {
+                let extra = len_code - 59u64
+                if pos + extra > n { fail .InvalidFormat { msg: "truncated Snappy literal length" } }
+                let v = 0u64
+                for k in 0u64..extra {
+                    v |= src[pos + k].to_u64() << (k * 8u64)
+                }
+                pos += extra
+                v + 1u64
+            }
+            if pos + lit_len > n || out.len() + lit_len > expected {
+                fail .InvalidFormat { msg: "Snappy literal exceeds bounds" }
+            }
+            for k in 0u64..lit_len { out.push(src[pos + k]) }
+            pos += lit_len
+        } else {
+            // Backreference copy (1-, 2-, or 4-byte offset).
+            let (copy_len, offset): (u64, u64) = if kind == 1u8 {
+                if pos >= n { fail .InvalidFormat { msg: "truncated Snappy 1-byte copy" } }
+                let clen = ((tag >> 2u8) & 7u8).to_u64() + 4u64
+                let off = (((tag >> 5u8) & 7u8).to_u64() << 8u64) | src[pos].to_u64()
+                pos += 1u64
+                (clen, off)
+            } else if kind == 2u8 {
+                if pos + 2u64 > n { fail .InvalidFormat { msg: "truncated Snappy 2-byte copy" } }
+                let clen = (tag >> 2u8).to_u64() + 1u64
+                let off = src[pos].to_u64() | (src[pos + 1u64].to_u64() << 8u64)
+                pos += 2u64
+                (clen, off)
+            } else {
+                if pos + 4u64 > n { fail .InvalidFormat { msg: "truncated Snappy 4-byte copy" } }
+                let clen = (tag >> 2u8).to_u64() + 1u64
+                let off = src[pos].to_u64() | (src[pos + 1u64].to_u64() << 8u64) | (src[pos + 2u64].to_u64() << 16u64) | (src[pos + 3u64].to_u64() << 24u64)
+                pos += 4u64
+                (clen, off)
+            }
+            if offset == 0u64 || offset > out.len() || out.len() + copy_len > expected {
+                fail .InvalidFormat { msg: "invalid Snappy copy offset $offset / len $copy_len" }
+            }
+            for _ in 0u64..copy_len {
+                let b = out[out.len() - offset]
+                out.push(b)
+            }
+        }
+    }
+    if out.len() != expected {
+        fail .InvalidFormat { msg: "Snappy output size mismatch: got ${out.len()}, expected $expected" }
+    }
+    out
+}
+
+/// Pure-Blood LZ4 raw block decompressor (Parquet `LZ4_RAW`).
+pub fn lz4_raw_decompress(src: [u8], expected: u64) -> Vec<u8> fails { CorpusError } {
+    let n = src.len()
+    let pos = 0u64
+    let out = Vec.with_capacity<u8>(expected)
+    while pos < n {
+        let token = src[pos]
+        pos += 1u64
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            loop {
+                if pos >= n { fail .InvalidFormat { msg: "truncated LZ4 literal extension" } }
+                let add = src[pos].to_u64()
+                pos += 1u64
+                lit_len += add
+                if add < 255u64 { break }
+            }
+        }
+        if pos + lit_len > n || out.len() + lit_len > expected {
+            fail .InvalidFormat { msg: "LZ4 literal exceeds bounds" }
+        }
+        for k in 0u64..lit_len { out.push(src[pos + k]) }
+        pos += lit_len
+        if pos >= n { break }
+
+        if pos + 2u64 > n { fail .InvalidFormat { msg: "truncated LZ4 match offset" } }
+        let offset = src[pos].to_u64() | (src[pos + 1u64].to_u64() << 8u64)
+        pos += 2u64
+        let match_len = (token & 15u8).to_u64() + 4u64
+        if (token & 15u8) == 15u8 {
+            loop {
+                if pos >= n { fail .InvalidFormat { msg: "truncated LZ4 match extension" } }
+                let add = src[pos].to_u64()
+                pos += 1u64
+                match_len += add
+                if add < 255u64 { break }
+            }
+        }
+        if offset == 0u64 || offset > out.len() || out.len() + match_len > expected {
+            fail .InvalidFormat { msg: "invalid LZ4 match offset $offset / len $match_len" }
+        }
+        for _ in 0u64..match_len {
+            let b = out[out.len() - offset]
+            out.push(b)
+        }
+    }
+    if out.len() != expected {
+        fail .InvalidFormat { msg: "LZ4_RAW output size mismatch: got ${out.len()}, expected $expected" }
+    }
+    out
+}
+
+/// Decompress one Parquet page payload according to its `CompressionCodec` enum value.
+pub fn decompress_parquet_page(codec: i32, src: [u8], uncompressed_size: u64) -> Vec<u8> fails { CorpusError } {
+    if codec == PQ_CODEC_UNCOMPRESSED {
+        if src.len() != uncompressed_size {
+            fail .InvalidFormat { msg: "uncompressed Parquet page size mismatch" }
+        }
+        return src.to_vec()
+    }
+    if codec == PQ_CODEC_SNAPPY {
+        return snappy_decompress(src, uncompressed_size)?
+    }
+    if codec == PQ_CODEC_GZIP {
+        let out = std.compress.gzip.decompress(src, uncompressed_size + 64u64) catch {
+            e => fail .InvalidFormat { msg: "Parquet GZIP decompress failed: $e" }
+        }
+        return move out
+    }
+    if codec == PQ_CODEC_ZSTD {
+        let out = std.compress.zstd.decompress(src, uncompressed_size + 64u64) catch {
+            e => fail .InvalidFormat { msg: "Parquet ZSTD decompress failed: $e" }
+        }
+        return move out
+    }
+    if codec == PQ_CODEC_LZ4_RAW {
+        return lz4_raw_decompress(src, uncompressed_size)?
+    }
+    fail .Unsupported { msg: "unsupported Parquet compression codec: $codec" }
+}

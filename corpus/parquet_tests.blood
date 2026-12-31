@@ -1,0 +1,402 @@
+namespace corpus
+
+// Minimal Thrift Compact writer helpers used only by unit tests to synthesize real Parquet files.
+priv fn tc_varint(mut out: Vec<u8>, val: u64) {
+    let v = val
+    loop {
+        let b = (v & 127u64).to_u8()
+        v >>= 7u64
+        if v == 0u64 {
+            out.push(b)
+            return
+        }
+        out.push(b | 128u8)
+    }
+}
+
+priv fn tc_zigzag(v: i64) -> u64 {
+    if v >= 0i64 { (v.to_u64()) << 1u64 } else { (((-v - 1i64).to_u64()) << 1u64) | 1u64 }
+}
+
+priv fn tc_field(mut out: Vec<u8>, mut last_id: i32, fid: i32, ftype: u8) {
+    let delta = fid - last_id
+    if delta > 0i32 && delta < 16i32 {
+        out.push(((delta.to_u8()) << 4u8) | ftype)
+    } else {
+        out.push(ftype)
+        tc_varint(mut out, tc_zigzag(fid.to_i64()))
+    }
+    last_id = fid
+}
+
+priv fn tc_i32(mut out: Vec<u8>, mut last_id: i32, fid: i32, val: i32) {
+    tc_field(mut out, mut last_id, fid, 5u8)
+    tc_varint(mut out, tc_zigzag(val.to_i64()))
+}
+
+priv fn tc_i64(mut out: Vec<u8>, mut last_id: i32, fid: i32, val: i64) {
+    tc_field(mut out, mut last_id, fid, 6u8)
+    tc_varint(mut out, tc_zigzag(val))
+}
+
+priv fn tc_bytes(mut out: Vec<u8>, mut last_id: i32, fid: i32, bytes: [u8]) {
+    tc_field(mut out, mut last_id, fid, 8u8)
+    tc_varint(mut out, bytes.len())
+    for b in bytes { out.push(b) }
+}
+
+priv fn tc_list_hdr(mut out: Vec<u8>, count: u64, elem_type: u8) {
+    if count < 15u64 {
+        out.push((count.to_u8() << 4u8) | elem_type)
+    } else {
+        out.push(240u8 | elem_type)
+        tc_varint(mut out, count)
+    }
+}
+
+/// Minimal Snappy encoder (literals + optional copy) for testing Snappy decompression.
+priv fn snappy_encode_literal(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    tc_varint(mut out, src.len())
+    if !src.is_empty() {
+        let n = src.len()
+        if n <= 60u64 {
+            out.push(((n - 1u64).to_u8()) << 2u8)
+        } else {
+            out.push(60u8 << 2u8)
+            out.push((n - 1u64).to_u8())
+        }
+        for b in src { out.push(b) }
+    }
+    out
+}
+
+priv fn encode_plain_strings(items: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in items {
+        let bs = std.bytes.of_str(s)
+        out.push_u32_le(bs.len().to_u32())
+        for b in bs { out.push(b) }
+    }
+    out
+}
+
+priv fn encode_plain_f64_list(items: [f64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in items { out.push_u64_le(v.to_bits()) }
+    out
+}
+
+priv fn compress_for_test(codec: i32, raw: [u8]) -> Vec<u8> {
+    if codec == PQ_CODEC_UNCOMPRESSED { return raw.to_vec() }
+    if codec == PQ_CODEC_SNAPPY { return snappy_encode_literal(raw) }
+    if codec == PQ_CODEC_GZIP { return std.compress.gzip.compress(raw) }
+    if codec == PQ_CODEC_ZSTD { return std.compress.zstd.compress(raw) }
+    raw.to_vec()
+}
+
+priv fn write_data_page_v1(mut buf: Vec<u8>, codec: i32, num_values: i32, encoding: i32, payload: [u8]) {
+    let comp = compress_for_test(codec, payload)
+    let hdr: Vec<u8> = []
+    let last = 0i32
+    tc_i32(mut hdr, mut last, 1i32, PQ_PAGE_DATA)
+    tc_i32(mut hdr, mut last, 2i32, payload.len().to_i32())
+    tc_i32(mut hdr, mut last, 3i32, comp.len().to_i32())
+    tc_field(mut hdr, mut last, 5i32, 12u8)
+    let dlast = 0i32
+    tc_i32(mut hdr, mut dlast, 1i32, num_values)
+    tc_i32(mut hdr, mut dlast, 2i32, encoding)
+    tc_i32(mut hdr, mut dlast, 3i32, PQ_ENC_RLE)
+    tc_i32(mut hdr, mut dlast, 4i32, PQ_ENC_RLE)
+    hdr.push(0u8)
+    hdr.push(0u8)
+    for b in hdr { buf.push(b) }
+    for b in comp { buf.push(b) }
+}
+
+priv fn write_dict_page(mut buf: Vec<u8>, codec: i32, num_values: i32, payload: [u8]) {
+    let comp = compress_for_test(codec, payload)
+    let hdr: Vec<u8> = []
+    let last = 0i32
+    tc_i32(mut hdr, mut last, 1i32, PQ_PAGE_DICTIONARY)
+    tc_i32(mut hdr, mut last, 2i32, payload.len().to_i32())
+    tc_i32(mut hdr, mut last, 3i32, comp.len().to_i32())
+    tc_field(mut hdr, mut last, 7i32, 12u8)
+    let dlast = 0i32
+    tc_i32(mut hdr, mut dlast, 1i32, num_values)
+    tc_i32(mut hdr, mut dlast, 2i32, PQ_ENC_PLAIN)
+    hdr.push(0u8)
+    hdr.push(0u8)
+    for b in hdr { buf.push(b) }
+    for b in comp { buf.push(b) }
+}
+
+priv fn write_column_meta(
+    mut out: Vec<u8>,
+    phys_type: i32,
+    name: str,
+    codec: i32,
+    num_values: i64,
+    comp_size: i64,
+    data_offset: i64,
+    dict_offset: Option<i64>,
+    max_f64: Option<f64>,
+) {
+    let last = 0i32
+    tc_i32(mut out, mut last, 1i32, phys_type)
+    tc_field(mut out, mut last, 3i32, 9u8)
+    tc_list_hdr(mut out, 1u64, 8u8)
+    let nb = std.bytes.of_str(name)
+    tc_varint(mut out, nb.len())
+    for b in nb { out.push(b) }
+    tc_i32(mut out, mut last, 4i32, codec)
+    tc_i64(mut out, mut last, 5i32, num_values)
+    tc_i64(mut out, mut last, 6i32, comp_size)
+    tc_i64(mut out, mut last, 7i32, comp_size)
+    tc_i64(mut out, mut last, 9i32, data_offset)
+    if dict_offset is .Some(doff) { tc_i64(mut out, mut last, 11i32, doff) }
+    if max_f64 is .Some(mx) {
+        tc_field(mut out, mut last, 12i32, 12u8)
+        let slast = 0i32
+        let mb: Vec<u8> = []
+        mb.push_u64_le(mx.to_bits())
+        tc_bytes(mut out, mut slast, 5i32, mb)
+        out.push(0u8)
+    }
+    out.push(0u8)
+}
+
+/// Build a complete 2-row-group Parquet file with optional text + score columns,
+/// exercising dictionary encoding, nulls, codecs, and row-group min/max pruning.
+priv fn build_test_parquet(codec: i32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_str("PAR1")
+
+    // Row group 0 (scores max = 0.2 -> will be PRUNED when min_score = 0.5!).
+    // Deliberately put invalid text bytes? No, keep valid rows so both unfiltered & filtered tests work.
+    let rg0_text_off = buf.len().to_i64()
+    let rg0_t_raw = encode_plain_strings(["low zero", "low one"])
+    // Optional column: def levels = [1, 1] -> RLE run of 2 ones: header=(2<<1)=4, val=1 -> [4, 1]
+    let rg0_t_page: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 4u8, 1u8]
+    for b in rg0_t_raw { rg0_t_page.push(b) }
+    write_data_page_v1(mut buf, codec, 2i32, PQ_ENC_PLAIN, rg0_t_page)
+    let rg0_text_sz = buf.len().to_i64() - rg0_text_off
+
+    let rg0_score_off = buf.len().to_i64()
+    write_data_page_v1(mut buf, codec, 2i32, PQ_ENC_PLAIN, encode_plain_f64_list([0.1f64, 0.2f64]))
+    let rg0_score_sz = buf.len().to_i64() - rg0_score_off
+
+    // Row group 1 (3 rows: doc0, NULL, doc2; dictionary-encoded text + required f64 score).
+    let rg1_dict_off = buf.len().to_i64()
+    write_dict_page(mut buf, codec, 2i32, encode_plain_strings(["0 1 2", "3 4 5"]))
+    let rg1_data_off = buf.len().to_i64()
+    // Def levels for 3 rows: [1, 0, 1] -> bit-packed 1 group of 8 (header=(1<<1)|1=3, byte=0b00000101=5)
+    // Dictionary indices for 2 non-null rows: [0, 1] -> bit_width=1, bit-packed 1 group: header=3, byte=0b00000010=2
+    let rg1_t_page: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 3u8, 5u8, 1u8, 3u8, 2u8]
+    write_data_page_v1(mut buf, codec, 3i32, PQ_ENC_RLE_DICTIONARY, rg1_t_page)
+    let rg1_text_sz = buf.len().to_i64() - rg1_dict_off
+
+    let rg1_score_off = buf.len().to_i64()
+    write_data_page_v1(mut buf, codec, 3i32, PQ_ENC_PLAIN, encode_plain_f64_list([0.9f64, 0.8f64, 0.7f64]))
+    let rg1_score_sz = buf.len().to_i64() - rg1_score_off
+
+    // Footer FileMetaData
+    let footer: Vec<u8> = []
+    let flast = 0i32
+    tc_i32(mut footer, mut flast, 1i32, 1i32)
+
+    // Schema: root (2 children), text (OPTIONAL BYTE_ARRAY), score (REQUIRED DOUBLE)
+    tc_field(mut footer, mut flast, 2i32, 9u8)
+    tc_list_hdr(mut footer, 3u64, 12u8)
+    let s0 = 0i32
+    tc_bytes(mut footer, mut s0, 4i32, std.bytes.of_str("root"))
+    tc_i32(mut footer, mut s0, 5i32, 2i32)
+    footer.push(0u8)
+
+    let s1 = 0i32
+    tc_i32(mut footer, mut s1, 1i32, PQ_TYPE_BYTE_ARRAY)
+    tc_i32(mut footer, mut s1, 3i32, PQ_REP_OPTIONAL)
+    tc_bytes(mut footer, mut s1, 4i32, std.bytes.of_str("text"))
+    footer.push(0u8)
+
+    let s2 = 0i32
+    tc_i32(mut footer, mut s2, 1i32, PQ_TYPE_DOUBLE)
+    tc_i32(mut footer, mut s2, 3i32, PQ_REP_REQUIRED)
+    tc_bytes(mut footer, mut s2, 4i32, std.bytes.of_str("score"))
+    footer.push(0u8)
+
+    tc_i64(mut footer, mut flast, 3i32, 5i64)
+
+    // 2 RowGroups
+    tc_field(mut footer, mut flast, 4i32, 9u8)
+    tc_list_hdr(mut footer, 2u64, 12u8)
+
+    // RG 0
+    let rg0l = 0i32
+    tc_field(mut footer, mut rg0l, 1i32, 9u8)
+    tc_list_hdr(mut footer, 2u64, 12u8)
+    let c00 = 0i32
+    tc_field(mut footer, mut c00, 3i32, 12u8)
+    write_column_meta(mut footer, PQ_TYPE_BYTE_ARRAY, "text", codec, 2i64, rg0_text_sz, rg0_text_off, .None, .None)
+    footer.push(0u8)
+    let c01 = 0i32
+    tc_field(mut footer, mut c01, 3i32, 12u8)
+    write_column_meta(mut footer, PQ_TYPE_DOUBLE, "score", codec, 2i64, rg0_score_sz, rg0_score_off, .None, .Some(0.2f64))
+    footer.push(0u8)
+    tc_i64(mut footer, mut rg0l, 3i32, 2i64)
+    footer.push(0u8)
+
+    // RG 1
+    let rg1l = 0i32
+    tc_field(mut footer, mut rg1l, 1i32, 9u8)
+    tc_list_hdr(mut footer, 2u64, 12u8)
+    let c10 = 0i32
+    tc_field(mut footer, mut c10, 3i32, 12u8)
+    write_column_meta(mut footer, PQ_TYPE_BYTE_ARRAY, "text", codec, 3i64, rg1_text_sz, rg1_data_off, .Some(rg1_dict_off), .None)
+    footer.push(0u8)
+    let c11 = 0i32
+    tc_field(mut footer, mut c11, 3i32, 12u8)
+    write_column_meta(mut footer, PQ_TYPE_DOUBLE, "score", codec, 3i64, rg1_score_sz, rg1_score_off, .None, .Some(0.9f64))
+    footer.push(0u8)
+    tc_i64(mut footer, mut rg1l, 3i32, 3i64)
+    footer.push(0u8)
+
+    footer.push(0u8)
+    for b in footer { buf.push(b) }
+    buf.push_u32_le(footer.len().to_u32())
+    buf.push_str("PAR1")
+    buf
+}
+
+test "snappy and lz4_raw codecs handle literals and overlapping backreferences" {
+    // Snappy: uncompressed len=10, literal "ab" (len 2 -> tag 1<<2=4), 1-byte copy len=8 (4+4 -> tag ((4<<2)|1)=17), offset=2 -> "ababababab"
+    let sn_in: Vec<u8> = [10u8, 4u8, 97u8, 98u8, 17u8, 2u8]
+    let sn_out = snappy_decompress(sn_in, 64u64)?
+    assert sn_out == std.bytes.of_str("ababababab")
+
+    // LZ4_RAW: token (lit=2 << 4) | (match=6-4=2) = 0x22, "xy", offset=2 LE (0x02, 0x00) -> "xyxyxyxy" (8 bytes)
+    let lz_in: Vec<u8> = [0x22u8, 120u8, 121u8, 2u8, 0u8]
+    let lz_out = lz4_raw_decompress(lz_in, 8u64)?
+    assert lz_out == std.bytes.of_str("xyxyxyxy")
+}
+
+test "parquet reader decodes uncompressed, snappy, gzip, and zstd with dictionary, nulls, and pruning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("erythro-pq-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        for codec in [PQ_CODEC_UNCOMPRESSED, PQ_CODEC_SNAPPY, PQ_CODEC_GZIP, PQ_CODEC_ZSTD] {
+            let p = "$dir/c_$codec.parquet"
+            std.sys.Fs.write(p, build_test_parquet(codec))?
+
+            // Unfiltered: gets all 4 non-null texts across both row groups!
+            let all_docs: Vec<str> = []
+            stream_document_batches([p.clone()], SourceFilter {}, 16u64, 65536u64) { batch =>
+                for d in batch { all_docs.push(d.clone()) }
+                true
+            }?
+            assert all_docs == ["low zero", "low one", "0 1 2", "3 4 5"]
+
+            // Filtered with min_score=0.5: prunes RG 0 via stats and skips NULL row in RG 1!
+            let filt = SourceFilter { filter_field: "score", min_score: .Some(0.5f64) }
+            let hi_docs: Vec<str> = []
+            stream_document_batches([p], filt, 16u64, 65536u64) { batch =>
+                for d in batch { hi_docs.push(d.clone()) }
+                true
+            }?
+            assert hi_docs == ["0 1 2", "3 4 5"]
+        }
+    }
+}
+
+test "parquet DELTA_LENGTH_BYTE_ARRAY and end-to-end prepare_corpus on parquet shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("erythro-pq-pack-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        // Test DELTA_LENGTH_BYTE_ARRAY decoding directly:
+        // 3 strings: ["hi", "there", "world!"] -> lengths [2, 5, 6]
+        // Delta binary packed: block_size=128, miniblocks=4, total=3, first=2 (zigzag=4),
+        // min_delta=1 (zigzag=2), bit_widths=[2, 0, 0, 0], deltas=[2 (5-2-1), 0 (6-5-1)] -> byte 0b00000010 = 2, padded to 8 bytes (32 values * 2 bits = 8 bytes).
+        let dlba: Vec<u8> = [
+            128u8, 1u8, 4u8, 3u8, 4u8,
+            2u8, 2u8, 0u8, 0u8, 0u8,
+            2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for b in std.bytes.of_str("hithereworld!") { dlba.push(b) }
+        let pos = 0u64
+        let decoded = decode_delta_length_byte_arrays(dlba, mut pos, 3u64)?
+        assert decoded.len() == 3u64
+        assert std.bytes.to_str(decoded[0u64])? == "hi"
+        assert std.bytes.to_str(decoded[1u64])? == "there"
+        assert std.bytes.to_str(decoded[2u64])? == "world!"
+
+        // Pack directly from a directory of ZSTD-compressed .parquet shards via prepare_corpus!
+        let tok_path = "$dir/tokenizer.json"
+        write_test_tokenizer(tok_path)?
+        let pq_dir = "$dir/pq_data"
+        std.sys.Fs.make_dir_all(pq_dir)?
+
+        // Write 2 parquet shards with distinct documents for train & validation.
+        let p0 = "$pq_dir/part_0.parquet"
+        std.sys.Fs.write(p0, build_test_parquet(PQ_CODEC_ZSTD))?
+        let p1 = "$pq_dir/part_1.parquet"
+        // Build a second parquet file with distinct tokens for validation!
+        let buf: Vec<u8> = []
+        buf.push_str("PAR1")
+        let t_off = buf.len().to_i64()
+        let t_raw = encode_plain_strings(["6 7 8 9 10", "11 12 13 14 15"])
+        write_data_page_v1(mut buf, PQ_CODEC_SNAPPY, 2i32, PQ_ENC_PLAIN, t_raw)
+        let t_sz = buf.len().to_i64() - t_off
+        let footer: Vec<u8> = []
+        let flast = 0i32
+        tc_i32(mut footer, mut flast, 1i32, 1i32)
+        tc_field(mut footer, mut flast, 2i32, 9u8)
+        tc_list_hdr(mut footer, 2u64, 12u8)
+        let s0 = 0i32
+        tc_bytes(mut footer, mut s0, 4i32, std.bytes.of_str("root"))
+        tc_i32(mut footer, mut s0, 5i32, 1i32)
+        footer.push(0u8)
+        let s1 = 0i32
+        tc_i32(mut footer, mut s1, 1i32, PQ_TYPE_BYTE_ARRAY)
+        tc_i32(mut footer, mut s1, 3i32, PQ_REP_REQUIRED)
+        tc_bytes(mut footer, mut s1, 4i32, std.bytes.of_str("text"))
+        footer.push(0u8)
+        tc_i64(mut footer, mut flast, 3i32, 2i64)
+        tc_field(mut footer, mut flast, 4i32, 9u8)
+        tc_list_hdr(mut footer, 1u64, 12u8)
+        let rgl = 0i32
+        tc_field(mut footer, mut rgl, 1i32, 9u8)
+        tc_list_hdr(mut footer, 1u64, 12u8)
+        let c0 = 0i32
+        tc_field(mut footer, mut c0, 3i32, 12u8)
+        write_column_meta(mut footer, PQ_TYPE_BYTE_ARRAY, "text", PQ_CODEC_SNAPPY, 2i64, t_sz, t_off, .None, .None)
+        footer.push(0u8)
+        tc_i64(mut footer, mut rgl, 3i32, 2i64)
+        footer.push(0u8)
+        footer.push(0u8)
+        for b in footer { buf.push(b) }
+        buf.push_u32_le(footer.len().to_u32())
+        buf.push_str("PAR1")
+        std.sys.Fs.write(p1, buf)?
+
+        let out_dir = "$dir/pq_packed"
+        let manifest = prepare_corpus(PrepareConfig {
+            tokenizer: tok_path,
+            data: pq_dir,
+            out: out_dir.clone(),
+            steps: 1u64,
+            batch: 1u64,
+            length: 6u64,
+        })?
+        assert manifest.train.tokens >= 7u64
+        assert manifest.validation.tokens >= 7u64
+        let stream = TokenStream.open_manifest(
+            "$out_dir/manifest.json",
+            StreamConfig { batch: 1u64, length: 6u64, vocab: 102u64, steps: 1u64, lookahead: true, pack_segments: true }
+        )?
+        assert stream.train_batch(1u64)?.tokens.len() == 7u64
+    }
+}
