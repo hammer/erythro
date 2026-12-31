@@ -1,0 +1,14 @@
+{
+  "training": {
+    "compute": "fp32",
+    "donate": true,
+    "audit": true,
+    "balance": 0.01,
+    "model": {
+      "hidden": 8,
+      "variants": {"moe_experts": 4, "moe_top_k": 2, "moe_shared_hidden": 8}
+    }
+  },
+  "trial": {"steps": 8, "seeds": [31, 17, 37], "data_seed": 7},
+  "validate_every": 4
+}

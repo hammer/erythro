@@ -1,0 +1,180 @@
+"""Exercise Rill's executable, checkpoint contract and NumPy interoperability."""
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+import zlib
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+RILL = HERE / "run"
+ERYTHRO = HERE.parent / "erythro"
+
+
+def invoke(work, *args, reject=False):
+    result = subprocess.run(args, cwd=work, text=True, capture_output=True)
+    if reject:
+        if result.returncode <= 0 or "StorageError" not in result.stderr:
+            raise AssertionError(f"expected checkpoint rejection: {result.stderr}")
+        return
+    if result.returncode:
+        raise RuntimeError(f"{args[:2]} failed: {result.stderr}")
+    return json.loads(result.stdout)
+
+
+def check_routes(directory, steps, k):
+    files = sorted(directory.glob("*.npz"))
+    names = [f"step-{i:08d}.npz" for i in range(1, steps + 1)]
+    np.testing.assert_equal([f.name for f in files], names)
+    for path in files:
+        with np.load(path, allow_pickle=False) as data:
+            np.testing.assert_equal(sorted(data.files), ["expert_ids", "gate_weights"])
+            ids, weights = data["expert_ids"], data["gate_weights"]
+        for array, dtype in [(ids, np.int32), (weights, np.float32)]:
+            np.testing.assert_equal(array.dtype, np.dtype(dtype))
+            np.testing.assert_equal(array.shape, (2, 2, 8, k))
+        if np.any((ids < 0) | (ids >= 4)) or np.any(np.diff(ids) == 0):
+            raise AssertionError(f"invalid/repeated expert IDs in {path.name}")
+        if not np.all((weights >= 0) & (weights <= 1)):
+            raise AssertionError(f"invalid gate weights in {path.name}")
+        if k > 1:
+            np.testing.assert_allclose(weights.sum(-1), 1, atol=2e-6, rtol=0)
+        elif not np.any((weights > 0) & (weights < 1)):
+            raise AssertionError("top-one sigmoid weights were lost")
+    return [path.read_bytes() for path in files]
+
+
+def losses(run):
+    return [run["initial_loss"], *(s["train_loss"] for s in run["steps"]), run["loss"]]
+
+
+def check_resume(work, train):
+    source, held = work / "train", work / "held"
+    source.write_bytes(bytes(range(80)))
+    held.write_bytes(bytes(range(160, 176)))
+    trial = dict(steps=5, seeds=[17], files=[source.name, held.name])
+    variants = dict(moe_experts=4, moe_top_k=2, moe_dense_layers=1)
+    model = dict(layers=3, batch=2, length=8, vocab=256, variants=variants)
+    cfg = dict(compute="fp32", donate=True, audit=True, model=model)
+    traced = cfg | dict(trace_routes=True)
+    recipe = dict(
+        training=traced, trial=trial, validate_every=2, routes="full", checkpoint="end"
+    )
+    plan = invoke(work, RILL, "plan", json.dumps(recipe))
+    np.testing.assert_equal(plan["route_bytes_per_update"], 2 * 2 * 8 * 2 * 8)
+    np.testing.assert_equal(plan["train_tokens"], 80)
+    np.testing.assert_equal(plan["scored_targets_per_batch"], 14)
+    report = train(recipe)
+    np.testing.assert_equal(report["plan"], plan)
+    (full,) = report["runs"]
+    split = recipe | dict(routes="split", checkpoint="start", stop_after=2)
+    (first,) = train(split)["runs"]
+    resume = recipe | dict(routes="split", checkpoint="resumed", resume="start")
+    (rest,) = train(resume)["runs"]
+    np.testing.assert_equal(rest["start"], 2)
+    np.testing.assert_equal(first["loss"], rest["initial_loss"])
+    np.testing.assert_equal(rest["loss"], full["loss"])
+    combined = first["steps"] + rest["steps"]
+    np.testing.assert_equal([s["step"] for s in combined], [1, 2, 3, 4, 5])
+    for key in ("train_loss", "learning_rate", "gradient_norm", "validation"):
+        np.testing.assert_equal(
+            [s[key] for s in combined], [s[key] for s in full["steps"]]
+        )
+    np.testing.assert_equal(
+        [s["step"] for s in combined if s["validation"] is not None], [2, 4, 5]
+    )
+    if (work / "resumed").read_bytes() != (work / "end").read_bytes():
+        raise AssertionError("restart changed final parameters or optimizer state")
+    if check_routes(work / "full", 5, 2) != check_routes(work / "split", 5, 2):
+        raise AssertionError("restart changed routing traces")
+    (plain,) = train(dict(training=cfg, trial=trial))["runs"]
+    np.testing.assert_allclose(losses(full), losses(plain), rtol=2e-5, atol=2e-6)
+    np.testing.assert_equal(plain["expert_counts"], full["expert_counts"])
+    for i in (1, 2):
+        np.testing.assert_equal(
+            sum(full["expert_counts"][f"model.layers.{i}.mlp.counts"]), 32
+        )
+
+    train(resume | dict(training=traced | dict(z_loss=0.02)), reject=True)
+    # Mutate an unseen training row at the same path and length.
+    source.write_bytes(bytes(range(79)) + b"\xff")
+    train(resume, reject=True)
+    source.write_bytes(bytes(range(80)))
+    raw = bytearray((work / "start").read_bytes())
+    (work / "bad").write_bytes(raw[:-1])
+    train(resume | dict(resume="bad"), reject=True)
+    raw[-5] ^= 1
+    (work / "bad").write_bytes(raw)
+    train(resume | dict(resume="bad"), reject=True)
+    struct.pack_into("<f", raw, len(raw) - 8, float("nan"))
+    struct.pack_into("<I", raw, len(raw) - 4, zlib.crc32(raw[:-4]))
+    (work / "bad").write_bytes(raw)
+    train(resume | dict(resume="bad"), reject=True)
+
+    held.write_bytes(bytes(range(192, 208)))
+    (changed,) = train(dict(training=cfg, trial=trial))["runs"]
+    np.testing.assert_equal(losses(changed)[1:-1], losses(plain)[1:-1])
+    if changed["loss"] == plain["loss"]:
+        raise AssertionError("scoring ignored the changed held-out file")
+    top_one = model | dict(variants=variants | dict(moe_top_k=1))
+    train(
+        dict(training=traced | dict(model=top_one), trial=dict(steps=1), routes="one")
+    )
+    check_routes(work / "one", 1, 1)
+    return full["loss"]
+
+
+def check_scan(work, train, directory, cuda):
+    variants = dict(moe_experts=4, moe_top_k=2, moe_shared_hidden=8)
+    cfg = dict(
+        compute="bf16",
+        donate=True,
+        audit=True,
+        scan_layers=True,
+        microbatches=2,
+        model=dict(hidden=8, variants=variants),
+    )
+    trial = dict(steps=3, seeds=[31, 17], data_seed=7)
+    runs = train(dict(training=cfg, trial=trial))["runs"]
+    np.testing.assert_equal([x["seed"] for x in runs], trial["seeds"])
+    compare = not cuda and ERYTHRO.is_file()
+    if compare:
+        native = invoke(
+            work, ERYTHRO, "native", directory, json.dumps(cfg), json.dumps(trial)
+        )
+        for run, ref in zip(runs, native["trials"], strict=True):
+            np.testing.assert_equal(run["expert_counts"], ref["expert_counts"])
+            np.testing.assert_equal(
+                [
+                    run["seed"],
+                    run["initial_loss"],
+                    run["loss"],
+                    run["steps"][-1]["train_loss"],
+                ],
+                [ref[k] for k in ("seed", "initial_loss", "loss", "last_train_loss")],
+            )
+    return compare
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pjrt-dir", type=Path, required=True)
+    parser.add_argument("--cuda", action="store_true")
+    args = parser.parse_args()
+    directory = args.pjrt_dir.resolve()
+    command = "train-cuda" if args.cuda else "train"
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+
+        def train(recipe, reject=False):
+            return invoke(
+                work, RILL, command, directory, json.dumps(recipe), reject=reject
+            )
+
+        final = check_resume(work, train)
+        compared = check_scan(work, train, directory, args.cuda)
+    print(json.dumps(dict(command=command, restart_loss=final, native_parity=compared)))

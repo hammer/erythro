@@ -17,3 +17,5 @@ __pycache__/
 /_erythro_pjrt*.so
 /.venv-pjrt/
 /.pjrt/
+/rill/run
+/rill/out/

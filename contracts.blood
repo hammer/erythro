@@ -19,6 +19,17 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
         return .Some("microbatches must be a positive divisor of model.batch (${c.model.batch})")
     }
     if c.microbatches > 2147483647 { return .Some("microbatches must fit an i32 loop counter") }
+    if !std.f32.is_finite(c.balance) || c.balance < 0.0 { return .Some("balance must be finite and nonnegative") }
+    if c.trace_routes || c.balance > 0.0 {
+        if c.model.variants.moe_experts == 0 {
+            return .Some("trace_routes and balance require model.variants.moe_experts")
+        }
+        if c.scan_layers || c.remat_layers {
+            return .Some("trace_routes and balance require scan_layers and remat_layers off")
+        }
+        if !c.axes.is_empty() { return .Some("trace_routes and balance require one device with empty axes") }
+        if c.trace_routes && c.microbatches > 1 { return .Some("trace_routes requires microbatches = 1") }
+    }
     if c.scan_layers && c.model.layers > 2147483647 { return .Some("model.layers must fit an i32 scan counter") }
     if c.scan_layers && c.remat_layers { return .Some("choose one of scan_layers and remat_layers") }
     if c.scan_layers && c.model.variants.moe_dense_layers > 0 {

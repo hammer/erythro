@@ -1,0 +1,17 @@
+namespace erythro
+
+/// PithTrain microbatch objective for FP32 probabilities [tokens, experts]
+/// and selected IDs [tokens, k]. Only the probabilities carry gradients.
+pub fn balance_objective(scores: Tensor, ids: Tensor) -> Tensor needs { Trace } {
+    assert scores.rank() == 2 && scores.dtype() == .F32
+    assert ids.rank() == 2 && ids.dtype() == .I32
+    let tokens = scores.shape()[0]
+    let experts = scores.shape()[1]
+    let k = ids.shape()[1]
+    assert tokens > 0 && tokens == ids.shape()[0] && tokens <= 2147483647
+    assert k > 0 && k <= experts
+    let counts = assignment_counts(ids, experts).cast(.F32).stop()
+    let fraction = counts.scale(1.0 / (tokens * k).to_f32())
+    let probabilities = scores.sum(0).scale(1.0 / tokens.to_f32())
+    fraction.mul(probabilities).total().scale(experts.to_f32())
+}

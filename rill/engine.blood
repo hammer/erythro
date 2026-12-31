@@ -1,0 +1,160 @@
+namespace rill
+
+/// A compiled update and held-out scorer for one exclusive PJRT session.
+pub struct Engine {
+    training: erythro.Training
+    plan: Plan
+    update: erythro.PjrtProgram
+    scorer: erythro.PjrtProgram
+}
+
+@derive(Copy, std.Json)
+pub struct Step {
+    step: u64
+    train_loss: f32
+    learning_rate: f32
+    gradient_norm: Option<f32> = .None
+    validation: Option<f32> = .None
+    update_ns: u64
+}
+
+@derive(std.Json)
+pub struct Run {
+    seed: u64
+    start: u64
+    initial_loss: f32
+    loss: f32
+    steps: Vec<Step>
+    expert_counts: Map<str, Vec<i32>>
+}
+
+@derive(std.Json)
+pub struct Report {
+    plan: Plan
+    runs: Vec<Run>
+    trace_compile_ns: u64
+    total_ns: u64
+}
+
+pub fn check_recipe(r: Recipe) needs { std.sys.Stdio } fails { erythro.PjrtError } {
+    if r.validation_error() is .Some(reason) {
+        std.sys.Stdio.eprintln(reason)
+        fail erythro.PjrtError.InvalidTrial
+    }
+}
+
+pub fn prepare(p: erythro.Pjrt, r: Recipe) -> Engine needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
+    check_recipe(r)?
+    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let plan = inspect(r.training, r.trial.steps, a)
+    let update = p.prepare(a)?
+    let scorer = provide { erythro.Trace.Local } { p.prepare(r.training.score())? }
+    Engine { training: r.training.clone(), plan, update, scorer }
+}
+
+priv fn scalar(p: erythro.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
+    let value = p.read_f32(erythro.get_buffer(result, name)?, [])?[0]
+    if !std.f32.is_finite(value) {
+        std.sys.Stdio.eprintln("nonfinite $name")
+        fail erythro.PjrtError.InvalidTrial
+    }
+    value
+}
+
+priv fn trace_path(directory: str, step: u64) -> str {
+    let name = "$directory/step-"
+    std.text.push_u64_pad_start(mut name, step, 8, std.text.Char(48))
+    "$name.npz"
+}
+
+// Read the graph's actual pre-update assignments. A dense prefix has no routes.
+priv fn dump_routes(p: erythro.Pjrt, m: erythro.Llama, result: Map<str, u64>, path: str) needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+    let k = m.variants.moe_top_k
+    let first = m.variants.moe_dense_layers
+    let shape: Vec<u64> = [m.batch, m.length, k]
+    let ids: Vec<i32> = []
+    let gates: Vec<f32> = []
+    for i in first..m.layers {
+        let layer = "model.layers.$i.mlp"
+        let experts = p.read_i32(erythro.get_buffer(result, "$layer.routes")?, shape)?
+        let weights = p.read_f32(erythro.get_buffer(result, "$layer.gates")?, shape)?
+        for id in experts {
+            if id < 0 || id.to_u64() >= m.variants.moe_experts { fail StorageError.InvalidRoutes }
+            ids.push(id)
+        }
+        for weight in weights { gates.push(weight) }
+    }
+    save_routes(path, [m.layers - first, m.batch, m.length, k], ids, gates)?
+}
+
+/// Run a synchronous update. Consume the returned state on the next call.
+/// Timing covers batch transfer, execution, and metric reads, excluding file I/O.
+pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str) -> Step needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+    let m = e.training.model
+    if tokens.len() != m.batch * m.length || e.training.trace_routes != !routes.is_empty() {
+        fail erythro.PjrtError.InvalidFeed
+    }
+    for token in tokens {
+        if token < 0 || token.to_u64() >= m.vocab { fail erythro.PjrtError.InvalidFeed }
+    }
+    let begin = std.sys.Clock.now()
+    let feed = state.clone()
+    erythro.add_batch(p, mut feed, m, tokens, e.training.microbatches)?
+    let result = p.execute(e.update, feed)?
+    let train_loss = erythro.checked_loss(p, result)?
+    if scalar(p, result, "step")? != step.to_f32() { fail StorageError.InvalidState }
+    let learning_rate = scalar(p, result, "lr")?
+    let gradient_norm: Option<f32> = if result.lookup("grad_norm") is .Some(_) { .Some(scalar(p, result, "grad_norm")?) } else { .None }
+    let update_ns = std.sys.Clock.now() - begin
+    if e.training.trace_routes { dump_routes(p, m, result, trace_path(routes, step))? }
+    erythro.advance_state(p, mut state, result)?
+    Step { step, train_loss, learning_rate, gradient_norm, update_ns }
+}
+
+pub fn Engine.evaluate(e: Engine, p: erythro.Pjrt, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.Malformed } {
+    erythro.evaluate_native(p, e.update, e.scorer, e.training, state, held)?
+}
+
+priv fn train_seed(e: Engine, p: erythro.Pjrt, r: Recipe, batches: Vec<Vec<i32>>, seed: u64) -> Run needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+    let key = identity(r, e.plan.graph, batches, seed)
+    let (start, state) = if r.resume.is_empty() {
+        (0u64, erythro.native_state(p, e.update, r.training, seed)?)
+    } else {
+        load_state(r.resume, key, p, e.update)?
+    }
+    if start >= r.end() {
+        std.sys.Stdio.eprintln("checkpoint step must precede the requested end")
+        fail StorageError.Incompatible
+    }
+    let (initial_loss, _) = e.evaluate(p, state, batches[0])?
+    let steps: Vec<Step> = []
+    for i in (start + 1)..=r.end() {
+        let item = e.advance(p, mut state, batches[i], i, r.routes)?
+        if r.validate_every > 0 && i % r.validate_every == 0 && i < r.end() {
+            let (loss, _) = e.evaluate(p, state, batches[0])?
+            item.validation = .Some(loss)
+        }
+        if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
+            save_state(r.checkpoint, key, i, p, e.update, state)?
+        }
+        steps.push(item)
+    }
+    let (loss, expert_counts) = e.evaluate(p, state, batches[0])?
+    steps[steps.len() - 1].validation = .Some(loss)
+    p.keep(Map.new())?
+    Run { seed, start, initial_loss, loss, steps, expert_counts }
+}
+
+/// Train one recipe across paired seeds, reusing both executables and all batches.
+pub fn train(p: erythro.Pjrt, r: Recipe) -> Report needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+    check_recipe(r)?
+    let begin = std.sys.Clock.now()
+    let batches = erythro.native_batches(r.training.model, r.trial)?
+    if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
+    let compile_begin = std.sys.Clock.now()
+    let engine = prepare(p, r)?
+    let trace_compile_ns = std.sys.Clock.now() - compile_begin
+    let runs: Vec<Run> = []
+    for seed in r.trial.seeds { runs.push(train_seed(engine, p, r, batches, seed)?) }
+    Report { plan: engine.plan, runs, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
+}

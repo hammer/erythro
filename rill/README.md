@@ -1,0 +1,50 @@
+# Rill
+
+Rill is a Blood training library for small dense and mixture-of-experts language models. Use it to test a model edit, inspect the actual expert choices for a training batch, and resume with the same optimizer state. It runs [Erythro](../README.md) graphs directly through PJRT.
+
+## First run
+
+From the workspace root on Linux x86-64, install [Blood 0.0.28 and the PJRT build tools](../PJRT.md). The first two commands also work without a PJRT installation.
+
+```sh
+blood check && blood test
+blood build rill.main --release -o rill/run
+./rill/run plan rill/examples/moe.json
+./build_native.sh .pjrt
+./rill/run train .pjrt rill/examples/moe.json
+```
+
+`plan` traces a training graph without compiling it on a device. It counts actual master parameters, expert parameters, bytes for persistent parameters and optimizer state, and routing payload per step. Temporary buffers, activations, compiler memory and archive headers are extra. The graph fingerprint is for comparisons within a compiler build.
+
+`train` accepts a JSON file or an inline object. One invocation compiles the update and scorer once. The [example](examples/moe.json) pairs three initializations on the same examples. Inspect the held-out `initial_loss` and `loss` for each seed, then inspect per-step training loss, learning rate, gradient norm when clipping is enabled and optional validation. Training can include z-loss and a microbatch expert balancing term. Validation always uses ordinary next-token cross-entropy.
+
+## A reproducible edit
+
+```sh
+./rill/run train .pjrt '{"training":{"compute":"fp32"},"trial":{"steps":5,"seeds":[17]},"stop_after":2,"checkpoint":"trial.bin"}'
+./rill/run train .pjrt '{"training":{"compute":"fp32"},"trial":{"steps":5,"seeds":[17]},"resume":"trial.bin","checkpoint":"trial.bin"}'
+```
+
+Keep the full trial horizon and schedule fixed. Use `stop_after` to interrupt it. The second call resumes at step three and scores the restored state before continuing. `save_every` also writes intermediate snapshots. Each write atomically replaces the named checkpoint. The loader checks the graph, resolved settings, seed, example contents, step, port names and shapes, exact FP32 state and CRC. Use trusted files on a local filesystem. Keep outputs separate from inputs. Do not share an output path between workers.
+
+The default data counts upward from reserved starting tokens. To use files, set `training.model.vocab` to at least 256 and `trial.files` to a pair of paths in training, validation order. Supply at least `steps × batch × length` training bytes and `batch × length` held-out bytes. Rill prepares this prefix in memory, rejects exact overlapping rows and masks the last target of each row. Screen for near-duplicates separately. Use a larger held-out corpus to assess research quality.
+
+## Observe expert routing
+
+```sh
+./rill/run train .pjrt rill/examples/trace.json
+```
+
+The [trace recipe](examples/trace.json) saves a checkpoint and four NumPy-compatible files under `rill/out/routing-traces/`. Each `step-00000001.npz`-style file holds int32 `expert_ids` and float32 `gate_weights` from the forward pass used for that update. Axes are routed layer, batch, position and selection. Dense-prefix layers and shared experts have no routed IDs. We store the actual scales. Top-1 keeps a sigmoid and top-k with k > 1 normalizes selected scores. The final `expert_counts` in the report refer to validation examples.
+
+The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. This auxiliary term leaves the decoder's sigmoid gating rule intact. Tracing requires unrolled layers, one microbatch and no rematerialization. Balance supports microbatches and requires unrolled layers without rematerialization. Use one seed for persistent artifacts.
+
+## Library boundary
+
+- [Recipe](recipe.blood) validates the [training graph settings](../training.blood), [trial data](../native_trial.blood) and artifact policy. Unknown fields fail decoding.
+- [Engine](engine.blood) prepares a training graph and scorer. Call `rill.train(client, recipe)` for the complete loop. Call `rill.prepare`, `Engine.advance` and `Engine.evaluate` for an experiment with a custom outer loop. Dedicate one PJRT client to each active trainer. Advancing replaces the live buffers and releases prior temporaries.
+- [Checkpoints](checkpoint.blood) and [route archives](archive.blood) own binary persistence. [main.blood](main.blood) is the command-line adapter. [Erythro](../llama.blood) owns the model, optimizer, automatic differentiation, graph transformations and PJRT binding.
+
+Timing fields are monotonic nanoseconds. The update timer includes synchronous dispatch and reading step metrics. It excludes writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
+
+The package depends on Erythro via its manifest. For a separate checkout, put Erythro at the root of a Blood workspace and register the Rill folder as a second member, as in [workspace.blood](../workspace.blood). The library does not import Python or Grug. This is a single-device research trainer. Production pipeline, context and expert parallelism require additional work.

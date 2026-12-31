@@ -1,0 +1,89 @@
+namespace rill
+
+/// Training controls the graph. Trial controls the data and initialization.
+/// An early stop keeps the full schedule and data stream for an exact restart.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recipe {
+    training: erythro.Training = erythro.Training {}
+    trial: erythro.NativeTrial = erythro.NativeTrial {}
+    checkpoint: str = ""
+    resume: str = ""
+    save_every: u64 = 0
+    stop_after: u64 = 0
+    validate_every: u64 = 0
+    routes: str = ""
+}
+
+pub fn Recipe.end(r: Recipe) -> u64 {
+    if r.stop_after == 0 { r.trial.steps } else { r.stop_after }
+}
+
+pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
+    if erythro.trial_error(r.training, r.trial) is .Some(msg) { return .Some(msg.clone()) }
+    if r.trial.steps > 16777216 { return .Some("steps must fit the exact FP32 optimizer counter") }
+    if r.stop_after > r.trial.steps { return .Some("stop_after exceeds trial.steps") }
+    if r.checkpoint.is_empty() && (r.save_every != 0 || r.end() < r.trial.steps) {
+        return .Some("set checkpoint for periodic saves or an early stop")
+    }
+    if r.routes.is_empty() == r.training.trace_routes {
+        return .Some("set training.trace_routes and a routes directory together")
+    }
+    if r.trial.seeds.len() > 1 && (!r.resume.is_empty() || !r.checkpoint.is_empty() || !r.routes.is_empty()) {
+        return .Some("use one seed per output path for checkpoints and routing traces")
+    }
+    for path in r.trial.files {
+        if path == r.checkpoint || path == r.resume { return .Some("keep checkpoints separate from input files") }
+    }
+    .None
+}
+
+@derive(Copy, std.Json)
+pub struct Plan {
+    parameters: u64
+    expert_parameters: u64
+    resident_state_bytes: u64
+    train_tokens: u64
+    scored_targets_per_batch: u64
+    route_bytes_per_update: u64
+    graph: u64
+}
+
+/// Count the actual graph inputs, including any optimizer-specific slots.
+pub fn inspect(t: erythro.Training, steps: u64, a: erythro.Artifact) -> Plan {
+    let parameters = 0u64
+    let expert_parameters = 0u64
+    let resident_state_bytes = 0u64
+    for port in a.inputs {
+        if port.name is "tokens" | "segments" | "weights" { continue }
+        let size = 1u64
+        for dim in port.shape { size *= dim }
+        resident_state_bytes += size * 4
+        if port.name.starts_with("mu/") || port.name.starts_with("nu/") || port.name == "step" { continue }
+        parameters += size
+        if port.name.contains(".mlp.experts.") { expert_parameters += size }
+    }
+    let m = t.model
+    let tokens = m.batch * m.length
+    let routes = if t.trace_routes { m.layers - m.variants.moe_dense_layers } else { 0 }
+    Plan {
+        parameters, expert_parameters, resident_state_bytes,
+        train_tokens: tokens * steps
+        scored_targets_per_batch: tokens - m.batch
+        route_bytes_per_update: routes * tokens * m.variants.moe_top_k * 8
+        graph: std.hash.fnv1a(a.mlir)
+    }
+}
+
+// Bind the checkpoint to the resolved graph and exact prepared examples.
+// Output paths, save frequency and the early-stop boundary may change.
+priv fn identity(r: Recipe, graph: u64, batches: Vec<Vec<i32>>, seed: u64) -> str {
+    let hash = std.hash.FNV_BASIS
+    for batch in batches {
+        let bytes: Vec<u8> = []
+        for token in batch { bytes.push_u32_le(token.to_u32()) }
+        hash = std.hash.fnv1a_from(hash, bytes)
+    }
+    let config = std.json.encode(r.training)
+    "rill-v1/$config/$graph/$seed/${r.trial.data_seed}/${r.trial.steps}/$hash"
+}

@@ -1,0 +1,169 @@
+namespace rill
+
+@derive(Copy, Show)
+pub enum StorageError { Corrupt, Incompatible, InvalidState, InvalidRoutes }
+
+priv fn state_ports(inputs: Vec<erythro.Port>) -> Vec<erythro.Port> fails { StorageError } {
+    let ports: Vec<erythro.Port> = []
+    let step = false
+    for port in inputs {
+        if port.name is "tokens" | "weights" | "segments" { continue }
+        if port.dtype != "f32" { fail StorageError.Incompatible }
+        if port.name == "step" {
+            if !port.shape.is_empty() { fail StorageError.InvalidState }
+            step = true
+        }
+        ports.push(port.clone())
+    }
+    if !step { fail StorageError.InvalidState }
+    ports
+}
+
+priv fn state_size(port: erythro.Port) -> u64 {
+    let count = 1u64
+    for dim in port.shape { count *= dim }
+    count
+}
+
+// The trusted graph fixes the entire file size before any input is read:
+// magic, identity length + bytes, step, port count, named slots and CRC.
+priv fn checkpoint_size(identity: str, ports: Vec<erythro.Port>) -> u64 {
+    let bytes = 36 + identity.len
+    for port in ports {
+        bytes += 16 + port.name.len + 8 * port.shape.len() + 4 * state_size(port)
+    }
+    bytes
+}
+
+priv fn read_checkpoint(path: str, expected: u64) -> Vec<u8> needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    if std.sys.Fs.size(fd)? != expected { fail StorageError.Incompatible }
+    std.sys.Fs.read_exact_at(fd, 0, expected)?
+}
+
+// The file records the canonical program input order. All slot data is FP32 LE,
+// including the optimizer clock. The trailing CRC covers both metadata and data.
+priv fn state_header(identity: str, step: u64, ports: Vec<erythro.Port>) -> Vec<u8> fails { StorageError } {
+    if identity.len == 0 || step > 16777216 { fail StorageError.InvalidState }
+    let out = Vec.with_capacity<u8>(checkpoint_size(identity, ports))
+    out.push_str("RILLCP01")
+    out.push_u64_le(identity.len)
+    out.push_str(identity)
+    out.push_u64_le(step)
+    out.push_u64_le(ports.len())
+    out
+}
+
+priv fn check_value(value: f32, name: str, step: u64) fails { StorageError } {
+    if !std.f32.is_finite(value) || (name == "step" && value != step.to_f32()) {
+        fail StorageError.InvalidState
+    }
+}
+
+priv fn add_slot(mut out: Vec<u8>, port: erythro.Port, step: u64, values: Vec<f32>) fails { StorageError } {
+    if values.len() != state_size(port) { fail StorageError.InvalidState }
+    out.push_u64_le(port.name.len)
+    out.push_str(port.name)
+    out.push_u64_le(port.shape.len())
+    for dim in port.shape { out.push_u64_le(dim) }
+    for value in values {
+        check_value(value, port.name, step)?
+        out.push_u32_le(value.to_bits())
+    }
+}
+
+priv fn seal_state(mut out: Vec<u8>) {
+    let checksum = std.hash.crc32(out)
+    out.push_u32_le(checksum)
+}
+
+/// Atomically replace a full training checkpoint after the completed update.
+pub fn save_state(path: str, identity: str, step: u64, p: erythro.Pjrt, train: erythro.PjrtProgram, state: Map<str, u64>) needs { std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError, std.Malformed } {
+    let ports = state_ports(train.inputs)?
+    if ports.len() != state.len() { fail StorageError.InvalidState }
+    let out = state_header(identity, step, ports)?
+    for port in ports {
+        let .Some(id) = state.lookup(port.name) else { fail StorageError.InvalidState }
+        let values = p.read_f32(id, port.shape)?
+        add_slot(mut out, port, step, values)?
+    }
+    seal_state(mut out)
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn read_count(mut r: std.bytes.Reader) -> u64 fails { StorageError } {
+    let .Some(n) = r.u64_le() else { fail StorageError.Corrupt }
+    n
+}
+
+priv fn magic_check(mut r: std.bytes.Reader) fails { StorageError } {
+    let .Some(magic) = r.take(8) else { fail StorageError.Corrupt }
+    if !std.bytes.eq(magic, "RILLCP01") { fail StorageError.Incompatible }
+}
+
+priv fn expect_name(mut r: std.bytes.Reader, expected: str) fails { StorageError } {
+    if read_count(mut r)? != expected.len { fail StorageError.Incompatible }
+    let .Some(bytes) = r.take(expected.len) else { fail StorageError.Corrupt }
+    if !std.bytes.eq(bytes, expected) { fail StorageError.Incompatible }
+}
+
+priv fn inspect_port(data: [u8], pos: u64, port: erythro.Port, step: u64) -> (u64, u64) fails { StorageError } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(_) = r.seek(pos) else { fail StorageError.Corrupt }
+    expect_name(mut r, port.name)?
+    if read_count(mut r)? != port.shape.len() { fail StorageError.Incompatible }
+    for dim in port.shape {
+        if read_count(mut r)? != dim { fail StorageError.Incompatible }
+    }
+    let offset = r.pos()
+    for _ in 0..state_size(port) {
+        let .Some(bits) = r.u32_le() else { fail StorageError.Corrupt }
+        check_value(std.f32.from_bits(bits), port.name, step)?
+    }
+    (offset, r.pos())
+}
+
+// Reject invalid checkpoints before allocating a device buffer. Derive sizes
+// exclusively from the compiled program, never from file-provided dimensions.
+priv fn inspect_state(data: [u8], identity: str, ports: Vec<erythro.Port>) -> (u64, Vec<u64>) fails { StorageError } {
+    if data.len() < 12 { fail StorageError.Corrupt }
+    let reader = std.bytes.Reader.new(data)
+    let .Some(payload) = reader.take(data.len() - 4) else { fail StorageError.Corrupt }
+    let crc = std.hash.crc32(payload)
+    if reader.u32_le() != .Some(crc) { fail StorageError.Corrupt }
+    let r = std.bytes.Reader.new(data)
+    magic_check(mut r)?
+    if identity.len == 0 { fail StorageError.InvalidState }
+    expect_name(mut r, identity)?
+    let step = read_count(mut r)?
+    if step > 16777216 { fail StorageError.InvalidState }
+    if read_count(mut r)? != ports.len() { fail StorageError.Incompatible }
+    let pos = r.pos()
+    let offsets: Vec<u64> = []
+    for port in ports {
+        let (off, next) = inspect_port(data, pos, port, step)?
+        offsets.push(off)
+        pos = next
+    }
+    if pos != data.len() - 4 { fail StorageError.Corrupt }
+    (step, move offsets)
+}
+
+/// Restore every parameter and optimizer slot into fresh PJRT buffers.
+pub fn load_state(path: str, identity: str, p: erythro.Pjrt, train: erythro.PjrtProgram) -> (u64, Map<str, u64>) needs { std.sys.Fs, erythro.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, erythro.PjrtError, std.Malformed } {
+    let ports = state_ports(train.inputs)?
+    let data = read_checkpoint(path, checkpoint_size(identity, ports))?
+    let (step, offsets) = inspect_state(data, identity, ports)?
+    let state: Map<str, u64> = Map.new()
+    for i in 0..ports.len() {
+        let port = ports[i]
+        let n = state_size(port)
+        let values = Vec.with_capacity<f32>(n)
+        for j in 0..n {
+            values.push(std.f32.from_bits(std.bytes.load_u32_le(data, offsets[i] + 4 * j)))
+        }
+        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+    }
+    (step, move state)
+}

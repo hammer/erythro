@@ -1,0 +1,32 @@
+namespace rill
+
+test "dry run counts the training graph and excludes the dense prefix from traces" {
+    let r = std.json.decode<Recipe>(r#"{"training":{"model":{"layers":3,"variants":{"moe_experts":4,"moe_top_k":2,"moe_dense_layers":1}},"trace_routes":true},"routes":"trace"}"#)?
+    assert r.validation_error() is .None
+    let a = provide { erythro.Trace.Local } { r.training.compile() }
+    let plan = inspect(r.training, r.trial.steps, a)
+    assert plan.expert_parameters == 2 * 4 * 3 * 24 * 16
+    assert plan.route_bytes_per_update == 2 * 2 * 8 * 2 * 8
+    assert plan.resident_state_bytes == 4 * (3 * plan.parameters + 1)
+}
+
+test "resume key follows examples and schedule but ignores early stop and output locations" {
+    let r = Recipe { checkpoint: "a", stop_after: 3 }
+    let batches: Vec<Vec<i32>> = [[2, 3], [0, 1]]
+    let key = identity(r, 42, batches, 17)
+    r.stop_after = 0
+    r.checkpoint = "b"
+    assert identity(r, 42, batches, 17) == key
+    assert identity(r, 42, batches, 18) != key
+    assert identity(r, 42, [[2, 3], [1, 0]], 17) != key
+    r.training.optimizer.warmup = 1
+    assert identity(r, 42, batches, 17) != key
+}
+
+test "a paired sweep cannot overwrite previous seeds' artifacts" {
+    let r = Recipe { trial: erythro.NativeTrial { seeds: [17, 31] } }
+    assert r.validation_error() is .None
+    r.checkpoint = "state"
+    assert r.validation_error() is .Some(_)
+    assert trace_path("traces", 31) == "traces/step-00000031.npz"
+}

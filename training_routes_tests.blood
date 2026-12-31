@@ -1,0 +1,65 @@
+namespace erythro
+
+test "route traces require real unrolled assignments for the complete training batch" {
+    let c = Training { trace_routes: true }
+    expect_error(c, "moe_experts")
+    c.model.variants = Variants { moe_experts: 4, moe_top_k: 2 }
+    assert c.validation_error() is .None
+    c.scan_layers = true
+    expect_error(c, "scan_layers")
+    c.scan_layers = false
+    c.remat_layers = true
+    expect_error(c, "remat_layers")
+    c.remat_layers = false
+    c.axes.push(Axis { name: "data", size: 2 })
+    expect_error(c, "axes")
+    c.axes = []
+    c.microbatches = 2
+    expect_error(c, "microbatches")
+    c.trace_routes = false
+    c.balance = 0.1
+    assert c.validation_error() is .None
+    c.balance = -1.0
+    expect_error(c, "balance")
+    c.balance = std.f32.INFINITY
+    expect_error(c, "balance")
+}
+
+test "trace emits matched ID and activation ports without changing the donated state order" {
+    let c = Training { donate: true, model: Llama { batch: 2, length: 5, layers: 3, variants: Variants {
+        moe_experts: 4, moe_top_k: 2, moe_dense_layers: 1, moe_shared_hidden: 8
+    } } }
+    let baseline = provide { Trace.Local } { c.compile() }
+    c.trace_routes = true
+    let traced = provide { Trace.Local } { c.compile() }
+    let n = baseline.outputs.len()
+    assert traced.outputs.len() == n + 4
+    for i in 0..n {
+        assert traced.outputs[i].name == baseline.outputs[i].name
+        assert traced.outputs[i].shape == baseline.outputs[i].shape
+        assert traced.outputs[i].dtype == baseline.outputs[i].dtype
+    }
+    for i in 0..2 {
+        let path = "model.layers.${i + 1}.mlp"
+        let ids = traced.outputs[n + 2 * i]
+        let gates = traced.outputs[n + 2 * i + 1]
+        assert ids.name == "$path.routes" && ids.dtype == "i32"
+        assert gates.name == "$path.gates" && gates.dtype == "f32"
+        assert ids.shape == [2, 5, 2] && gates.shape == ids.shape
+    }
+}
+
+test "training balance terms change the step but leave the audited validation graph identical" {
+    let c = Training { audit: true, model: Llama { layers: 1, variants: Variants {
+        moe_experts: 4, moe_top_k: 1
+    } } }
+    let reference = provide { Trace.Local } { c.score() }
+    let baseline = provide { Trace.Local } { c.compile() }
+    c.balance = 0.03
+    let balanced = provide { Trace.Local } { c.compile() }
+    assert balanced.mlir != baseline.mlir
+    c.trace_routes = true
+    let held = provide { Trace.Local } { c.score() }
+    assert held.mlir == reference.mlir
+    assert held.outputs.len() == 3 && held.outputs[2].name == "model.layers.0.mlp.counts"
+}

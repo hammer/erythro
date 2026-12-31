@@ -6,6 +6,10 @@ Erythro is an experimental array compiler written in [Blood](https://blood-lang.
 
 [Run without Python](PJRT.md) · [Try an MoE](MOE.md) · [Use JAX on CPU](#try-it-on-cpu) · [Validate an edit](VALIDATION.md) · [Measure agent effort](AGENTBENCH.md) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
 
+## Train and resume a mixture of experts
+
+[Rill](rill/README.md) is the training library in this workspace. It uses Erythro as its compiler and PJRT runtime. Start with a [small MoE recipe](rill/examples/moe.json) to inspect the graph, collect per-step metrics, save training routes and resume from a checkpoint.
+
 ## Choose the smallest experiment that answers your question
 
 | Goal | Entry point | Required runtime |

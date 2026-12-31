@@ -1,0 +1,15 @@
+{
+  "training": {
+    "compute": "fp32",
+    "audit": true,
+    "donate": true,
+    "trace_routes": true,
+    "model": {
+      "layers": 3,
+      "variants": {"moe_experts": 4, "moe_top_k": 2, "moe_dense_layers": 1}
+    }
+  },
+  "trial": {"steps": 4, "seeds": [17]},
+  "routes": "rill/out/routing-traces",
+  "checkpoint": "rill/out/state.bin"
+}

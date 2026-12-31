@@ -29,6 +29,8 @@ priv struct Vanilla {
     linked_loss: bool
     linked_embedding: bool
     audit: bool
+    trace_routes: bool = false
+    balance: f32 = 0.0
 }
 
 @derive(Copy)
@@ -43,6 +45,8 @@ priv struct Parameters {
     depth: u64 = 0
     rows: Vec<Tensor> = []
     routes: Vec<Tensor> = []
+    trace_outputs: Vec<Output> = []
+    balance_terms: Vec<Tensor> = []
     history: Option<ResidualHistory> = .None
 }
 
@@ -154,6 +158,16 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
     let logits = linear(x, router).cast(.F32)
     let (ids, scale) = decoder_routes(logits, k)
     bank.routes.push(ids)
+    if bank.recipe is .Vanilla(config) {
+        if config.trace_routes {
+            let shape: Vec<u64> = [c.batch, c.length, k]
+            bank.trace_outputs.push(ids.reshape(shape).named("$path.routes"))
+            bank.trace_outputs.push(scale.reshape(shape).named("$path.gates"))
+        }
+        if config.balance > 0.0 {
+            bank.balance_terms.push(balance_objective(logits.softmax(), ids).scale(config.balance))
+        }
+    }
     let routed = sparse_swiglu(x, ids, scale, gate, up, down).reshape(h.shape())
     if c.variants.moe_shared_hidden == 0 { return routed }
     routed.add(dense_swiglu(mut bank, "$path.shared", h, c.variants.moe_shared_hidden))
@@ -311,6 +325,7 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
         logits = .Some(scores.cast(compute))
         cross_entropy(scores, next_position(tokens), weights, z_loss)
     }
+    for term in bank.balance_terms { loss = loss.add(term) }
     Forward { bank, loop_plan: forward, logits, loss, weights }
 }
 
@@ -461,6 +476,7 @@ pub fn Llama.update(c: Llama) -> Program needs { Trace } {
 priv fn with_loss(run: Pass, a: Adam) -> Program needs { Trace } {
     let out = adam_state(run, a)
     out.push(run.model.loss.named("loss"))
+    for output in run.model.bank.trace_outputs { out.push(output.clone()) }
     let p = freeze(out)
     p.layers = run.layers.clone()
     p

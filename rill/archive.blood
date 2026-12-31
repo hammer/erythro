@@ -1,0 +1,119 @@
+namespace rill
+
+// Stored ZIP32 members give numpy.load two ordinary .npy v1 arrays.
+// No host-specific struct packing or compression library is needed.
+priv struct RouteMember {
+    name: str
+    offset: u32
+    size: u32
+    crc: u32
+}
+
+priv fn array_header(mut out: Vec<u8>, dtype: str, shape: Vec<u64>) {
+    let dims = "(${shape[0]}, ${shape[1]}, ${shape[2]}, ${shape[3]})"
+    let header = "{'descr': '$dtype', 'fortran_order': False, 'shape': $dims, }"
+    // Pad the v1 preamble, dictionary and newline to a multiple of 64.
+    let padding = (64 - (11 + header.len) % 64) % 64
+    out.push(147)
+    out.push_str("NUMPY")
+    out.push_u16_le(1)
+    out.push_u16_le((header.len + padding + 1).to_u16())
+    out.push_str(header)
+    for _ in 0..padding { out.push(32) }
+    out.push(10)
+}
+
+priv fn member_header(mut out: Vec<u8>, member: RouteMember) {
+    out.push_u16_le(20)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(33)
+    out.push_u32_le(member.crc)
+    out.push_u32_le(member.size)
+    out.push_u32_le(member.size)
+    out.push_u16_le(member.name.len.to_u16())
+    out.push_u16_le(0)
+}
+
+priv fn begin_member(mut out: Vec<u8>, name: str) -> RouteMember {
+    let member = RouteMember { name: name.clone(), offset: out.len().to_u32(), size: 0, crc: 0 }
+    out.push_u32_le(0x04034b50)
+    member_header(mut out, member)
+    out.push_str(name)
+    member
+}
+
+priv fn member_crc(bytes: [u8], start: u64) -> u32 {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(_) = r.seek(start) else { assert false }
+    let count = bytes.len() - start
+    let .Some(part) = r.take(count) else { assert false }
+    std.hash.crc32(part)
+}
+
+priv fn end_member(mut out: Vec<u8>, mut member: RouteMember) {
+    let header = member.offset.to_u64()
+    let start = header + 30 + member.name.len
+    member.size = (out.len() - start).to_u32()
+    member.crc = member_crc(out, start)
+    out.put_u32_le(header + 14, member.crc)
+    out.put_u32_le(header + 18, member.size)
+    out.put_u32_le(header + 22, member.size)
+}
+
+priv fn central_entry(mut out: Vec<u8>, member: RouteMember) {
+    out.push_u32_le(0x02014b50)
+    out.push_u16_le(20)
+    member_header(mut out, member)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(member.offset)
+    out.push_str(member.name)
+}
+
+priv fn route_archive(shape: Vec<u64>, ids: Vec<i32>, weights: Vec<f32>) -> Vec<u8> fails { StorageError } {
+    if shape.len() != 4 { fail StorageError.InvalidRoutes }
+    // Two 4-byte arrays plus at most 1 KiB of headers must fit a ZIP32 file.
+    let count = 1u64
+    for dim in shape {
+        if dim == 0 || dim > (4294967295u64 - 1024) / 8 / count { fail StorageError.InvalidRoutes }
+        count *= dim
+    }
+    if count != ids.len() || count != weights.len() { fail StorageError.InvalidRoutes }
+    let out = Vec.with_capacity<u8>(8 * count + 1024)
+    let experts = begin_member(mut out, "expert_ids.npy")
+    array_header(mut out, "<i4", shape)
+    for id in ids {
+        if id < 0 { fail StorageError.InvalidRoutes }
+        out.push_u32_le(id.to_u32())
+    }
+    end_member(mut out, mut experts)
+    let gates = begin_member(mut out, "gate_weights.npy")
+    array_header(mut out, "<f4", shape)
+    for weight in weights {
+        if !std.f32.is_finite(weight) || weight < 0.0 { fail StorageError.InvalidRoutes }
+        out.push_u32_le(weight.to_bits())
+    }
+    end_member(mut out, mut gates)
+    let directory = out.len()
+    central_entry(mut out, experts)
+    central_entry(mut out, gates)
+    let size = out.len() - directory
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le(2)
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(directory.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+/// Write [layer, batch, position, choice] router IDs and original gate scales.
+pub fn save_routes(path: str, shape: Vec<u64>, ids: Vec<i32>, weights: Vec<f32>) needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let bytes = route_archive(shape, ids, weights)?
+    std.sys.Fs.write(path, bytes)?
+}

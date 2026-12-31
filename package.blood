@@ -2,7 +2,6 @@ Package {
     name: "erythro"
     version: "0.1.0"
     entry: "erythro.main"
-    toolchain: "0.0.28"
     ffi: Ffi {
         symbols: ["dlopen", "dlsym", "dlerror", "dlclose", "@indirect"]
         linux: Link { libs: ["dl"] }

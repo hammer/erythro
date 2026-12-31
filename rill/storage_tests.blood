@@ -1,0 +1,113 @@
+namespace rill
+
+priv fn sample_state() -> (Vec<erythro.Port>, Vec<u8>) fails { StorageError } {
+    let ports: Vec<erythro.Port> = [
+        erythro.Port { name: "step", dtype: "f32", shape: [] },
+        erythro.Port { name: "mu/gate", dtype: "f32", shape: [1, 2] }
+    ]
+    let data = state_header("model-A", 17, ports)?
+    add_slot(mut data, ports[0], 17, [17.0])?
+    add_slot(mut data, ports[1], 17, [-0.0, 0.125])?
+    seal_state(mut data)
+    (move ports, move data)
+}
+
+test "checkpoint rejects a single corrupted bit anywhere in header, payload or CRC" (seed: u64, mut random: std.Tape) {
+    let (ports, data) = sample_state()?
+    let at = random.pick(data.len())
+    data[at] = data[at] ^ (1u8 << random.pick(8).to_u8())
+    let bad = try inspect_state(data, "model-A", ports)
+    assert bad is .Err(StorageError.Corrupt)
+}
+
+test "resume reads only exact-sized checkpoints for the compiled graph" {
+    provide { std.sys.MemFs } {
+        let (ports, data) = sample_state()?
+        std.sys.Fs.write("saved", data)?
+        let size = checkpoint_size("model-A", ports)
+        assert read_checkpoint("saved", size)? == data
+        data.push(0)
+        std.sys.Fs.write("saved", data)?
+        let oversized: Option<Vec<u8>> = try read_checkpoint("saved", size)
+        assert oversized is .None
+    }
+}
+
+test "resume keeps exact slot bits and rejects changed semantics even with valid checksums" {
+    let (ports, data) = sample_state()?
+    let (step, offsets) = inspect_state(data, "model-A", ports)?
+    assert step == 17 && offsets.len() == 2
+    assert std.bytes.load_u32_le(data, offsets[1]) == 0x80000000
+    assert std.bytes.load_u32_le(data, offsets[1] + 4) == 0x3e000000
+    let different_run = try inspect_state(data, "model-B", ports)
+    assert different_run is .Err(StorageError.Incompatible)
+    let reshaped = ports.clone()
+    reshaped[1].shape = [2, 1]
+    let different_shape = try inspect_state(data, "model-A", reshaped)
+    assert different_shape is .Err(StorageError.Incompatible)
+    let renamed = ports.clone()
+    renamed[1].name = "nu/gate"
+    let different_name = try inspect_state(data, "model-A", renamed)
+    assert different_name is .Err(StorageError.Incompatible)
+    let no_checksum = data.slice(0, data.len() - 4)
+    let wrong_step = no_checksum.clone()
+    wrong_step.put_u32_le(offsets[0], 16.0f32.to_bits())
+    seal_state(mut wrong_step)
+    let wrong_clock = try inspect_state(wrong_step, "model-A", ports)
+    assert wrong_clock is .Err(StorageError.InvalidState)
+    let nan = no_checksum.clone()
+    nan.put_u32_le(offsets[1], 0x7fc00000)
+    seal_state(mut nan)
+    let nonfinite = try inspect_state(nan, "model-A", ports)
+    assert nonfinite is .Err(StorageError.InvalidState)
+    let short = no_checksum.slice(0, no_checksum.len() - 8)
+    seal_state(mut short)
+    let incomplete = try inspect_state(short, "model-A", ports)
+    assert incomplete is .Err(StorageError.Corrupt)
+    no_checksum.push(0)
+    seal_state(mut no_checksum)
+    let trailing = try inspect_state(no_checksum, "model-A", ports)
+    assert trailing is .Err(StorageError.Corrupt)
+}
+
+test "trace entries are valid ZIP members and retain unnormalized top-one weights" {
+    provide { std.sys.MemFs } {
+        save_routes("trace", [1, 1, 2, 1], [2, 3], [0.25, 0.625])?
+        let archive = std.sys.Fs.read("trace")?
+        let end = archive.len() - 22
+        assert std.bytes.load_u32_le(archive, end) == 0x06054b50
+        let directory = std.bytes.load_u32_le(archive, end + 16).to_u64()
+        let entry = directory
+        let local = 0u64
+        for i in 0..2 {
+            assert std.bytes.load_u32_le(archive, entry) == 0x02014b50
+            assert std.bytes.load_u32_le(archive, entry + 42).to_u64() == local
+            let name = if i == 0 { "expert_ids.npy" } else { "gate_weights.npy" }
+            assert std.bytes.to_str(archive.slice(entry + 46, entry + 46 + name.len))? == name
+            let start = local + 30 + name.len
+            let length = std.bytes.load_u32_le(archive, entry + 20).to_u64()
+            let payload = archive.slice(start, start + length)
+            assert std.hash.crc32(payload) == std.bytes.load_u32_le(archive, entry + 16)
+            assert std.bytes.to_str(payload.slice(1, 6))? == "NUMPY"
+            let offset = std.bytes.load_u16_le(payload, 8).to_u64() + 10
+            assert offset % 64 == 0 && offset + 8 == length
+            let header = std.bytes.to_str(payload.slice(10, offset))?
+            assert header.contains("(1, 1, 2, 1)")
+            if i == 0 {
+                assert header.contains("<i4")
+                assert std.bytes.load_u32_le(payload, offset) == 2
+                assert std.bytes.load_u32_le(payload, offset + 4) == 3
+            } else {
+                assert header.contains("<f4")
+                assert std.f32.from_bits(std.bytes.load_u32_le(payload, offset)) == 0.25
+                assert std.f32.from_bits(std.bytes.load_u32_le(payload, offset + 4)) == 0.625
+            }
+            entry += 46 + name.len
+            local = start + length
+        }
+        assert entry == end && local == directory
+        let bad: Option<()> = try save_routes("trace", [1, 1, 3, 1], [2, 3], [0.25, 0.625])
+        assert bad is .None
+        assert std.sys.Fs.read("trace")? == archive
+    }
+}

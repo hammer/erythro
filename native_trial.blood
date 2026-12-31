@@ -2,7 +2,7 @@ namespace erythro
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct NativeTrial {
+pub struct NativeTrial {
     steps: u64 = 8
     seeds: Vec<u64> = [0]
     data_seed: u64 = 0
@@ -29,7 +29,7 @@ priv struct NativeReport {
     trials: Vec<NativeResult>
 }
 
-priv fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
+pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if c.validation_error() is .Some(msg) { return .Some(msg.clone()) }
     if !c.axes.is_empty() || c.runtime_scale || c.linked_attention || c.linked_loss || c.linked_embedding {
         return .Some("native trials require one device, fixed scaling and built-in kernels")
@@ -60,7 +60,7 @@ priv fn byte_prefix(path: str, count: u64) -> Vec<i32> needs { std.sys.Fs, std.s
     }
 }
 
-priv fn native_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
+pub fn native_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
     let batches: Vec<Vec<i32>> = []
     if t.files.is_empty() {
         for i in 0..=t.steps { batches.push(native_tokens(m, i, t.data_seed)) }
@@ -78,7 +78,7 @@ priv fn native_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sy
     batches
 }
 
-priv fn add_batch(p: Pjrt, mut feed: Map<str, u64>, model: Llama, tokens: Vec<i32>, micro: u64) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+pub fn add_batch(p: Pjrt, mut feed: Map<str, u64>, model: Llama, tokens: Vec<i32>, micro: u64) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
     let segments: Vec<i32> = Vec.filled(tokens.len(), 0)
     feed.insert("tokens", p.put_i32(shape, tokens)?)
@@ -86,12 +86,12 @@ priv fn add_batch(p: Pjrt, mut feed: Map<str, u64>, model: Llama, tokens: Vec<i3
     feed.insert("weights", p.put_f32(shape, native_weights(model))?)
 }
 
-priv fn get_buffer(feed: Map<str, u64>, name: str) -> u64 fails { PjrtError } {
+pub fn get_buffer(feed: Map<str, u64>, name: str) -> u64 fails { PjrtError } {
     let .Some(id) = feed.lookup(name) else { fail PjrtError.InvalidFeed }
     id
 }
 
-priv fn checked_loss(p: Pjrt, results: Map<str, u64>) -> f32 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+pub fn checked_loss(p: Pjrt, results: Map<str, u64>) -> f32 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let value = p.read_f32(get_buffer(results, "loss")?, [])?[0]
     if !std.f32.is_finite(value) {
         std.sys.Stdio.eprintln("nonfinite loss")
@@ -102,7 +102,7 @@ priv fn checked_loss(p: Pjrt, results: Map<str, u64>) -> f32 needs { PjrtLib, st
 
 // The score graph always names layers individually. Unstack only at the
 // validation boundary, leaving all optimizer steps resident on the device.
-priv fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+pub fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let feed: Map<str, u64> = Map.new()
     for port in score.inputs {
         if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
@@ -132,13 +132,28 @@ priv fn evaluate_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Trai
     (loss, move counts)
 }
 
-priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, batches: Vec<Vec<i32>>, seed: u64) -> NativeResult needs { std.sys.Clock, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+/// Initialize all FP32 master parameters and optimizer slots from the training ports.
+pub fn native_state(p: Pjrt, train: PjrtProgram, c: Training, seed: u64) -> Map<str, u64> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let state: Map<str, u64> = Map.new()
     for port in train.inputs {
         if port.name is "tokens" | "segments" | "weights" { continue }
         let values = native_parameter(port, seed, c.scan_layers)
         state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
     }
+    state
+}
+
+/// Retain exactly the returned parameters, moments and step counter after donation.
+/// Read any diagnostics before advancing. The session belongs to this training loop.
+pub fn advance_state(p: Pjrt, mut state: Map<str, u64>, result: Map<str, u64>) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let next: Map<str, u64> = Map.new()
+    for key in state.keys_view() { next.insert(key.clone(), get_buffer(result, key)?) }
+    p.keep(next)?
+    state = move next
+}
+
+priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training, batches: Vec<Vec<i32>>, seed: u64) -> NativeResult needs { std.sys.Clock, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let state = native_state(p, train, c, seed)?
     let (initial_loss, _) = evaluate_native(p, train, score, c, state, batches[0])?
     let begin = std.sys.Clock.now()
     let last_train_loss = 0.0f32
@@ -147,10 +162,7 @@ priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training,
         add_batch(p, mut feed, c.model, batches[i], c.microbatches)?
         let result = p.execute(train, feed)?
         if i + 1 == batches.len() { last_train_loss = checked_loss(p, result)? }
-        let next: Map<str, u64> = Map.new()
-        for key in state.keys_view() { next.insert(key.clone(), get_buffer(result, key)?) }
-        p.keep(next)?
-        state = move next
+        advance_state(p, mut state, result)?
     }
     let updates_ns = std.sys.Clock.now() - begin
     let step = p.read_f32(get_buffer(state, "step")?, [])?[0]
