@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import shlex
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
@@ -87,7 +88,7 @@ def state_projection(params, scan):
     )
 
 
-def run_candidate(engine, options, mesh, data):
+def run_candidate(engine, options, mesh, data, *, overlap=False):
     """Run an independent donated trainer with identical initialization and scoring."""
     if (
         options.runtime_scale
@@ -108,24 +109,65 @@ def run_candidate(engine, options, mesh, data):
     start = perf_counter()
     m, config, optimizer_config = belay.dense_recipe(options, mesh)
     dtype = jnp.bfloat16 if options.compute == "bf16" else jnp.float32
-    mp = jmp.Policy(jnp.float32, dtype, dtype)
+    policy = (
+        belay.windows.WindowPolicy if options.reference_window_bounds else jmp.Policy
+    )
+    mp = policy(jnp.float32, dtype, dtype)
     opt = (
         belay.hyperball.reference(optimizer_config, belay.STEPS, mesh)
         if options.optimizer == "muonh"
         else optimizer_config.build(belay.STEPS)
     )
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
-    state = jax.jit(
+    initialize = jax.jit(
         lambda k: belay.train.initial_state(m, optimizer=opt, mp=mp, key=k)
-    )(key)
-    jax.block_until_ready(state)
-    initialized = perf_counter()
+    )
+
+    @jax.jit
+    def evaluate(params, batch):
+        return mp.cast_to_compute(params).next_token_loss(
+            batch.tokens, batch.loss_weight, mask=batch.attn_mask, logsumexp_weight=None
+        )
+
     first = data[0]
+
+    def compile_step(state):
+        if engine == "jax":
+            leaves, tree = jax.tree.flatten(state)
+            return belay.compile_grug(
+                opt, mp, options.microbatches, tree, leaves, first, False
+            )[0]
+        return belay.compile_erythro(
+            config, Runtime(backend=jax.default_backend()), mesh, options.attention
+        )[0]
+
+    def init_model():
+        with jax.set_mesh(mesh):
+            return jax.block_until_ready(initialize(key))
+
+    if overlap:
+        # Trace shapes once. Each worker needs its own explicit JAX mesh context.
+        shapes = jax.eval_shape(initialize, key)
+
+        def compile_score():
+            with jax.set_mesh(mesh):
+                return evaluate.lower(shapes.params, data[-1]).compile()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            init_job = pool.submit(init_model)
+            score_job = pool.submit(compile_score)
+            step = compile_step(shapes)
+            state = init_job.result()
+            score_fn = score_job.result()
+        initialized = start
+    else:
+        state = init_model()
+        initialized = perf_counter()
+        step = compile_step(state)
+        score_fn = evaluate
+
     if engine == "jax":
         leaves, tree = jax.tree.flatten(state)
-        step, _ = belay.compile_grug(
-            opt, mp, options.microbatches, tree, leaves, first, False
-        )
         memory = belay.footprint(step.memory_analysis())
         prepared = perf_counter()
         for batch in data[:-1]:
@@ -134,9 +176,6 @@ def run_candidate(engine, options, mesh, data):
         trained = perf_counter()
         model = tree.unflatten(leaves).params
     else:
-        step, _ = belay.compile_erythro(
-            config, Runtime(backend=jax.default_backend()), mesh, options.attention
-        )
         memory = belay.footprint(step.compiled.get_compiled_memory_stats())
         # The mapping only aliases initial buffers that are not needed after donation.
         scan = options.scan_layers
@@ -165,13 +204,7 @@ def run_candidate(engine, options, mesh, data):
     jax.block_until_ready(model)
     converted = perf_counter()
 
-    @jax.jit
-    def evaluate(params, batch):
-        return mp.cast_to_compute(params).next_token_loss(
-            batch.tokens, batch.loss_weight, mask=batch.attn_mask, logsumexp_weight=None
-        )
-
-    score = float(evaluate(model, data[-1]))
+    score = float(score_fn(model, data[-1]))
     end = perf_counter()
     if not np.isfinite(score):
         raise ArithmeticError(score)
@@ -181,7 +214,8 @@ def run_candidate(engine, options, mesh, data):
         seed=options.seed,
         steps=options.steps,
         loss=score,
-        init=initialized - start,
+        overlap=overlap,
+        init=None if overlap else initialized - start,
         prepare=prepared - initialized,
         train=trained - prepared,
         convert=converted - trained,
@@ -193,6 +227,11 @@ def run_candidate(engine, options, mesh, data):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--overlap",
+        action="store_true",
+        help="prepare the model, training step and validation executable concurrently",
+    )
     p.add_argument("--engine", choices=("jax", "erythro"), required=True)
     p.add_argument(
         "--levanter",
@@ -241,7 +280,7 @@ def main():
                 raise ValueError(
                     "all candidates must use the same data, precision and kernel policy"
                 )
-            row = run_candidate(args.engine, options, mesh, data)
+            row = run_candidate(args.engine, options, mesh, data, overlap=args.overlap)
             print(
                 json.dumps(
                     dict(candidate=name, data_hash=fingerprint.hexdigest(), **row)
