@@ -123,7 +123,7 @@ def prepare(folder, engine, task):
     if engine == "blood":
         subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
         shutil.copyfile(ROOT / "workspace.blood", folder / "workspace.blood")
-        for package in ["core", "rill", "rill/model"]:
+        for package in ["core", "pjrt", "rill", "rill/model"]:
             (folder / package).mkdir(parents=True, exist_ok=True)
             for path in (ROOT / package).glob("*.blood"):
                 shutil.copyfile(path, folder / path.relative_to(ROOT))

@@ -1,0 +1,51 @@
+namespace erythro
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FfiBinding {
+    platform: str
+    library: str
+    handler: str
+    @std.Json(omit_empty)
+    options: Option<FfiOptions> = .None
+    // Files that can affect the implementation without changing the handler.
+    @std.Json(omit_empty)
+    dependencies: Vec<str> = []
+}
+
+/// Choose a file containing a StableHLO function or a shared library and export.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct KernelBinding {
+    symbol: str
+    @std.Json(omit_empty)
+    stablehlo: str = ""
+    @std.Json(omit_empty)
+    ffi: Option<FfiBinding> = .None
+}
+
+pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    for b in bindings {
+        if !valid_symbol(b.symbol) { return .Some("invalid kernel symbol @${b.symbol}") }
+        if !seen.insert(b.symbol.clone()) { return .Some("duplicate binding for @${b.symbol}") }
+        let has_text = !b.stablehlo.is_empty()
+        let has_handler = b.ffi is .Some(_)
+        if has_text == has_handler {
+            return .Some("provide exactly one of stablehlo or ffi for @${b.symbol}")
+        }
+        if b.ffi is .Some(f) {
+            if !(f.platform is "cpu" | "cuda" | "rocm" | "tpu") { return .Some("unknown FFI platform ${f.platform}") }
+            if !f.library.contains("/") || !valid_symbol(f.handler) {
+                return .Some("provide an explicit library path and handler for @${b.symbol}")
+            }
+            let paths: Set<str> = Set.new()
+            for path in f.dependencies {
+                if path.is_empty() || path == f.library || !paths.insert(path.clone()) {
+                    return .Some("provide distinct, nonempty dependency paths for @${b.symbol}")
+                }
+            }
+        }
+    }
+    .None
+}

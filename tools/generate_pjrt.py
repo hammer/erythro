@@ -353,7 +353,7 @@ def main():
         check=True,
     )
     contents = generate(header)
-    output = ROOT / "core" / "pjrt_bindings.blood"
+    output = ROOT / "pjrt" / "pjrt_bindings.blood"
     if args.check:
         if not output.exists() or output.read_text() != contents:
             parser.error(

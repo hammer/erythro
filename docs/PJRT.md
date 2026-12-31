@@ -1,6 +1,6 @@
 # Run Erythro from Blood through PJRT
 
-Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](../rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../core/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Erythro C++ runtime.
+Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Rill](../rill/README.md#local-data-parallelism) can split a batch across local devices. Both executables call the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Erythro C++ runtime.
 
 ## Build and run on Linux x86-64
 
@@ -37,7 +37,7 @@ The first JSON argument is a [Training](../rill/model/training.blood) recipe. In
 
 ## Reuse compiled programs
 
-For repeated trials with the same graph, set a private directory for the [executable cache](../core/pjrt_cache.blood). This option uses the OpenSSL 3 runtime library (`libcrypto.so.3`). The executable cache is separate from the download cache. Try two invocations in the same shell.
+For repeated trials with the same graph, set a private directory for the [executable cache](../pjrt/pjrt_cache.blood). This option uses the OpenSSL 3 runtime library (`libcrypto.so.3`). The executable cache is separate from the download cache. Try two invocations in the same shell.
 
 ```sh
 export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
@@ -51,7 +51,7 @@ Executables contain native code. Use a trusted per-host directory owned by you w
 
 ## Call the plugin directly
 
-The [generator](../tools/generate_pjrt.py) uses Clang and the verified C header to measure C layouts and generate [Blood declarations](../core/pjrt_bindings.blood). Only maintainers updating the bindings need Python, the C++ compiler and the header. To check for drift, run
+The [generator](../tools/generate_pjrt.py) uses Clang and the verified C header to measure C layouts and generate [Blood declarations](../pjrt/pjrt_bindings.blood). Only maintainers updating the bindings need Python, the C++ compiler and the header. To check for drift, run
 
 ```sh
 ./scripts/pjrt/pjrt_artifacts.sh --header .pjrt
@@ -60,11 +60,11 @@ python tools/generate_pjrt.py --check .pjrt/pjrt_c_api.h
 ./erythro pjrt-derivative .pjrt/pjrt_cpu.so
 ```
 
-The two Blood commands load the plugin directly. The [derivative example](../core/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./erythro native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
+The two Blood commands load the plugin directly. The [derivative example](../pjrt/pjrt_derivative.blood) checks that the derivative of x³ at 2 is 12. With the [CUDA environment](PLUGINS.md#nvidia) active and one GPU visible, substitute `.pjrt/pjrt_cuda.so`. Use `./erythro native-check .pjrt` to exercise changing inputs, asynchronous submission, donation and stale buffer rejection.
 
 ## Use PJRT in a Blood workload
 
-[The binding](../core/pjrt.blood) uses the [generated service](../core/pjrt_bindings.blood) for `@indirect` calls. [The entry point](../cli/main.blood) provides the FFI capability. A linear client must be closed exactly once. Inside that scope, a new workload can follow this pattern from [the native runner](../rill/model/native_trial.blood).
+[The binding](../pjrt/pjrt.blood) uses the [generated service](../pjrt/pjrt_bindings.blood) for `@indirect` calls. [The entry point](../cli/main.blood) provides the FFI capability. A linear client must be closed exactly once. Inside that scope, a new workload can follow this pattern from [the native runner](../rill/model/native_trial.blood).
 
 ```blood
 let p = open_pjrt(dir)?
@@ -78,11 +78,11 @@ let .Some(loss) = result.lookup("loss") else { fail PjrtError.InvalidFeed }
 assert p.read_f32(loss, [])? == [9.0]
 ```
 
-Blood checks names, shapes and dtypes at dispatch. [Host transfers](../core/pjrt_transfers.blood) support FP32 and signed int32 slices and native-endian bytes for all port types. The [runtime](../core/pjrt_execution.blood) waits on completion events. Keep each client on its opening thread. After a donated update take the **returned** state and call `p.keep(state)?` to release the remaining buffers in that client. Closing the linear client drains launches and releases buffers and programs. Individual buffer handles are checked at runtime.
+Blood checks names, shapes and dtypes at dispatch. [Host transfers](../pjrt/pjrt_transfers.blood) support FP32 and signed int32 slices and native-endian bytes for all port types. The [runtime](../pjrt/pjrt_execution.blood) waits on completion events. Keep each client on its opening thread. After a donated update take the **returned** state and call `p.keep(state)?` to release the remaining buffers in that client. Closing the linear client drains launches and releases buffers and programs. Individual buffer handles are checked at runtime.
 
 ### Compile and run on several devices
 
-Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](../core/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../core/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
+Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](../pjrt/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../pjrt/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
 
 For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../rill/model/native_trial.blood) handles this for a [data-parallel recipe](../rill/examples/mesh.json).
 

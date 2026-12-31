@@ -52,7 +52,7 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 ./scripts/checks/check_core.sh .pjrt
 ```
 
-[This example](../scripts/checks/check_core.sh) creates an independent workspace with only `core/` and a tiny Blood application. It differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
+[This example](../scripts/checks/check_core.sh) creates an independent workspace with `core/` and `pjrt/`. It verifies that a pure `erythro_core` package traces and lowers with no FFI capability, then builds a small `erythro_pjrt` application that differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
 
 ## How a training step reaches XLA
 
@@ -60,5 +60,5 @@ This [script](../scripts/checks/check_native.sh) builds both binaries and instal
 | --- | --- |
 | Describe an update | [Rill’s model](../rill/model/llama.blood) and [optimizer](../rill/model/optimizer.blood) build operations on [traced tensors](../core/trace.blood). |
 | Differentiate and transform | [Reverse mode](../core/autodiff.blood) sums cotangents. [Scans](../core/scan.blood) and [sharding](../core/sharding.blood) describe repeated work and placement. |
-| Compile | [StableHLO lowering](../core/stablehlo.blood) produces a module. [Blood bindings](../core/pjrt_bindings.blood) call the plugin’s C API to compile it for the requested devices. |
-| Execute | [Rill](../rill/engine.blood) supplies named buffers to [PJRT](../core/pjrt_execution.blood), waits for completion and replaces donated state with the returned buffers. |
+| Compile | [StableHLO lowering](../core/stablehlo.blood) produces a module. [Blood bindings](../pjrt/pjrt_bindings.blood) call the plugin’s C API to compile it for the requested devices. |
+| Execute | [Rill](../rill/engine.blood) supplies named buffers to [PJRT](../pjrt/pjrt_execution.blood), waits for completion and replaces donated state with the returned buffers. |

@@ -103,7 +103,7 @@ let caller = freeze([y.named("y"), g[0].named("dx"), g[1].named("dw")]).lower()
 
 Here `product` takes `x` and `w` and returns one tensor. The pullback receives `x`, `w` and the output cotangent. It returns one gradient per floating input in order. Each name has one static signature per program. Only functions used by the trace require bindings. See [the runnable product check](../../cli/native.blood) and [packed attention](../../core/packed.blood). For a custom derivative of an existing operation use `Tensor.custom_vjp`.
 
-For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target, FfiOptions {})` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../core/kernel_files.blood) handle linking and registration.
+For in-memory code, `link_artifact` takes an artifact and a list of `Kernel.StableHlo(symbol, source)` or `Kernel.Ffi(symbol, target, FfiOptions {})` values. Register any FFI targets before preparing the graph. The [training check](../../rill/model/link_probe.blood) builds attention, its pullback and the loss as separate Blood programs and compares every update output. For file bindings, [`link_files` and `Pjrt.prepare_linked`](../../pjrt/kernel_files.blood) handle linking and registration.
 
 ## Compare embedding implementations on H100
 

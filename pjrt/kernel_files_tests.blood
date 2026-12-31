@@ -1,0 +1,62 @@
+namespace erythro
+
+priv fn file_probe_pullbacks() -> Artifact needs { Trace } {
+    let x = input("x", [4], .F32)
+    let y = x.custom_vjp(x, x, "pull")
+    let z = y.custom_vjp(y, y, "pull_extra")
+    let dx = grad(z.total(), [x])[0]
+    let mesh = Mesh { axes: [Axis { name: "data", size: 2 }], inputs: Map.new(), outputs: Map.new() }
+    mesh.inputs.insert("x", ["data"])
+    mesh.outputs.insert("dx", ["data"])
+    freeze([dx.named("dx")]).partition(mesh)
+}
+
+priv fn file_probe_identity() -> str {
+    "func.func @main(%x: tensor<4xf32>, %g: tensor<4xf32>) -> tensor<4xf32> { return %g : tensor<4xf32> }"
+}
+
+test "kernel files identify a rebuilt library even at the same path" {
+    let a = provide { Trace.Local } { file_probe_pullbacks() }
+    let f = FfiBinding { platform: "cpu", library: "./pull.so", handler: "gradient" }
+    let bindings: Vec<KernelBinding> = [
+        KernelBinding { symbol: "pull", stablehlo: "pull.mlir" },
+        KernelBinding { symbol: "pull_extra", ffi: .Some(f) }
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("pull.mlir", file_probe_identity())?
+        std.sys.Fs.write("./pull.so", [1, 2, 3])?
+        let before = link_files(a.clone(), bindings)?
+        let again = link_files(a.clone(), bindings)?
+        assert before.graph.mlir == again.graph.mlir
+        std.sys.Fs.write("./pull.so", [1, 2, 4])?
+        let after = link_files(move a, bindings)?
+        assert before.graph.mlir != after.graph.mlir
+    }
+}
+
+test "declared FFI dependency bytes invalidate both resolved graphs and an active client path" {
+    let f = FfiBinding {
+        platform: "cpu", library: "./kernel.so", handler: "gate"
+        dependencies: ["./first.so", "./second.so"]
+    }
+    let a = provide { Trace.Local } { file_probe_pullbacks() }
+    let bindings: Vec<KernelBinding> = [
+        KernelBinding { symbol: "pull", ffi: .Some(f.clone()) },
+        KernelBinding { symbol: "pull_extra", ffi: .Some(f.clone()) }
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write(f.library, [10, 20])?
+        std.sys.Fs.write(f.dependencies[0], [3, 4])?
+        std.sys.Fs.write(f.dependencies[1], [5, 6])?
+        let original = link_files(a.clone(), bindings)?
+        let loaded: Map<str, u64> = Map.new()
+        for path in original.files.keys_view() {
+            assert remember_file(mut loaded, path, file_digest(path)?)
+        }
+        std.sys.Fs.write(f.dependencies[1], [7, 6])?
+        let rebuilt = link_files(move a, bindings)?
+        assert rebuilt.graph.mlir != original.graph.mlir
+        assert remember_file(mut loaded, f.library, file_digest(f.library)?)
+        assert !remember_file(mut loaded, f.dependencies[1], file_digest(f.dependencies[1])?)
+    }
+}

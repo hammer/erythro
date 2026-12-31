@@ -8,16 +8,35 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 git init -q "$scratch"
 cd "$scratch"
-mkdir core plugins
+mkdir core pjrt pure plugins
 cp "$root"/core/*.blood core/
+cp "$root"/pjrt/*.blood pjrt/
 cat > workspace.blood <<'EOF'
-Workspace { members: [".", "core"] }
+Workspace { members: [".", "pure", "core", "pjrt"] }
+EOF
+cat > pure/package.blood <<'EOF'
+Package {
+    name: "pure_trace"
+    deps: [Dep { name: "erythro_core" }]
+}
+EOF
+cat > pure/trace_test.blood <<'EOF'
+namespace pure_trace
+
+test "pure erythro_core traces and lowers without FFI" {
+    let a = provide { erythro.Trace.Local } {
+        let x = erythro.input("x", [2], .F32)
+        let dx = erythro.grad(x.mul(x).total(), [x])[0]
+        erythro.freeze([dx.named("gradient")]).lower()
+    }
+    assert a.mlir.contains("stablehlo.multiply")
+}
 EOF
 cat > package.blood <<'EOF'
 Package {
     name: "square"
     entry: "square.main"
-    deps: [Dep { name: "erythro_core", allow_ffi: true }]
+    deps: [Dep { name: "erythro_core" }, Dep { name: "erythro_pjrt", allow_ffi: true }]
     ffi: Ffi { symbols: ["@indirect"] }
 }
 EOF

@@ -21,7 +21,7 @@ For an H100, activate the [CUDA runtime](../rill/README.md#measure-gpu-performan
 CUDA_VISIBLE_DEVICES=0 ./erythro native-ffi-cuda .pjrt "$PWD/.pjrt/libgate_cuda.so"
 ```
 
-Both commands register the functions through the [PJRT FFI extension](../core/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
+Both commands register the functions through the [PJRT FFI extension](../pjrt/pjrt.blood) and verify values and gradients with and without rematerialization. Each command also links the same gate from a file binding and checks a mixed mask, distinct column weights, aliased output and both gradients. The [binding example](../examples/kernels/README.md#try-a-typed-cpu-handler) lists the explicit layouts and attributes. The CUDA kernels use the stream supplied by XLA. This small gate and serial reduction are correctness examples.
 
 ## Bind a handler
 

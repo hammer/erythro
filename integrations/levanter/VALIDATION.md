@@ -92,9 +92,9 @@ For example, a Blood test traces repeated expert selection and inspects the accu
 
 ## Use Erythro without the decoder
 
-For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation, StableHLO lowering and PJRT bindings. To reuse Rill's decoder and optimizer, add [`erythro_model`](../../rill/model/package.blood). Both packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
+For a new model, depend on [`erythro_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`erythro_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`erythro_model`](../../rill/model/package.blood) to reuse Rill's decoder and optimizer. All three packages use the `erythro` namespace. Blood requires a direct dependency on each package you call.
 
-After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing only `core/` and a tiny program. It differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
+After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing `core/` and `pjrt/`, checks pure tracing without FFI, then differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
 
 ## Inspect derivatives and loops
 
@@ -142,7 +142,7 @@ flowchart TD
 | [Tracing](../../core/trace.blood) and [differentiation](../../core/autodiff.blood) | Tensor handles refer to equations in a scoped tape. Reverse mode sums contributions where values are reused. Forward mode transposes the pullback again. |
 | [Batching](../../core/program.blood), [layer scan](../../core/layer_scan.blood) and [update loop](../../core/scan.blood) | Map the same leading axis over operands, differentiate a uniform layer stack, or repeat an already differentiated optimizer step over batches. |
 | [Decoder](../../rill/model/llama.blood) and [training](../../rill/model/training.blood) with [AdamW](../../rill/model/optimizer.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
-| [Lowering](../../core/stablehlo.blood), [sharding](../../core/sharding.blood), [Blood FFI](../../core/pjrt.blood), [Python PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
+| [Lowering](../../core/stablehlo.blood), [sharding](../../core/sharding.blood), [Blood FFI](../../pjrt/pjrt.blood), [Python PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
 | [Kernel calls](../../core/packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 
 For smaller workloads, see [Snowball expert routing](../../rill/model/snowball.blood), [Mochi policy loss and Muon](../../rill/model/workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).

@@ -235,3 +235,11 @@ pub fn Pjrt.execute_group(p: Pjrt, programs: Vec<PjrtProgram>, feeds: Vec<Map<st
     }
     outputs
 }
+
+pub fn check_numerics(p: Pjrt, result: Map<str, u64>, sites: Vec<str>, context: str) needs { std.Unsafe, PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let index = p.read_i32(get_buffer(result, "first_nonfinite")?, [])?[0]
+    if index == -1 { return }
+    if index < 0 || index.to_u64() >= sites.len() { fail PjrtError.InvalidFeed }
+    std.sys.Stdio.eprintln("nonfinite $context: ${sites[index.to_u64()]}")
+    fail PjrtError.InvalidTrial
+}

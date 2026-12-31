@@ -1,0 +1,11 @@
+Package {
+    name: "erythro_pjrt"
+    version: "0.1.0"
+    deps: [Dep { name: "erythro_core" }]
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlerror", "dlclose", "@indirect", "calloc", "free",
+            "aligned_alloc", "memcpy", "getenv", "realpath", "lstat", "geteuid", "mkdir",
+            "open", "close", "flock", "read", "write", "rename", "unlink", "__errno_location"]
+        linux: Link { libs: ["dl"] }
+    }
+}
