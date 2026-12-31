@@ -248,7 +248,7 @@ def compare(reference, actual, baseline=None):
     if reference.keys() != actual.keys():
         raise ValueError(reference.keys() ^ actual.keys())
     for group in ("params", "mu", "nu"):
-        sq = ref = worst = change = 0.0
+        sq = ref = observed_sq = worst = change = 0.0
         where = ""
         for key, expected in reference.items():
             kind = key.split("/", 1)[0] if key.startswith(("mu/", "nu/")) else "params"
@@ -265,11 +265,17 @@ def compare(reference, actual, baseline=None):
                 worst, where = high, key
             sq += float(np.sum(diff * diff, dtype=np.float64))
             ref += float(np.sum(expected * expected, dtype=np.float64))
+            observed_sq += float(np.sum(observed * observed, dtype=np.float64))
             if baseline is not None:
                 delta = expected - baseline[key]
                 change += float(np.sum(delta * delta, dtype=np.float64))
         result[group] = dict(
-            max_abs=worst, leaf=where, relative_l2=(sq / max(ref, 1e-30)) ** 0.5
+            max_abs=worst,
+            leaf=where,
+            reference_l2=ref**0.5,
+            observed_l2=observed_sq**0.5,
+            difference_l2=sq**0.5,
+            relative_l2=(sq / max(ref, 1e-30)) ** 0.5,
         )
         if baseline is not None:
             result[group]["relative_to_update"] = (
@@ -559,7 +565,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         native_batch = native_inputs(batch)
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
-        sample = i in (0, 1, 7, options.steps - 1) or (offset + i + 1) % 100 == 0
+        sample = i in (0, 1, 7, 36, options.steps - 1) or (offset + i + 1) % 100 == 0
         if sample and probes:
             before = {
                 k: v.copy()
