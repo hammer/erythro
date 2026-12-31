@@ -10,7 +10,7 @@ Run commands from the **repository root**. Python entry points, dependency files
 | --- | --- | --- |
 | Do uploaded arrays and gradients survive execution? | [Numerical checks](#optional-python-host-without-jax) | Python, NumPy and a CPU plugin |
 | Does a decoder update match a second host? | [JAX validation](VALIDATION.md) and [array tests](ARRAYS.md) | Pinned JAX CPU environment |
-| What matched the original Levanter workloads? | [Results](RESULTS.md) and [reproduction](REPRODUCE.md) | Pinned Marin checkout and dependencies |
+| What matched the original Levanter workloads? | [Results](RESULTS.md) | Pinned Marin checkout and dependencies |
 | Does an architecture edit transfer to Grug? | [Architecture search](SEARCH.md), [Belay](BELAY.md) and [variants](VARIANTS.md) | Grug, data and hardware specified in each guide |
 | How do the distributed kernels behave? | [Expert parallelism](EXPERTS.md) and [MXFP8](MXFP8.md) | Per-test reference environments |
 | Do expert gradients use the saved NVFP4 operands? | [Mixed-precision replay](NVFP4.md) | NumPy for scalar checks, optional Grug and Blackwell GPU checks |

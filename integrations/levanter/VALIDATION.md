@@ -145,7 +145,7 @@ flowchart TD
 | [Lowering](../../core/stablehlo.blood), [sharding](../../core/sharding.blood), [Blood FFI](../../pjrt/pjrt.blood), [Python PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
 | [Kernel calls](../../core/packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 
-For smaller workloads, see [Snowball expert routing](../../model/snowball.blood), [Mochi policy loss and Muon](../../cli/workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).
+For smaller workloads, see [Snowball expert routing](../../model/snowball.blood), [Mochi policy loss and Muon](../../cli/workloads.blood), and the [original Levanter CPU results](RESULTS.md).
 
 ## Scope
 

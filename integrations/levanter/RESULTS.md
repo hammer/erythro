@@ -2,7 +2,7 @@
 
 **A complete tiny FP32 training step works. Matching every attention output still leaves room for different training gradients.** Keep native JAX as the training implementation. Hemax is useful as an independent way to test which operations change a result.
 
-These CPU measurements are from 30 December 2026. The [reproduction guide](REPRODUCE.md) pins the dependencies and includes commands for the passing and failing cases. [Marin at a9e370a](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26) supplies the reference functions. The [Blood implementation](https://github.com/hammer/hemax/tree/be47b559064ad4563053e4e571f3a153298c339c) and [additional JAX controls](https://github.com/hammer/hemax/commit/4b332ba130b721ff8e49b5909fa80c40909a89c5) use those functions only in the comparison scripts. The [changing-batch test](https://github.com/hammer/hemax/tree/b5bd928c2f52b9bf1381da447cd0b6f248e2d747) adds a mixed-precision update to the same implementation. Both implementations run on XLA, so a shared compiler error could evade these checks.
+These CPU measurements are from 30 December 2026. [Marin at a9e370a](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26) supplies the reference functions. The [Blood implementation](https://github.com/hammer/hemax/tree/be47b559064ad4563053e4e571f3a153298c339c) and [additional JAX controls](https://github.com/hammer/hemax/commit/4b332ba130b721ff8e49b5909fa80c40909a89c5) use those functions only in the comparison scripts. Both implementations run on XLA, so a shared compiler error could evade these checks.
 
 ## A complete decoder
 
