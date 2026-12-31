@@ -69,3 +69,24 @@ The extra clocks cover that update only. They preserve launch order, waits and t
 | `release_ns` | Check live buffers and release unused ones across the pipeline between groups and windows |
 
 Submission and finish times are **inside** the top-level group timings. A long first finish may hide much of another stage’s work. Use a device trace to compare actual activity. Transfer times likewise break down the existing top-level transfer total. To account for the rest of the update, sum the top-level group, transfer, zero, norm and Adam times, then add feed, loss, route and release times. The remainder includes scheduling and accounting overhead. Validation and checkpoints run outside the update.
+
+### Measure GPU activity
+
+Use an Nsight Systems **node-level** CUDA capture. A graph-level capture can hide all kernels on an owner. This example measures an entire short run. To study one update, restrict capture to that update with an external profiler range. The host `profile_step` setting controls only Rill’s clocks.
+
+~~~sh
+nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
+    -o pipeline ./rill/run pipeline-cuda .pjrt /tmp/profile.json
+nsys export -t sqlite -o pipeline.sqlite pipeline.nsys-rep
+python rill/profile_pipeline.py pipeline.sqlite --stages 4 --owners 2 > activity.json
+python -m unittest discover -s rill -p test_profile_pipeline.py
+~~~
+
+This read-only analysis expects consecutive CUDA ordinals from zero in stage order. Use a single process and visible devices in that order. The tool rejects missing kernel devices, unresolved names and opaque graph ranges. It sweeps the interval from the first CUDA activity start to the last end, counting overlapping ranges once at each level. For each device, stage and the whole job, these four fields sum to `span_ns`:
+
+- `work_only_ns` covers non-NCCL kernels, local copies or memory fills without observed communication.
+- `communication_only_ns` covers kernels with NCCL in the symbol or host and peer copies without other observed work.
+- `overlap_ns` covers simultaneous communication and work, potentially on different devices within a stage or job.
+- `unobserved_ns` covers gaps in these CUDA records, including host work, synchronization and pipeline bubbles.
+
+The `inclusive_ns` categories can overlap. Copy counts and bytes belong to the activity’s recorded device, including the sending device for typical peer copies. NCCL kernel time may include waiting. Other kernels can implement communication too. Treat these numbers as evidence for follow-up experiments. Neither the sum across devices nor the communication-only duration predicts the speedup from a change. Compare elapsed times with profiling disabled.
