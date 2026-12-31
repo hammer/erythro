@@ -1,0 +1,76 @@
+namespace erythro
+
+test "native expert banks preserve named streams across scanned and unrolled layers" {
+    let name = "model.layers.mlp.experts.up_proj.weight"
+    let stacked = native_parameter(Port { name, dtype: "f32", shape: [2, 2, 3, 4] }, 17, true)
+    // FP32 bits from an independent implementation of FNV-1a, SplitMix64 and Marsaglia polar.
+    assert stacked[0].to_bits() == 3197782882
+    assert stacked[1].to_bits() == 3162667937
+    for i in 0..2 {
+        let p = Port { name: "model.layers.$i.mlp.experts.up_proj.weight", dtype: "f32", shape: [2, 3, 4] }
+        let unrolled = native_parameter(p, 17, false)
+        assert unrolled.len() == 24
+        for j in 0..24 { assert stacked[i * 24 + j].to_bits() == unrolled[j].to_bits() }
+    }
+    assert stacked[0] != stacked[24]
+}
+
+test "native optimizer state and identity edits start neutral" {
+    let p = Port { name: "model.layers.self_attn.sconv_k.weight", dtype: "f32", shape: [2, 2, 2] }
+    assert native_parameter(p, 4, true) == [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    p.shape = [2, 2]
+    p.name = "model.layers.input_layernorm.weight"
+    assert native_parameter(p, 4, true) == [1.0, 1.0, 1.0, 1.0]
+    p.name = "mu/model.layers.input_layernorm.weight"
+    assert native_parameter(p, 4, true) == [0.0, 0.0, 0.0, 0.0]
+    p.name = "step"
+    p.shape = []
+    assert native_parameter(p, 4, true) == [0.0]
+}
+
+test "native synthetic batches wrap the vocabulary and mask row boundaries" {
+    let m = Llama { batch: 3, length: 4, vocab: 11 }
+    assert native_tokens(m, 0, 17) == [10, 0, 1, 2, 6, 7, 8, 9, 10, 0, 1, 2]
+    assert native_tokens(m, 1, 17) == [5, 6, 7, 8, 3, 4, 5, 6, 3, 4, 5, 6]
+    assert native_weights(m) == [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+}
+
+test "native validation starting tokens are reserved" (seed: u64, mut random: std.Tape) {
+    let m = Llama { batch: 1 + random.pick(8), length: 2 + random.pick(4), vocab: 2 + random.pick(30) }
+    let held = native_tokens(m, 0, seed)
+    let train = native_tokens(m, 1 + random.pick(99), seed)
+    for i in 0..m.batch {
+        for j in 0..m.batch { assert train[i * m.length] != held[j * m.length] }
+    }
+}
+
+test "native byte streams read only a prefix and reject short files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("data", [0, 1, 255, 3])?
+        assert native_read("data", 3)? == [0, 1, 255]
+        let short = try native_read("data", 5)
+        assert short is .Err(std.sys.IoError { kind: .UnexpectedEof, path: "data" })
+    }
+}
+
+test "native byte split checks aligned rows across every batch" {
+    let train: Vec<i32> = [0, 1, 2, 3, 4, 5]
+    assert native_disjoint(train, [1, 2, 4, 6], 2)
+    assert !native_disjoint(train, [6, 7, 4, 5], 2)
+    assert !native_disjoint(train, [2], 2)
+}
+
+test "native trial rejects duplicate initializations, invalid byte vocabularies and linked kernels" {
+    let config = Training {}
+    let trial = NativeTrial { seeds: [17, 31] }
+    assert trial_error(config, trial) is .None
+    trial.seeds.push(17)
+    assert trial_error(config, trial) is .Some(_)
+    trial.seeds = [17]
+    trial.files = ["train", "held"]
+    assert trial_error(config, trial) is .Some(_)
+    config.model.vocab = 256
+    assert trial_error(config, trial) is .None
+    config.linked_embedding = true
+    assert trial_error(config, trial) is .Some(_)
+}

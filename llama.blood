@@ -132,6 +132,14 @@ priv fn dense_swiglu(mut bank: Parameters, path: str, h: Tensor, hidden: u64) ->
     linear(linear(h, gate).silu().mul(linear(h, up)), down)
 }
 
+priv fn decoder_routes(logits: Tensor, k: u64) -> (Tensor, Tensor) needs { Trace } {
+    let bias = scalar(0.0).expand([logits.shape()[1]], [])
+    let (ids, _, weights) = select_routes(logits, bias, k)
+    // Normalizing a single sigmoid to one would remove its learning signal.
+    let scale = if k == 1 { weights } else { normalized_gates(weights, 1.0) }
+    (ids, scale)
+}
+
 priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: Tensor) -> Tensor needs { Trace } {
     let n = c.variants.moe_experts
     if n == 0 || index < c.variants.moe_dense_layers {
@@ -144,10 +152,8 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
     let down = bank.weight("$path.experts.down_proj", [n, c.width, c.hidden])
     let x = h.reshape([c.batch * c.length, c.width])
     let logits = linear(x, router).cast(.F32)
-    let (ids, _, weights) = select_routes(logits, scalar(0.0).expand([n], []), k)
+    let (ids, scale) = decoder_routes(logits, k)
     bank.routes.push(ids)
-    // Normalizing a single sigmoid to one would remove its learning signal.
-    let scale = if k == 1 { weights } else { normalized_gates(weights, 1.0) }
     let routed = sparse_swiglu(x, ids, scale, gate, up, down).reshape(h.shape())
     if c.variants.moe_shared_hidden == 0 { return routed }
     routed.add(dense_swiglu(mut bank, "$path.shared", h, c.variants.moe_shared_hidden))

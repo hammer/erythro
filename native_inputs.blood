@@ -1,0 +1,71 @@
+namespace erythro
+
+/// Each stacked layer uses the name of its unrolled counterpart when seeding.
+pub fn native_layer_key(name: str, index: u64) -> str {
+    assert name.starts_with("model.layers.")
+    name.replace("model.layers.", "model.layers.$index.")
+}
+
+/// Allocate a flattened FP32 master parameter or optimizer slot in row-major order.
+/// Named random streams keep unchanged weights paired across architecture edits.
+pub fn native_parameter(port: Port, seed: u64, scan: bool) -> Vec<f32> {
+    assert port.dtype == "f32"
+    let size = volume(port.shape)
+    let name = port.name
+    if name == "step" || name.starts_with("mu/") || name.starts_with("nu/") {
+        return Vec.filled(size, 0.0)
+    }
+    assert name.ends_with(".weight") && !port.shape.is_empty()
+    let stacked = scan && name.starts_with("model.layers.")
+    let depth = if stacked { port.shape[0] } else { 1 }
+    let rank = port.shape.len()
+    if name.ends_with("norm.weight") { return Vec.filled(size, 1.0) }
+    if rank == 1 || (stacked && rank == 2) || name.ends_with(".attn_gate.weight") {
+        return Vec.filled(size, 0.0)
+    }
+    let width = port.shape[rank - 1]
+    let per_layer = size / depth
+    if name.contains(".sconv_") {
+        let taps = Vec.filled<f32>(size, 0.0)
+        for i in 0..depth {
+            for j in 0..width { taps[i * per_layer + j] = 1.0 }
+        }
+        return taps
+    }
+    let out = Vec.with_capacity<f32>(size)
+    let denominator = std.f32.sqrt(width.to_f32())
+    for i in 0..depth {
+        let key = if stacked { std.hash.fnv1a(native_layer_key(name, i)) } else { std.hash.fnv1a(name) }
+        let rng = std.rand.seeded(key ^ seed)
+        for _ in 0..per_layer { out.push(rng.normal_f32() / denominator) }
+    }
+    out
+}
+
+/// Count upwards modulo the vocabulary. Reserve index zero for validation.
+/// Draw every training batch from a separate stream so it can be replayed directly.
+pub fn native_tokens(model: Llama, index: u64, data_seed: u64) -> Vec<i32> {
+    let vocab = model.vocab
+    assert model.length >= 2 && model.batch > 0 && vocab >= 2 && vocab <= 2147483648
+    let split = std.num.min(model.batch, std.num.max(1, vocab / 4))
+    let starts = Vec.with_capacity<u64>(vocab)
+    for i in 0..vocab { starts.push(i) }
+    let order = std.rand.seeded(data_seed)
+    order.shuffle(mut starts)
+    let rng = std.rand.seeded(std.rand.splitmix_word(data_seed, index))
+    let tokens = Vec.with_capacity<i32>(model.batch * model.length)
+    for i in 0..model.batch {
+        let row = if index == 0 { i % split } else { rng.range_u64(split, vocab) }
+        let start = starts[row]
+        for j in 0..model.length { tokens.push(((start + j) % vocab).to_i32()) }
+    }
+    tokens
+}
+
+/// Never score a target across a sequence boundary.
+pub fn native_weights(model: Llama) -> Vec<f32> {
+    assert model.length >= 2 && model.batch > 0
+    let weights = Vec.filled<f32>(model.batch * model.length, 1.0)
+    for i in 1..=model.batch { weights[i * model.length - 1] = 0.0 }
+    weights
+}

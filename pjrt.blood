@@ -1,0 +1,165 @@
+namespace erythro
+
+// Only the typed adapter below calls native function pointers. The service is
+// local to the host thread. Each slice crosses the ABI as an address and count.
+extern service PjrtLib {
+    fn load(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn error() -> Option<std.ffi.CStr> = "dlerror"
+    fn unload(lib: u64) -> i32 = "dlclose"
+    @indirect fn reason(fp: u64) -> std.ffi.CStr
+    @indirect fn open(fp: u64, plugin: [u8]) -> u64
+    @indirect fn close(fp: u64, client: u64)
+    @indirect fn compile(fp: u64, client: u64, mlir: [u8], outputs: u64) -> u64
+    @indirect fn put_f32(fp: u64, client: u64, dtype: [u8], shape: [u64], data: [f32]) -> u64
+    @indirect fn put_i32(fp: u64, client: u64, dtype: [u8], shape: [u64], data: [i32]) -> u64
+    @indirect fn read_f32(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64], mut data: [f32]) -> u64
+    @indirect fn read_i32(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64], mut data: [i32]) -> u64
+    @indirect fn validate(fp: u64, client: u64, id: u64, dtype: [u8], shape: [u64]) -> u64
+    @indirect fn run(fp: u64, client: u64, id: u64, inputs: [u64], mut outputs: [u64]) -> u64
+    @indirect fn retain(fp: u64, client: u64, keep: [u64]) -> u64
+}
+
+@derive(Copy, Show)
+pub enum PjrtError { Loader, Runtime, InvalidFeed, InvalidTrial }
+
+pub linear struct Pjrt {
+    priv library: u64
+    priv client: u64
+    priv reason: u64
+    priv close: u64
+    priv compile: u64
+    priv put: u64
+    priv read: u64
+    priv validate: u64
+    priv run: u64
+    priv retain: u64
+}
+
+pub struct PjrtProgram {
+    priv id: u64
+    inputs: Vec<Port>
+    outputs: Vec<Port>
+}
+
+priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let fp = PjrtLib.symbol(lib, name)
+    if fp == 0 {
+        if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
+        fail PjrtError.Loader
+    }
+    fp
+}
+
+priv fn pjrt_check(id: u64, error: u64) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if id == 0 {
+        std.sys.Stdio.eprintln(PjrtLib.reason(error).to_str()?)
+        fail PjrtError.Runtime
+    }
+    id
+}
+
+/// Open the versioned adapter and its CPU plugin from a trusted installation.
+/// The caller must consume the linear client with close_pjrt, normally via defer.
+pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    if dir.is_empty() { fail PjrtError.Loader }
+    let path = "$dir/liberythro_pjrt.so"
+    // RTLD_NOW resolves the adapter before we open a client.
+    let lib = PjrtLib.load(std.ffi.CStr.from_str(path)?, 2)
+    if lib == 0 {
+        if PjrtLib.error() is .Some(reason) { std.sys.Stdio.eprintln(reason.to_str()?) }
+        fail PjrtError.Loader
+    }
+    errdefer PjrtLib.unload(lib)
+    let open = symbol(lib, c"ep1_open")?
+    let reason = symbol(lib, c"ep1_error")?
+    let close = symbol(lib, c"ep1_close")?
+    let compile = symbol(lib, c"ep1_compile")?
+    let put = symbol(lib, c"ep1_put")?
+    let read = symbol(lib, c"ep1_read")?
+    let validate = symbol(lib, c"ep1_validate")?
+    let run = symbol(lib, c"ep1_run")?
+    let retain = symbol(lib, c"ep1_retain")?
+    let client = pjrt_check(PjrtLib.open(open, "$dir/pjrt_cpu.so"), reason)?
+    Pjrt { library: lib, client, reason, close, compile, put, read, validate, run, retain }
+}
+
+pub fn close_pjrt(move p: Pjrt) needs { PjrtLib } {
+    match p {
+        Pjrt { library, client, close, .. } => {
+            PjrtLib.close(close, client)
+            let _ = PjrtLib.unload(library)
+        }
+    }
+}
+
+pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if !a.mesh.is_empty() {
+        std.sys.Stdio.eprintln("the native PJRT adapter expects an unsharded program")
+        fail PjrtError.InvalidFeed
+    }
+    let id = pjrt_check(PjrtLib.compile(p.compile, p.client, a.mlir, a.outputs.len()), p.reason)?
+    PjrtProgram { id, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
+}
+
+pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    pjrt_check(PjrtLib.put_f32(p.put, p.client, "f32", shape, data), p.reason)?
+}
+
+pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    pjrt_check(PjrtLib.put_i32(p.put, p.client, "i32", shape, data), p.reason)?
+}
+
+pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let data: Vec<f32> = Vec.filled(volume(shape), 0.0)
+    let _ = pjrt_check(PjrtLib.read_f32(p.read, p.client, id, "f32", shape, mut data), p.reason)?
+    data
+}
+
+pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let data: Vec<i32> = Vec.filled(volume(shape), 0)
+    let _ = pjrt_check(PjrtLib.read_i32(p.read, p.client, id, "i32", shape, mut data), p.reason)?
+    data
+}
+
+priv fn check_port(p: Pjrt, id: u64, port: Port) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let ok = PjrtLib.validate(p.validate, p.client, id, port.dtype, port.shape)
+    if ok == 0 { std.sys.Stdio.eprintln("invalid buffer for ${port.name}") }
+    let _ = pjrt_check(ok, p.reason)?
+}
+
+/// Dispatch by port name. Keep only the returned state after a donated update.
+pub fn Pjrt.execute(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Map<str, u64> needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let inputs: Vec<u64> = []
+    for port in program.inputs {
+        let .Some(id) = feed.lookup(port.name) else {
+            std.sys.Stdio.eprintln("missing buffer for ${port.name}")
+            fail PjrtError.InvalidFeed
+        }
+        check_port(p, id, port)?
+        inputs.push(id)
+    }
+    if feed.len() != inputs.len() {
+        std.sys.Stdio.eprintln("extra PJRT input buffers")
+        fail PjrtError.InvalidFeed
+    }
+    let ids: Vec<u64> = Vec.filled(program.outputs.len(), 0)
+    let _ = pjrt_check(PjrtLib.run(p.run, p.client, program.id, inputs, mut ids), p.reason)?
+    let results: Map<str, u64> = Map.new()
+    for i in 0..ids.len() {
+        let port = program.outputs[i]
+        check_port(p, ids[i], port)?
+        results.insert(port.name.clone(), ids[i])
+    }
+    results
+}
+
+/// Bound resident memory by releasing all buffers outside the live set.
+pub fn Pjrt.keep(p: Pjrt, live: Map<str, u64>) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let ids: Vec<u64> = []
+    for key in live.keys_view() {
+        let .Some(id) = live.lookup(key) else { assert false }
+        ids.push(id)
+    }
+    let _ = pjrt_check(PjrtLib.retain(p.retain, p.client, ids), p.reason)?
+}

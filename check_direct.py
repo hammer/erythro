@@ -7,6 +7,7 @@ import sys
 
 import numpy as np
 
+import _erythro_pjrt as pjrt
 from artifact import emit
 from direct import Executable
 from standalone import batch, examples, initial_state, parameters, programs
@@ -19,6 +20,15 @@ def check_io(plugin):
     x = np.arange(48, dtype=np.float32).reshape(2, 3, 8)[:, :, ::2] / 48
     v = np.zeros((2, 3, 8), np.float32)[:, :, ::2]
     feed = {"x": x, "v": v}
+    # The plugin is initialized once, but buffers retain their own client even
+    # after the Python runtime wrapper is gone. Foreign arguments must fail.
+    x_copy = np.ascontiguousarray(x)
+    other_buffer = pjrt.Runtime(str(plugin)).put(x_copy)
+    restored = np.empty_like(x_copy)
+    other_buffer.read(restored)
+    np.testing.assert_array_equal(restored, x)
+    with np.testing.assert_raises_regex(ValueError, "foreign PJRT buffer"):
+        fn.program.run([other_buffer, fn.client.put(np.ascontiguousarray(v))])
     value = fn(feed)["hvp"]
     np.testing.assert_array_equal(value, np.zeros(value.shape))
     with np.testing.assert_raises(TypeError):

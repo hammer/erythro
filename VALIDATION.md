@@ -1,6 +1,6 @@
 # Validate a decoder edit
 
-For a trial without JAX, see [direct PJRT](PJRT.md). For the core JAX path, start with the [CPU setup](README.md#try-it-on-cpu), then activate the environment with `source .venv/bin/activate`. These examples use Blood for the model, derivatives and optimizer. Python provides inputs and calls JAX and XLA to execute the program. You can run the whole CPU path without Grug or a Marin checkout.
+For a trial without Python, use [the Blood FFI runner](PJRT.md). The optional [Python PJRT host](PJRT.md#optional-python-host-without-jax) also works without JAX. For the core JAX path, start with the [CPU setup](README.md#try-it-on-cpu), then activate the environment with `source .venv/bin/activate`. These examples use Blood for the model, derivatives and optimizer. Python provides inputs and calls JAX and XLA to execute the program. You can run the whole CPU path without Grug or a Marin checkout.
 
 ## Does the edit reach the graph?
 
@@ -65,7 +65,9 @@ The last command runs only seeded tests. It complements the ordinary suite. Use 
 | --- | --- |
 | Is the model configuration valid? | [Blood recipe checks](contracts_tests.blood) and [MoE constraints](moe_tests.blood) |
 | Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](trace_tests.blood), [mapped derivatives](properties_tests.blood) and [MoE gradient and placement tests](moe_tests.blood) |
+| Does the Blood host generate the intended inputs? | [Native initializer, byte split and synthetic batch tests](native_inputs_tests.blood) |
+| Does the compiled program return known values on a CPU? | [Blood checks](native.blood) via `./erythro native-check .pjrt` after the [native build](PJRT.md) |
 | Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
-| Do the plugin, JAX and device collectives execute the same update? | [Direct PJRT comparison](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
+| Do the plugin, JAX and device collectives execute the same update? | [Blood trials against jaxlib](check_native.py), [all Python PJRT outputs](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
 
 For example, a Blood test traces repeated expert selection and inspects the accumulation precision of the gradient. Checking the values also requires executing the program. The independent calculation evaluates every expert and compares individual gradients, avoiding reuse of the compiler’s derivative rules.

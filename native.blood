@@ -1,0 +1,81 @@
+namespace erythro
+
+priv fn native_check(p: Pjrt) needs { PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    // At x=0 the loss is 9 and the Hessian applied to ones is 2 * 3.
+    provide { Trace.Local } {
+        let program = p.prepare(differential_probe().lower())?
+        let feed: Map<str, u64> = Map.new()
+        let shape: Vec<u64> = [3, 4]
+        let zeros: Vec<f32> = Vec.filled(12, 0.0)
+        let ones: Vec<f32> = Vec.filled(12, 1.0)
+        feed.insert("x", p.put_f32(shape, zeros)?)
+        feed.insert("v", p.put_f32(shape, ones)?)
+        let results = p.execute(program, feed)?
+        let loss = get_buffer(results, "loss")?
+        let gradient = get_buffer(results, "grad")?
+        let hvp = get_buffer(results, "hvp")?
+        assert p.read_f32(loss, [])? == [9.0]
+        assert p.read_f32(gradient, shape)? == zeros
+        for value in p.read_f32(hvp, shape)? { assert value == 6.0 }
+        // A released handle must fail before the plugin can see it.
+        p.keep(Map.new())?
+        assert PjrtLib.validate(p.validate, p.client, loss, "f32", []) == 0
+    }
+    provide { Trace.Local } {
+        let logits = input("logits", [2, 4], .F32)
+        let (ids, scale) = decoder_routes(logits, 2)
+        let (_, single) = decoder_routes(logits, 1)
+        let program = p.prepare(freeze([
+            ids.named("routes"), assignment_counts(ids, 4).named("counts"),
+            scale.named("scale"), single.named("single")
+        ]).lower())?
+        let feed: Map<str, u64> = Map.new()
+        let zeros: Vec<f32> = Vec.filled(8, 0.0)
+        let id = p.put_f32([2, 4], zeros)?
+        assert PjrtLib.validate(p.validate, p.client, id, "i32", [2, 4]) == 0
+        assert PjrtLib.validate(p.validate, p.client, id, "f32", [4, 2]) == 0
+        feed.insert("logits", id)
+        let results = p.execute(program, feed)?
+        assert p.read_i32(get_buffer(results, "routes")?, [2, 2])? == [0, 1, 0, 1]
+        assert p.read_i32(get_buffer(results, "counts")?, [4])? == [2, 2, 0, 0]
+        assert p.read_f32(get_buffer(results, "scale")?, [2, 2])? == [0.5, 0.5, 0.5, 0.5]
+        assert p.read_f32(get_buffer(results, "single")?, [2, 1])? == [0.5, 0.5]
+    }
+    // The small terms disappear if scatter-add accumulates in BF16.
+    provide { Trace.Local } {
+        let table = input("table", [2, 1], .F32)
+        let ids = input("ids", [1, 4], .I32)
+        let y = table.cast(.BF16).rows_accumulating(ids, .F32)
+        let cot = input("cot", y.shape(), .F32).cast(.BF16)
+        let dx = vjp(y, cot, [table])[0]
+        let program = p.prepare(freeze([dx.named("grad")]).lower())?
+        let feed: Map<str, u64> = Map.new()
+        feed.insert("table", p.put_f32([2, 1], [0.0, 0.0])?)
+        feed.insert("ids", p.put_i32([1, 4], [1, 1, 1, 1])?)
+        feed.insert("cot", p.put_f32([1, 4, 1], [1280.0, 1.25, -1280.0, 1.25])?)
+        let results = p.execute(program, feed)?
+        assert p.read_f32(get_buffer(results, "grad")?, [2, 1])? == [0.0, 2.5]
+    }
+}
+
+priv fn native_main(name: str) needs { std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.arg(1) else {
+        std.sys.Stdio.eprintln("expected a trusted PJRT installation directory")
+        fail PjrtError.Loader
+    }
+    if dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (name == "native-check" && std.sys.Env.arg(2) is .Some(_)) {
+        std.sys.Stdio.eprintln("usage: native DIR [TRAINING [TRIAL]] or native-check DIR")
+        fail PjrtError.InvalidTrial
+    }
+    let client = open_pjrt(dir)?
+    defer close_pjrt(move client)
+    if name == "native-check" {
+        native_check(client)?
+        std.sys.Stdio.write_out(r#"{"passed":true}"#)?
+        return
+    }
+    let config = std.json.decode<Training>(std.sys.Env.arg(2) ?? "{}")?
+    let trial = std.json.decode<NativeTrial>(std.sys.Env.arg(3) ?? "{}")?
+    let report = native_sweep(client, config, trial)?
+    std.sys.Stdio.write_out(std.json.encode(report))?
+}

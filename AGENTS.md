@@ -8,4 +8,4 @@ For a signature and its first few callers, use `python query.py --symbol Tensor.
 Use `python verify.py --through graph` to check, test, rebuild and inspect a graph. Add `--config` with the JSON you intend to train. Raw graph queries and standalone runs need a current `blood build --release`.
 Run `python verify.py` for CPU numerics and a short training run. Replay a failing generated case with `python test_properties.py --seed SEED --cases 1`. See [VALIDATION.md](VALIDATION.md) for paired runs and [AGENTBENCH.md](AGENTBENCH.md) for agent comparisons.
 
-For a JAX-free CPU trial, use [PJRT.md](PJRT.md) and pass `--pjrt-plugin` to `verify.py`. See [MOE.md](MOE.md) for decoder recipes and [EXPERTS.md](EXPERTS.md) for the separate distributed block.
+For Python-free CPU trials, follow [PJRT.md](PJRT.md) and run `./erythro native-check .pjrt` before `./erythro native .pjrt`. For the optional JAX-free Python sweep, pass `--pjrt-plugin` to `verify.py`. See [MOE.md](MOE.md) for decoder recipes and [EXPERTS.md](EXPERTS.md) for the separate distributed block.

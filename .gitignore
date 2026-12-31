@@ -16,3 +16,4 @@ __pycache__/
 /wandb/
 /_erythro_pjrt*.so
 /.venv-pjrt/
+/.pjrt/
