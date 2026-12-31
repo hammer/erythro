@@ -7,7 +7,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / "rill"
 
 
 def cache_keys(result, action):

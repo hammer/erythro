@@ -112,8 +112,8 @@ Build Erythro and Rill in release mode, install the [CUDA plugin](../../docs/PJR
 ~~~sh
 nvcc -std=c++17 -O3 -arch=sm_90 -Xcompiler -fPIC -shared -I"$include" \
   examples/kernels/embedding_cuda.cu -o .pjrt/embedding_cuda.so
-python rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing
-python rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
+python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 2 8 --timing
+python scripts/rill/bench_linker.py --cuda --pjrt-dir .pjrt --ffi .pjrt/embedding_cuda.so --devices 1 --profile-dir /tmp/embedding-hlo
 ~~~
 
 The timing command starts with the paired recipe, tests the MoE mesh and forces repeated IDs on each shard. It compares the entire optimizer state, including the first moment which contains the embedding gradient, and all expert counts. It then runs three alternating pairs of cold and fresh-process restart trials for each implementation. Each trial has ten warmup steps and 100 synchronized measurements. Cold means an empty Erythro executable cache. Driver and operating-system caches may persist across trials. Use an unused directory for the separate profile command. It reports static optimized HLO instruction counts in the larger of the two compiled modules. A static count does not measure the time spent in a kernel.

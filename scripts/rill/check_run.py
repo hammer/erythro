@@ -10,9 +10,10 @@ import zlib
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / "rill"
 RILL = HERE / "run"
-ERYTHRO = HERE.parent / "erythro"
+ERYTHRO = ROOT / "erythro"
 
 
 def invoke(work, *args, reject=False):

@@ -11,7 +11,8 @@ import tempfile
 import time
 import zipfile
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / "rill"
 
 
 def run(recipe, directory, plugin, count, cuda, mode):

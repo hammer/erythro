@@ -24,12 +24,12 @@ Rill follows the [DeepSeek-V2-Lite configuration](https://github.com/mlc-ai/pith
 
 ## Prepare local DCLM data
 
-Use local [DeepSeek-V2-Lite](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite) tokenizer files and DCLM shards whose JSON records contain a `text` field. The optional [packer](prepare_dclm.py) accepts JSONL and Zstandard-compressed JSONL. It never fetches data or loads remote model code. In a separate Python 3.12 environment run
+Use local [DeepSeek-V2-Lite](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite) tokenizer files and DCLM shards whose JSON records contain a `text` field. The optional [packer](../scripts/rill/prepare_dclm.py) accepts JSONL and Zstandard-compressed JSONL. It never fetches data or loads remote model code. In a separate Python 3.12 environment run
 
 ```sh
 python -m pip install numpy==2.3.5 transformers==4.57.3 tokenizers==0.22.2 zstandard==0.25.0
-python rill/check_dclm.py
-python rill/prepare_dclm.py --tokenizer ~/weights --data ~/data --out ~/dclm \
+python scripts/rill/check_dclm.py
+python scripts/rill/prepare_dclm.py --tokenizer ~/weights --data ~/data --out ~/dclm \
     --batch 1024 --length 2048 --steps 64
 ```
 

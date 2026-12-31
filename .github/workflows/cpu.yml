@@ -67,11 +67,11 @@ jobs:
           python -m pip install -r "$REF/pjrt-requirements.txt"
           python "$REF/check_direct.py" --pjrt-plugin "$PLUGIN"
           python "$REF/check_nvfp4.py" "$RUNNER_TEMP/pjrt"
-          python rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
-          python rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch
-          python rill/check_observations.py "$RUNNER_TEMP/pjrt"
-          python rill/check_pipeline.py "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_run.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_runtime.py --pjrt-dir "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_mesh.py --pjrt-dir "$RUNNER_TEMP/pjrt" --prefetch
+          python scripts/rill/check_observations.py "$RUNNER_TEMP/pjrt"
+          python scripts/rill/check_pipeline.py "$RUNNER_TEMP/pjrt"
           python -m unittest discover -s benchmarks/ate
           python benchmarks/ate/check_local.py "$RUNNER_TEMP/pjrt" --seeds 17
           python "$REF/verify.py" --through sweep --pjrt-plugin "$PLUGIN" \

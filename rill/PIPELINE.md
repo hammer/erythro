@@ -9,7 +9,7 @@ jq '{stages: 4, owners: 2, window: 3, recipe: .} |
     .recipe.training.model.batch = 4 |
     .recipe.training.microbatches = 4' rill/examples/deepseek-tiny.json > /tmp/staged.json
 ./rill/run pipeline .pjrt /tmp/staged.json
-python rill/check_pipeline.py .pjrt
+python scripts/rill/check_pipeline.py .pjrt
 ~~~
 
 The last command uses NumPy as an independent checkpoint reader. It compares each parameter and Adam moment against an ordinary update, stops at step two, rejects a different seed and checks every byte of the resumed step-four checkpoints. It runs one stage first, then four stages. Each owns two logical CPU devices.
@@ -31,7 +31,7 @@ XLA can keep logits and their gradients local, reducing a few numbers per token 
 ~~~sh
 jq '.shard_head = true' /tmp/staged.json > /tmp/split.json
 ./rill/run pipeline .pjrt /tmp/split.json
-python rill/check_pipeline.py .pjrt --shard-head
+python scripts/rill/check_pipeline.py .pjrt --shard-head
 python integrations/levanter/check_stage_adam.py --pjrt-dir .pjrt --expert-parallel 2 --shard-head
 python integrations/levanter/check_deepseek_stages.py --pjrt-dir .pjrt \
     --expert-parallel 2 --shard-head --compute bf16
@@ -97,8 +97,8 @@ Use an Nsight Systems **node-level** CUDA capture. A graph-level capture can hid
 nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
     -o pipeline ./rill/run pipeline-cuda .pjrt /tmp/profile.json
 nsys export -t sqlite -o pipeline.sqlite pipeline.nsys-rep
-python rill/profile_pipeline.py pipeline.sqlite --stages 4 --owners 2 > activity.json
-python -m unittest discover -s rill -p test_profile_pipeline.py
+python scripts/rill/profile_pipeline.py pipeline.sqlite --stages 4 --owners 2 > activity.json
+python -m unittest discover -s scripts/rill -p test_profile_pipeline.py
 ~~~
 
 This read-only analysis expects consecutive CUDA ordinals from zero in stage order. Use a single process and visible devices in that order. The tool rejects missing kernel devices, unresolved names and opaque graph ranges. It sweeps the interval from the first CUDA activity start to the last end, counting overlapping ranges once at each level. For each device, stage and the whole job, these four fields sum to `span_ns`:

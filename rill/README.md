@@ -71,13 +71,13 @@ source ./scripts/pjrt/cuda_runtime.sh
 activate_cuda_runtime "$PWD/.pjrt"
 export ERYTHRO_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
 CUDA_VISIBLE_DEVICES=0 ./erythro fmha-check-cuda .pjrt
-python rill/bench_attention.py --pjrt-dir .pjrt --length 4096 --steps 20 --warmup 4 --repeats 3
-python rill/check_mesh.py --pjrt-dir .pjrt --cuda --prefetch
+python scripts/rill/bench_attention.py --pjrt-dir .pjrt --length 4096 --steps 20 --warmup 4 --repeats 3
+python scripts/rill/check_mesh.py --pjrt-dir .pjrt --cuda --prefetch
 ```
 
-The [benchmark](bench_attention.py) alternates execution order. Check accuracy, synchronized update times and allocator peaks together. A top-level `"profile_memory": true` requests the peak bytes reported by PJRT for each device over the client lifetime. A tool such as `nvidia-smi` also sees the runtime’s reserved memory. Plugins without memory statistics reject this option.
+The [benchmark](../scripts/rill/bench_attention.py) alternates execution order. Check accuracy, synchronized update times and allocator peaks together. A top-level `"profile_memory": true` requests the peak bytes reported by PJRT for each device over the client lifetime. A tool such as `nvidia-smi` also sees the runtime’s reserved memory. Plugins without memory statistics reject this option.
 
-For transfer experiments, use `python rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../docs/PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
+For transfer experiments, use `python scripts/rill/bench_attention.py --pjrt-dir .pjrt --transfers --repeats 3`. A top-level `"prefetch": true` submits the next batch during the current update and reuses the fixed weights and segment IDs. The loop skips prefetch before validation and at the end of training. Set `ERYTHRO_PJRT_TRANSFER=pinned` to reuse a DMA-mapped host buffer for batch and checkpoint transfers on supported plugins. Data still passes through a host copy. Both options default to off because they increased step times on a short H100 workload. Use [executable caching](../docs/PJRT.md#reuse-compiled-programs) to measure repeated trials independently of cold compilation.
 
 ## Find a nonfinite value
 
@@ -124,7 +124,7 @@ See [staged DeepSeek training](PIPELINE.md) to split layers and routed experts a
 
 The [trace recipe](examples/trace.json) saves a checkpoint and four NumPy-compatible files under `rill/out/routing-traces/`. Each `step-00000001.npz`-style file holds int32 `expert_ids` and float32 `gate_weights` from the forward pass used for that update. Axes are routed layer, batch, position and selection. Dense-prefix layers and shared experts have no routed IDs. In this example top-1 keeps a sigmoid and top-k with k > 1 normalizes selected scores. [DeepSeek](DEEPSEEK.md#what-the-recipe-implements) exports normalized weights and trains on raw selected probabilities. The final `expert_counts` in the report refer to validation examples.
 
-The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. The default decoder uses sigmoid gates. DeepSeek computes each load loss per sequence and reports plain cross-entropy. Tracing and balance support gradient accumulation on unrolled layers without rematerialization. The [observation check](check_observations.py) compares route order across microbatches and a data mesh. Use one seed for persistent artifacts.
+The optional `training.balance` coefficient weights the sum of microbatch load losses across routed layers. Each term multiplies the expert count by the dot product of assignment fractions and mean router softmax probabilities. The default decoder uses sigmoid gates. DeepSeek computes each load loss per sequence and reports plain cross-entropy. Tracing and balance support gradient accumulation on unrolled layers without rematerialization. The [observation check](../scripts/rill/check_observations.py) compares route order across microbatches and a data mesh. Use one seed for persistent artifacts.
 
 ## Inspect a recipe before renting a GPU
 
@@ -163,10 +163,10 @@ Use one seed, one CPU microbatch, built-in kernels and unrolled layers. Omit out
 For edits intended to preserve the model, keep the trusted executable at a separate path. With NumPy and CPU PJRT installed, run the full comparison from the workspace root.
 
 ```sh
-python rill/check_regression.py .pjrt --baseline /path/to/clean/rill/run --candidate rill/run
+python scripts/rill/check_regression.py .pjrt --baseline /path/to/clean/rill/run --candidate rill/run
 ```
 
-The [driver](check_regression.py) runs tiny DeepSeek with FP32 and BF16 activations at lengths 8 and 7. Each build takes the same three paths for each case.
+The [driver](../scripts/rill/check_regression.py) runs tiny DeepSeek with FP32 and BF16 activations at lengths 8 and 7. Each build takes the same three paths for each case.
 
 - `sample` records the first update and checks the observations described above.
 - `train` runs four layers for four optimizer updates on one CPU device.

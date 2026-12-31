@@ -35,7 +35,7 @@ blood build rill.main --release -o rill/run
 export JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=2
 .venv/bin/python integrations/levanter/check_muonc.py --export-projections /tmp/experts.json
 .venv/bin/python integrations/levanter/check_muonc.py --stress
-.venv-pjrt/bin/python rill/check_observations.py .pjrt
+.venv-pjrt/bin/python scripts/rill/check_observations.py .pjrt
 ```
 
 [The optimizer check](check_muonc.py) uses the d512 warmup schedule with four 8 × 12 matrices, synthetic logits, inputs and cotangents. Grug and Blood receive identical gradients. The expert gradients come from the scalar projection and are checked against NumPy. The CPU check compares router assignments and the per-expert thresholds derived from the routing histogram, per-expert draw counts, rates, momentum, Adam moments and parameters. The draw counts index fixture streams by logical expert. The router and output projection receive synthetic gradients.
@@ -51,7 +51,7 @@ baseline=$(mktemp -d)
 git worktree add --detach "$baseline" 0958026ba5c585984610051fc3a5c20a44c7c9b1
 (cd "$baseline" && blood build rill.main --release -o rill/run)
 blood build rill.main --release -o rill/run
-.venv-pjrt/bin/python rill/check_regression.py .pjrt --baseline "$baseline/rill/run" --candidate rill/run --require-exact
+.venv-pjrt/bin/python scripts/rill/check_regression.py .pjrt --baseline "$baseline/rill/run" --candidate rill/run --require-exact
 git worktree remove "$baseline"
 ```
 
