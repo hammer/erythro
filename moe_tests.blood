@@ -1,0 +1,104 @@
+namespace erythro
+
+test "a dense prefix must leave a routed layer and cannot share a uniform scan" {
+    let c = Training { model: Llama { layers: 3, variants: Variants {
+        moe_experts: 4, moe_top_k: 2, moe_dense_layers: 2
+    } } }
+    assert c.validation_error() is .None
+    c.scan_layers = true
+    expect_error(c, "moe_dense_layers")
+    c.scan_layers = false
+    c.model.variants.moe_dense_layers = 3
+    expect_error(c, "moe_dense_layers")
+    c.model.variants.moe_dense_layers = 0
+    c.model.variants.moe_top_k = 5
+    expect_error(c, "moe_top_k")
+    c.model.variants.moe_top_k = 4
+    assert c.validation_error() is .None
+    c.model.variants.moe_experts = 0
+    expect_error(c, "moe_experts")
+}
+
+test "a mixed stack reports only routed layers with absolute layer numbers" {
+    provide { Trace.Local } {
+        let c = Training { audit: true, model: Llama { batch: 2, length: 5, variants: Variants {
+            moe_experts: 7, moe_top_k: 3, moe_dense_layers: 1, moe_shared_hidden: 8
+        } } }
+        let a = c.score()
+        assert a.outputs.len() == 3
+        let found: Set<str> = Set.new()
+        for port in a.outputs {
+            if port.name == "model.layers.1.mlp.routes" {
+                assert port.shape == [2, 5, 3] && port.dtype == "i32"
+            } else if port.name == "model.layers.1.mlp.counts" {
+                assert port.shape == [7] && port.dtype == "i32"
+            } else {
+                assert port.name == "loss" && port.shape.is_empty()
+            }
+            assert found.insert(port.name.clone())
+        }
+    }
+}
+
+test "expert gradients accumulate all selected rows in FP32 before rounding" (seed: u64, mut random: std.Tape) {
+    provide { Trace.Local } {
+        let experts = 2 + random.pick(7)
+        let k = 1 + random.pick(experts)
+        let tokens = 1 + random.pick(5)
+        let hidden = 2 + random.pick(8)
+        let width = 2 + random.pick(9)
+        let x = input("x", [tokens, width], .BF16)
+        let ids = input("ids", [tokens, k], .I32)
+        let weights = input("weights", [tokens, k], .F32)
+        let gate = input("gate", [experts, hidden, width], .BF16)
+        let up = input("up", gate.shape(), .BF16)
+        let down = input("down", [experts, width, hidden], .BF16)
+        let y = sparse_swiglu(x, ids, weights, gate, up, down)
+        let wrt: Vec<Tensor> = [x, weights, gate, up, down]
+        let grads = vjp(y, input("cot", x.shape(), .BF16), wrt)
+        for i in 0..wrt.len() {
+            assert grads[i].shape() == wrt[i].shape()
+            assert grads[i].dtype() == wrt[i].dtype()
+        }
+        // A token can select the same expert as another token. The gradient
+        // for each bank has to reduce those rows at the master precision.
+        let banks: u64 = 0
+        for i in 0..Trace.len() {
+            let eq = Trace.read(Tensor { id: i })
+            if eq.op is .Scatter(values, rows) {
+                assert rows == ids
+                assert values.dtype() is .F32 && eq.dtype is .F32
+                assert eq.shape == [experts, width * hidden]
+                banks += 1
+            }
+        }
+        assert banks == 3
+    }
+}
+
+test "scanning keeps expert indices intact when sharding input and output projections" {
+    let c = Training {
+        model: Llama { width: 16, hidden: 3, variants: Variants { moe_experts: 5, moe_top_k: 2 } },
+        axes: [Axis { name: "data", size: 2 }], fsdp: true, scan_layers: true
+    }
+    assert c.validation_error() is .None
+    // Of [layers, experts, hidden, width], the width axis is the sharded one.
+    // Down transposes the final two axes. Both Adam moments must follow suit.
+    provide { Trace.Local } {
+        let a = c.compile()
+        let banks: u64 = 0
+        for port in a.inputs {
+            if port.name.contains(".mlp.experts.") {
+                if port.name.ends_with(".down_proj.weight") {
+                    assert port.shape == [2, 5, 16, 3]
+                    assert port.axes == ["", "", "data", ""]
+                } else {
+                    assert port.shape == [2, 5, 3, 16]
+                    assert port.axes == ["", "", "", "data"]
+                }
+                banks += 1
+            }
+        }
+        assert banks == 9
+    }
+}

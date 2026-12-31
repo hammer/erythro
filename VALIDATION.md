@@ -48,3 +48,24 @@ Shared weights are initialized by name and seed. Optimizer state comes from the 
 - For designs implemented in both trainers, run a [matched comparison](SEARCH.md). For the fixed vanilla-d512 recipe only, use the [Belay setup](BELAY.md) and `python verify.py --through belay --release-caches paths.json`. The file must contain a `train_cache` path and an `eval_cache` mapping from all 16 Paloma tags to their cache paths. This runs the GPU smoke test and then the 720-step paired baseline. It rejects candidate overrides. A new Blood-only design needs its own confirmation experiment.
 
 Use the [paired agent benchmark](AGENTBENCH.md) to measure the effort required to produce a correct edit. A fast graph check tells you only one part of that cost.
+
+## Where to test a change
+
+Start with the earliest point where the bug becomes observable. Run the compiler tests with Blood alone, even on a machine with no Python environment.
+
+```sh
+blood check
+blood test --engine native
+blood test --engine native --seeds 128
+```
+
+The last command runs only seeded tests. It complements the ordinary suite. Use `blood test` for the VM engine and its replay and shrinking support.
+
+| Question | Test |
+| --- | --- |
+| Is the model configuration valid? | [Blood recipe checks](contracts_tests.blood) and [MoE constraints](moe_tests.blood) |
+| Did the compiler keep the right dtype, shape and layout through differentiation? | [Seeded Blood traces](trace_tests.blood), [mapped derivatives](properties_tests.blood) and [MoE gradient and placement tests](moe_tests.blood) |
+| Does the resulting program compute the right derivatives? | [NumPy lane calculations](test_properties.py) and [an exhaustive MoE model with finite differences](test_moe.py) |
+| Do the plugin, JAX and device collectives execute the same update? | [Direct PJRT comparison](check_direct.py) and [sharded block comparison](test_expert_parallel.py) |
+
+For example, a Blood test traces repeated expert selection and inspects the accumulation precision of the gradient. Checking the values also requires executing the program. The independent calculation evaluates every expert and compares individual gradients, avoiding reuse of the compiler’s derivative rules.
