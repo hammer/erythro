@@ -5,6 +5,7 @@ from pathlib import Path
 
 import jax
 import numpy as np
+from experiments.datasets.paloma import _PALOMA_SUBSETS
 from experiments.grug.fast_track import train
 from levanter.data.text.datasets import DatasetComponent, LmDataConfig
 from levanter.data.text.formats import TextLmDatasetFormat
@@ -33,13 +34,31 @@ def load_pair(path: Path, recipe, native, erythro):
     return restored, weights
 
 
+def validation_roots(items, *, require_paloma):
+    """Parse cache labels and optionally require the complete pinned Paloma set."""
+    roots = {}
+    for item in items:
+        name, sep, path = item.partition("=")
+        if not sep or not name or not path or name in roots:
+            raise ValueError("expected unique --eval-cache name=directory entries")
+        roots[name] = path
+    if require_paloma:
+        expected = {f"paloma/{name}" for name in _PALOMA_SUBSETS}
+        if roots.keys() != expected:
+            raise ValueError(
+                f"Paloma missing {sorted(expected - roots.keys())}, unexpected {sorted(roots.keys() - expected)}"
+            )
+        if len({path.rstrip("/") for path in roots.values()}) != len(roots):
+            raise ValueError("Paloma subsets require different cache roots")
+    return roots
+
+
 def evaluation(options, mesh, mp, model):
     """Use the pinned Grug per-position loss and tagged loss and bits-per-byte reductions."""
     components = {}
-    for item in options.eval_cache:
-        name, sep, path = item.partition("=")
-        if not sep or not name or not path or name in components:
-            raise ValueError("expected unique --eval-cache name=directory entries")
+    for name, path in validation_roots(
+        options.eval_cache, require_paloma=options.require_paloma
+    ).items():
         components[name] = DatasetComponent(
             source=None, cache_dir=path, format=TextLmDatasetFormat()
         )

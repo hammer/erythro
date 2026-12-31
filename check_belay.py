@@ -1,7 +1,6 @@
 """Build synthetic Levanter caches or check a tiny paired restart and evaluation."""
 
 import argparse
-
 import json
 import subprocess
 import sys
@@ -9,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from experiments.datasets.paloma import _PALOMA_SUBSETS
 from levanter.data.text.formats import TextLmDatasetFormat
 from levanter.store.cache import CacheMetadata, SerialCacheWriter
 from levanter.tokenizers import load_tokenizer
@@ -16,7 +16,7 @@ from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
 
-def build_fixture(root, vocab_size=32, length=16):
+def build_fixture(root, vocab_size=32, length=16, splits=("a", "b")):
     vocab = {str(i): i for i in range(vocab_size)}
     tok = Tokenizer(models.WordLevel(vocab, unk_token="2"))
     wrapper = PreTrainedTokenizerFast(
@@ -28,7 +28,8 @@ def build_fixture(root, vocab_size=32, length=16):
     )
     metadata = CacheMetadata(preprocessor_metadata=processor.metadata)
     rng = np.random.default_rng(31)
-    for path, rows in (("train", 2048), ("a/validation", 8), ("b/validation", 16)):
+    files = [(f"{name}/validation", 8 * (1 + i % 2)) for i, name in enumerate(splits)]
+    for path, rows in [("train", 2048), *files]:
         with SerialCacheWriter(
             str(root / path), processor.output_exemplar, metadata=metadata
         ) as writer:
@@ -83,6 +84,11 @@ def main():
         action="store_true",
         help="exercise a three-layer linked loss, embedding and attention",
     )
+    parser.add_argument(
+        "--paloma-fixture",
+        action="store_true",
+        help="test full split coverage on random toy tokens",
+    )
     args = parser.parse_args()
     modes = (
         ["--scan-layers", "--runtime-scale", "--qk-mult", "0.87"]
@@ -100,16 +106,19 @@ def main():
         return
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        build_fixture(root)
+        suite = "paloma" if args.paloma_fixture else "toy"
+        names = list(_PALOMA_SUBSETS) if args.paloma_fixture else ["a", "b"]
+        labels = [f"{suite}/{name}" for name in names]
+        build_fixture(root, splits=names)
+        evaluation = ["--require-paloma"] if args.paloma_fixture else []
+        for label, name in zip(labels, names, strict=True):
+            evaluation.extend(["--eval-cache", f"{label}={root / name}"])
         complete = run(
             root,
             8,
             "whole.npz",
             modes,
-            "--eval-cache",
-            f"toy/a={root}/a",
-            "--eval-cache",
-            f"toy/b={root}/b",
+            *evaluation,
         )
         run(root, 4, "half.npz", modes)
         run(root, 4, "restarted.npz", modes, "--resume", str(root / "half.npz"))
@@ -122,7 +131,7 @@ def main():
             for key in whole.files:
                 np.testing.assert_array_equal(whole[key], resumed[key], err_msg=key)
         scores = {r["impl"]: r["validation"] for r in complete if "validation" in r}
-        for metric in ("eval/toy/macro_loss", "eval/toy/macro_bpb"):
+        for metric in (f"eval/{suite}/macro_loss", f"eval/{suite}/macro_bpb"):
             np.testing.assert_allclose(
                 scores["erythro"][metric],
                 scores["jax"][metric],

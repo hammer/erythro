@@ -947,6 +947,10 @@ def benchmark(options, mesh, reuse: Pair | None = None):
             if options.runtime_scale:
                 model = ScaledCompute(mp, scale).with_scale(model)
             scores = train.eval_model(evaluator, model, prefix="eval")
+            if options.require_paloma:
+                for key in ("eval/paloma/macro_loss", "eval/paloma/macro_bpb"):
+                    if not np.isfinite(float(scores[key])):
+                        raise ArithmeticError(key)
             report(
                 impl=name,
                 validation={
@@ -1004,6 +1008,11 @@ def parse_args(argv=None):
         "--train-cache", help="flat token cache available to this process"
     )
     parser.add_argument("--tokenizer", default=launch.V16384_TOKENIZER)
+    parser.add_argument(
+        "--require-paloma",
+        action="store_true",
+        help="require every Paloma validation tag and a distinct root per tag",
+    )
     parser.add_argument(
         "--save", type=Path, help="new file for both flat training states"
     )
@@ -1158,6 +1167,8 @@ def parse_args(argv=None):
     )
     options = parser.parse_args(argv)
     windows.validate(parser, options)
+    if options.require_paloma and (not options.eval_cache or options.compile_only):
+        parser.error("--require-paloma needs a scored run with --eval-cache entries")
     if options.optimizer == "muonh":
         if options.audit or options.replay not in (None, "current"):
             parser.error(
