@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import agents
@@ -13,6 +14,23 @@ import suite
 
 
 class ThreeArmTrial(unittest.TestCase):
+    def test_resume_stops_before_next_session_after_a_denial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(root=root, limit=0)
+            jobs = list(suite.order(["Q1"], ["codex"], 1))
+            saved = root / jobs[0]["id"] / "stats.json"
+            saved.parent.mkdir(parents=True)
+            for row in (
+                {"status": "permission_blocked"},
+                {"status": "unmeasured", "denial_notices": 1},
+            ):
+                saved.write_text(json.dumps(row))
+                with self.assertRaisesRegex(PermissionError, jobs[0]["id"]):
+                    suite.run_schedule(args, {}, {}, jobs)
+                self.assertFalse((root / jobs[1]["id"]).exists())
+                self.assertEqual(json.loads(saved.read_text()), row)
+
     def test_order_balances_every_task_and_agent_over_three_rounds(self):
         agents = ["claude", "codex"]
         jobs = list(suite.order(suite.TASKS, agents, 3))

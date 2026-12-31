@@ -11,7 +11,7 @@ rev=$(git rev-parse HEAD)
 python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train --rill-rev "$rev"
 ~~~
 
-The default schedule is 20 tasks × 3 arms × 2 agents × 3 rounds, or **360 paid sessions if executed**. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the task text, with only the framework field filled in. Neon Q&A uses a short tool guide before this text, described below. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Rill revision. Use full clones. The driver reads commits, ignoring working-tree edits.
+The default schedule is 20 tasks × 3 arms × 1 agent × 3 rounds, or **180 paid sessions if executed**. A second agent would bring the total to 360. ATE-Bench [8589465](https://github.com/mlc-ai/ate-bench/tree/85894651366d3193f550515828429cd3d80c4bee) supplies the task text, with only the framework field filled in. Neon Q&A uses a short tool guide before this text, described below. The arms are PithTrain at its [ATE pin](https://github.com/mlc-ai/pith-train/tree/23db1829a2e55596a5347a94e53a770721e79539), a [separately frozen main revision](https://github.com/mlc-ai/pith-train/tree/3110943ec2366365fd8d7a73f3b15ecc075b4374), and the selected Rill revision. Use full clones. The driver reads commits, ignoring working-tree edits.
 
 | Tasks | Work |
 |---|---|
@@ -35,7 +35,7 @@ python benchmarks/ate/suite.py --ate ../ate-bench --pith ../pith-train \
 python benchmarks/ate/report.py "$root"
 ~~~
 
-The default agents are Codex and Gemini Neon. Pass --agent agy to try Neon alone in a separate directory or --agent claude for an alternative. Pin models with --codex-model and --agy-model. The default Neon slug includes high effort. Set --agy-effort only when you need a separate override. Keep the settings fixed within a run. Repeat the same command to resume. The driver preserves failed, interrupted, blocked and timed-out attempts.
+The default is Codex alone. Any additional agent requires explicit selection and an account and environment that permit the planned automation. Stop on permission denials and keep those attempts in the results. Pin models with --codex-model and --agy-model. The default Neon slug includes high effort. Set --agy-effort only when you need a separate override. Keep the settings fixed within a run. Repeat the same command to resume. The driver preserves failed, interrupted, blocked and timed-out attempts.
 
 The source archive is read-only during Q&A. The driver compares its contents before and after each attempt. Neon runs with [session-local permissions](https://antigravity.google/docs/permissions/?tab=cli) for native file inspection. The driver denies commands, file writes, web and MCP access for Neon Q&A. A framework-independent guide asks the model to use native file tools. FILES.txt lists every path in the checkout so even agents with only read_file can navigate the repository. The manifest freezes the guide. Each attempt records hashes of the exact prompt and path list. Score this protocol as adapted even if the answer meets every content requirement. Check that the host supports the sandbox. [Headless Antigravity](https://antigravity.google/docs/cli/headless/) can exit successfully even when denied tool access. The harness flags those sessions separately from invalid citations. Account isolation is still required.
 
@@ -74,7 +74,7 @@ An example input below records a rejection. Each review should identify the chec
 
 ~~~json
 {
-  "Q5/agy/1/rill": [
+  "Q5/codex/1/rill": [
     {"reviewer":"checker@revision","verdict":"reject","citations":"The cited lines describe a declaration. No dispatch condition was identified."}
   ]
 }

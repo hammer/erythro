@@ -130,7 +130,7 @@ def freeze(args):
             )
             prompts[name] = text
     agents = {}
-    for name in args.agent or ("codex", "agy"):
+    for name in args.agent or ("codex",):
         agents[name] = dict(
             model=getattr(args, name + "_model"), effort=getattr(args, name + "_effort")
         )
@@ -370,14 +370,26 @@ def launch(args, plan, prompts, schedule):
             raise ValueError("nonempty new root")
         else:
             write_json(config, plan)
-        launched = 0
-        for entry in schedule:
-            if (root / entry["id"] / "stats.json").exists():
-                continue
-            print(json.dumps(attempt(args, plan, entry, prompts)), flush=True)
+        run_schedule(args, plan, prompts, schedule)
+
+
+def run_schedule(args, plan, prompts, schedule):
+    """Stop on a recorded permission denial, including on resume."""
+    launched = 0
+    for entry in schedule:
+        stats = args.root / entry["id"] / "stats.json"
+        if stats.exists():
+            row = json.loads(stats.read_text())
+        else:
+            row = attempt(args, plan, entry, prompts)
+            print(json.dumps(row), flush=True)
             launched += 1
-            if args.limit and launched >= args.limit:
-                break
+        if row["status"] == "permission_blocked" or row.get("denial_notices"):
+            raise PermissionError(
+                f"permission denial in {entry['id']}, stopped schedule"
+            )
+        if args.limit and launched >= args.limit:
+            break
 
 
 def main():
