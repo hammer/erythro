@@ -1,0 +1,265 @@
+namespace rill
+
+/// One local PJRT client, with consecutive device ordinals per independent stage.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Pipeline {
+    recipe: Recipe
+    stages: u64
+    owners: u64
+}
+
+priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.sys.Stdio } fails { erythro.PjrtError } {
+    let r = job.recipe
+    let c = r.training
+    check_recipe(r)?
+    erythro.require_ffi_opt_in(c.kernels, allow_ffi)?
+    if job.stages < 1 || job.stages > c.model.layers || !(job.owners is 1 | 2) || r.trial.seeds.len() != 1 ||
+        c.optimizer.hyperball is .Some(_) || c.z_loss != 0.0 || r.check_finite || r.prefetch || !r.export_hf.is_empty() {
+        std.sys.Stdio.eprintln("pipeline expects contiguous DeepSeek stages, one or two owners, one seed, ordinary Adam and unmodified cross-entropy")
+        fail erythro.PjrtError.InvalidTrial
+    }
+    let stage = erythro.stage_range(c.model.layers, job.stages, 0)
+    stage.expert_parallel = job.owners
+    if stage.validation_error(c) is .Some(message) {
+        std.sys.Stdio.eprintln(message)
+        fail erythro.PjrtError.InvalidTrial
+    }
+    job.stages * job.owners
+}
+
+priv struct Block {
+    stage: erythro.Stage
+    forward: erythro.PjrtProgram
+    backward: erythro.PjrtProgram
+    zero: erythro.PjrtProgram
+    add: erythro.PjrtProgram
+    norm: erythro.PjrtProgram
+    adam: erythro.PjrtProgram
+    graph: u64
+}
+
+priv fn compile_block(p: erythro.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, erythro.PjrtLib } fails { erythro.PjrtError, std.Malformed, std.sys.IoError } {
+    let c = job.recipe.training
+    let owners = job.owners
+    let first = index * owners
+    let s = erythro.stage_range(c.model.layers, job.stages, index)
+    s.expert_parallel = owners
+    let f = provide { erythro.Trace.Local } { s.linked(c)? }
+    let graph = std.hash.fnv1a(f.graph.mlir)
+    let forward = p.prepare_linked_at(f, first)?
+    s.mode = "backward"
+    s.routes = c.trace_routes
+    let b = provide { erythro.Trace.Local } { s.linked(c)? }
+    graph = std.hash.fnv1a_from(graph, b.graph.mlir)
+    let backward = p.prepare_linked_at(b, first)?
+    let w = erythro.stage_weights(backward.inputs)
+    let zero = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_zero(w, owners) }, first)?
+    let add = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_add(w, owners) }, first)?
+    let norm = p.prepare_at(provide { erythro.Trace.Local } { erythro.stage_squared(w, owners, c.microbatches) }, first)?
+    let update = provide { erythro.Trace.Local } { erythro.stage_adam(w, owners, c.microbatches, c.optimizer) }
+    graph = std.hash.fnv1a_from(graph, update.mlir)
+    let adam = p.prepare_at(update, first)?
+    Block { stage: s, forward, backward, zero, add, norm, adam, graph }
+}
+
+priv fn stage_scalar(p: erythro.Pjrt, b: Block, value: f32) -> u64 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    p.stage_f32(b.adam, erythro.Port { name: "", dtype: "f32", shape: [] }, [value])?
+}
+
+priv fn start_block(p: erythro.Pjrt, b: Block, seed: u64, layers: u64, source: Option<erythro.SafeWeights>) -> Map<str, u64> needs { std.sys.Fs, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError } {
+    let state: Map<str, u64> = Map.new()
+    for port in b.adam.inputs {
+        if port.name == "grad_norm" || port.name.starts_with("sum/") { continue }
+        let data = if source is .Some(w) && (port.name.starts_with("model.") || port.name == "lm_head.weight") {
+            w.parameter(port)?
+        } else {
+            erythro.native_parameter(port, seed, false, layers)
+        }
+        state.insert(port.name.clone(), p.stage_f32(b.adam, port, data)?)
+    }
+    state
+}
+
+priv fn collect_live(p: erythro.Pjrt, states: Vec<Map<str, u64>>, sums: Vec<Map<str, u64>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let live: Map<str, u64> = Map.new()
+    for i in 0..states.len() {
+        for k in states[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(states[i], k)?) }
+        if i < sums.len() {
+            for k in sums[i].keys_view() { live.insert("$i/$k", erythro.get_buffer(sums[i], k)?) }
+        }
+    }
+    p.keep(live)?
+}
+
+priv fn run_stage(p: erythro.Pjrt, prog: erythro.PjrtProgram, state: Map<str, u64>, tokens: [i32], hidden: u64, dy: u64) -> Map<str, u64> needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    let feed: Map<str, u64> = Map.new()
+    for port in prog.inputs {
+        let id = match port.name {
+            "tokens" => p.stage_tokens(prog, port.shape, tokens)?
+            "hidden" => hidden
+            "dy" => dy
+            _ => erythro.get_buffer(state, port.name)?
+        }
+        feed.insert(port.name.clone(), id)
+    }
+    p.execute(prog, feed)?
+}
+
+@derive(std.Json)
+priv struct PipelineStep {
+    step: u64
+    loss: f32 = 0.0
+    grad_norm: f32 = 0.0
+    forward_ns: Vec<u64>
+    backward_ns: Vec<u64>
+    transfer_submit_ns: u64 = 0
+    update_ns: u64 = 0
+    held: Option<f32> = .None
+}
+
+priv fn advance_pipeline(p: erythro.Pjrt, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError, StorageError } {
+    let r = job.recipe
+    let c = r.training
+    let start = std.sys.Clock.now()
+    let stats = PipelineStep { step, forward_ns: Vec.filled(job.stages, 0), backward_ns: Vec.filled(job.stages, 0) }
+    let sums: Vec<Map<str, u64>> = []
+    if train_step {
+        for b in blocks { sums.push(p.execute(b.zero, Map.new())?) }
+    }
+    let size = batch.len() / c.microbatches
+    let loss = 0.0f64
+    for j in 0..c.microbatches {
+        let tokens = batch[j * size..(j + 1) * size]
+        let hidden = Vec.filled<u64>(job.stages, 0)
+        // The last stage computes the loss alongside its VJP on training steps.
+        let stop = if train_step { job.stages - 1 } else { job.stages }
+        for i in 0..stop {
+            let begin = std.sys.Clock.now()
+            let out = run_stage(p, blocks[i].forward, states[i], tokens, hidden[i], 0)?
+            stats.forward_ns[i] += std.sys.Clock.now() - begin
+            if i + 1 == job.stages {
+                loss += erythro.checked_loss(p, out)?.to_f64()
+            } else {
+                let t = std.sys.Clock.now()
+                hidden[i + 1] = p.transfer(erythro.get_buffer(out, "hidden")?, blocks[i + 1].forward)?
+                stats.transfer_submit_ns += std.sys.Clock.now() - t
+            }
+        }
+        if train_step {
+            let dy = 0u64
+            for k in 0..job.stages {
+                let i = job.stages - 1 - k
+                let b = blocks[i]
+                let begin = std.sys.Clock.now()
+                let out = run_stage(p, b.backward, states[i], tokens, hidden[i], dy)?
+                if k == 0 { loss += erythro.checked_loss(p, out)?.to_f64() }
+                if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
+                    let m = c.model.clone()
+                    m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
+                    m.layers = b.stage.last
+                    m.batch /= c.microbatches
+                    dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$i-row-$j.npz")?
+                }
+                let feed = sums[i].clone()
+                for key in out.keys_view() {
+                    if key.starts_with("grad/") { feed.insert(key.clone(), erythro.get_buffer(out, key)?) }
+                }
+                sums[i] = p.execute(b.add, feed)?
+                stats.backward_ns[i] += std.sys.Clock.now() - begin
+                if i > 0 {
+                    let t = std.sys.Clock.now()
+                    dy = p.transfer(erythro.get_buffer(out, "dx")?, blocks[i - 1].backward)?
+                    stats.transfer_submit_ns += std.sys.Clock.now() - t
+                }
+            }
+        }
+        collect_live(p, states, sums)?
+    }
+    stats.loss = (loss / c.microbatches.to_f64()).to_f32()
+    if train_step {
+        let squared = 0.0f64
+        for i in 0..job.stages {
+            let part = p.execute(blocks[i].norm, sums[i])?
+            squared += scalar(p, part, "squared")?.to_f64()
+        }
+        stats.grad_norm = std.f64.sqrt(squared).to_f32()
+        for i in 0..job.stages {
+            let b = blocks[i]
+            let feed = states[i].clone()
+            for key in sums[i].keys_view() { feed.insert(key.clone(), erythro.get_buffer(sums[i], key)?) }
+            feed.insert("grad_norm", stage_scalar(p, b, stats.grad_norm)?)
+            states[i] = p.execute(b.adam, feed)?
+            states[i].insert("step", stage_scalar(p, b, step.to_f32())?)
+        }
+        collect_live(p, states, [])?
+    }
+    stats.update_ns = std.sys.Clock.now() - start
+    stats
+}
+
+@derive(std.Json)
+priv struct PipelineReport {
+    stages: u64
+    owners: u64
+    compile_ns: Vec<u64> = []
+    initial_loss: f32 = 0.0
+    steps: Vec<PipelineStep> = []
+    peak_bytes: Vec<u64> = []
+}
+
+priv fn pipeline(p: erythro.Pjrt, job: Pipeline) -> PipelineReport needs { std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError, std.sys.IoError, std.Malformed, StorageError } {
+    let r = job.recipe
+    let c = r.training
+    let blocks: Vec<Block> = []
+    let stats = PipelineReport { stages: job.stages, owners: job.owners }
+    let weights: Vec<erythro.Port> = []
+    let graph = std.hash.FNV_BASIS
+    for i in 0..job.stages {
+        let t = std.sys.Clock.now()
+        let b = compile_block(p, job, i)?
+        for w in erythro.stage_weights(b.backward.inputs) { weights.push(w.clone()) }
+        graph = std.hash.fnv1a_from(graph, "${b.graph}/")
+        blocks.push(move b)
+        stats.compile_ns.push(std.sys.Clock.now() - t)
+    }
+    let seed = r.trial.seeds[0]
+    let batches = erythro.native_batches(c.model, r.trial)?
+    let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, graph, batches, seed) }
+    let source: Option<erythro.SafeWeights> = .None
+    if !r.trial.initial_weights.is_empty() {
+        let hf = erythro.open_weights(r.trial.initial_weights, weights)?
+        if !key.is_empty() { key = "$key/hf/${hf.fingerprint(weights)?}" }
+        source = .Some(move hf)
+    }
+    let states: Vec<Map<str, u64>> = []
+    let start = 0u64
+    for i in 0..job.stages {
+        if r.resume.is_empty() {
+            states.push(start_block(p, blocks[i], seed, c.model.layers, source)?)
+        } else {
+            let (step, state) = load_state("${r.resume}/stage-$i", "$key/stage-$i", p, blocks[i].adam)?
+            if (i > 0 && step != start) || step >= r.end() { fail StorageError.Incompatible }
+            start = step
+            states.push(move state)
+        }
+    }
+    if !r.routes.is_empty() { std.sys.Fs.make_dir_all(r.routes)? }
+    if !r.checkpoint.is_empty() { std.sys.Fs.make_dir_all(r.checkpoint)? }
+    stats.initial_loss = advance_pipeline(p, blocks, mut states, job, batches[0], start, false)?.loss
+    for i in start..r.end() {
+        let step = i + 1
+        let item = advance_pipeline(p, blocks, mut states, job, batches[step], step, true)?
+        if step == r.end() || (r.validate_every > 0 && step % r.validate_every == 0) {
+            item.held = .Some(advance_pipeline(p, blocks, mut states, job, batches[0], step, false)?.loss)
+        }
+        if !r.checkpoint.is_empty() && (step == r.end() || (r.save_every > 0 && step % r.save_every == 0)) {
+            for j in 0..job.stages {
+                save_state("${r.checkpoint}/stage-$j", "$key/stage-$j", step, p, blocks[j].adam, states[j])?
+            }
+        }
+        stats.steps.push(move item)
+    }
+    if r.profile_memory { stats.peak_bytes = p.peak_bytes(job.stages * job.owners)? }
+    stats
+}

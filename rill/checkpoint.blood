@@ -8,6 +8,7 @@ priv fn state_ports(inputs: Vec<erythro.Port>) -> Vec<erythro.Port> fails { Stor
     let step = false
     for port in inputs {
         if port.name is "tokens" | "weights" | "segments" { continue }
+        if port.name == "grad_norm" || port.name.starts_with("sum/") { continue }
         if port.dtype != "f32" { fail StorageError.Incompatible }
         if port.name == "step" {
             if !port.shape.is_empty() { fail StorageError.InvalidState }
@@ -163,7 +164,7 @@ pub fn load_state(path: str, identity: str, p: erythro.Pjrt, train: erythro.Pjrt
         for j in 0..n {
             values.push(std.f32.from_bits(std.bytes.load_u32_le(data, offsets[i] + 4 * j)))
         }
-        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+        state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
     }
     (step, move state)
 }

@@ -1,0 +1,119 @@
+"""Compare actual optimizer states across a stage boundary, device group and restart."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import numpy as np
+
+from bench_linker import ROOT, RUN, slots
+
+
+def attempt(args, stages, owners, recipe, *, reject=False):
+    cmd = "pipeline" if stages else "train"
+    config = dict(stages=stages, owners=owners, recipe=recipe) if stages else recipe
+    if args.cuda:
+        cmd += "-cuda"
+    env = dict(os.environ)
+    devices = max(stages * owners, 1)
+    if args.cuda:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(devices)))
+    invocation = [RUN, cmd, args.pjrt_dir, json.dumps(config)]
+    if recipe["training"].get("linked_experts"):
+        invocation.append("--allow-ffi")
+    result = subprocess.run(invocation, capture_output=True, env=env, text=True)
+    if reject:
+        if not result.returncode or "StorageError" not in result.stderr:
+            raise AssertionError(result.stderr[-2200:])
+        return
+    if result.returncode:
+        raise RuntimeError(result.stderr[-3000:])
+    return json.loads(result.stdout)
+
+
+def read(path, stages):
+    state = {}
+    for i in range(stages):
+        part = slots(path / f"stage-{i}")
+        if i:
+            assert part.pop("step") == state["step"]
+        assert not state.keys() & part.keys()
+        state.update(part)
+    return state
+
+
+def check(args, root):
+    recipe = json.loads((ROOT / "rill/examples/deepseek-tiny.json").read_text())
+    cfg = recipe["training"]
+    cfg["model"].update(batch=4, layers=4)
+    cfg.update(microbatches=2)
+    recipe.update(profile_memory=args.cuda)
+    recipe["trial"].update(steps=4, files=[str(root / f"{n}.npy") for n in range(2)])
+    rng = np.random.default_rng(43)
+    for name in recipe["trial"]["files"]:
+        np.save(name, rng.integers(0, 64, size=129, dtype=np.uint32))
+    baseline = root / "reference"
+    mono = attempt(args, 0, 1, recipe | dict(checkpoint=str(baseline)))["runs"][0]
+    ref = slots(baseline)
+    if args.link:
+        bound = subprocess.check_output(
+            [
+                "python3",
+                ROOT / "benchmarks/experts/bindings.py",
+                args.link,
+                "/dev/stdin",
+            ],
+            input=json.dumps(recipe),
+            text=True,
+        )
+        recipe = json.loads(bound)
+    for stages in args.stages:
+        path = root / f"split-{stages}"
+        full = attempt(args, stages, 2, recipe | dict(checkpoint=str(path)))
+        state = read(path, stages)
+        assert state.keys() == ref.keys()
+        np.testing.assert_allclose(
+            full["steps"][-1]["held"], mono["loss"], rtol=2e-5, atol=2e-6
+        )
+        for name in ref:
+            np.testing.assert_allclose(
+                state[name], ref[name], rtol=2e-5, atol=2e-6, err_msg=name
+            )
+        early, resumed = root / "early", root / "resumed"
+        attempt(args, stages, 2, recipe | dict(checkpoint=str(early), stop_after=2))
+        run = recipe | dict(resume=str(early), checkpoint=str(resumed))
+        broken = dict(run, trial=dict(recipe["trial"], seeds=[99]))
+        attempt(args, stages, 2, broken, reject=True)
+        continued = attempt(args, stages, 2, run)
+        assert [step["step"] for step in continued["steps"]] == [3, 4]
+        for i in range(stages):
+            part = f"stage-{i}"
+            assert (resumed / part).read_bytes() == (path / part).read_bytes()
+        print(
+            json.dumps(
+                dict(
+                    stages=stages,
+                    tensors=len(state),
+                    held=mono["loss"],
+                    restart="exact",
+                    peak=full["peak_bytes"],
+                    max_abs=max(
+                        float(np.max(abs(state[k] - v))) for k, v in ref.items()
+                    ),
+                )
+            ),
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pjrt_dir", type=Path)
+    parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--stages", type=int, nargs="+", default=[1, 4])
+    parser.add_argument("--link", type=Path)
+    with tempfile.TemporaryDirectory() as directory:
+        check(parser.parse_args(), Path(directory))
