@@ -18,6 +18,8 @@ BINARY = Path(__file__).resolve().with_name("erythro")
 DTYPES = {
     "i1": np.bool_,
     "i32": np.int32,
+    "i64": np.int64,
+    "ui32": np.uint32,
     "f32": np.float32,
     "bf16": ml_dtypes.bfloat16,
 }
@@ -83,6 +85,8 @@ class Executable:
         for port, layout in zip(self.inputs, self.input_layouts, strict=True):
             value = feed[port.name]
             port.check(value)
+            if port.dtype == "i64" and not jax.config.x64_enabled:
+                raise ValueError("set JAX_ENABLE_X64=1 to avoid narrowing int64 inputs")
             if isinstance(value, jax.Array) and value.sharding == layout:
                 args.append(value)
             else:

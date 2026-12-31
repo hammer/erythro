@@ -1,7 +1,7 @@
 namespace erythro
 
 @derive(Copy, Eq, Show)
-pub enum DType { F32, BF16, I32, Bool }
+pub enum DType { F32, BF16, I32, I64, U32, Bool }
 
 @derive(Copy, Eq, Show)
 pub struct Tensor { priv id: u64 }
@@ -30,6 +30,7 @@ pub enum Primitive {
     Broadcast(Tensor, Vec<u64>)
     Permute(Tensor, Vec<u64>)
     Reshape(Tensor)
+    Bitcast(Tensor)
     Reverse(Tensor, u64)
     Slice(Tensor, u64, u64, u64, u64)
     Pad(Tensor, u64, u64, u64, u64)

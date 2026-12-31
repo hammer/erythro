@@ -1,7 +1,7 @@
 namespace erythro
 
 priv fn spelling(d: DType) -> str {
-    match d { .F32 => "f32", .BF16 => "bf16", .I32 => "i32", .Bool => "i1" }
+    match d { .F32 => "f32", .BF16 => "bf16", .I32 => "i32", .Bool => "i1", .I64 => "i64", .U32 => "ui32" }
 }
 
 priv fn mlir_type(eq: Equation) -> str {
@@ -37,7 +37,11 @@ priv fn binary(op: Binary, x: Tensor, y: Tensor, a: str, b: str, result: str, eq
         .And => "and"
         .Eq | .Lt | .Le => {
             let code = if op is .Eq { "EQ" } else if op is .Lt { "LT" } else { "LE" }
-            let kind = if eq.dtype is .I32 | .Bool { "SIGNED" } else { "FLOAT" }
+            let kind = match eq.dtype {
+                .I32 | .I64 => "SIGNED"
+                .U32 | .Bool => "UNSIGNED"
+                .F32 | .BF16 => "FLOAT"
+            }
             return "compare $code, $args, $kind : $schema"
         }
     }
@@ -101,6 +105,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
         .Choose(pred, x, y) => "select %v${pred.id}, %v${x.id}, %v${y.id} : ${types[pred.id]}, $result"
         .Broadcast(x, dims) => "broadcast_in_dim %v${x.id}, dims = $dims : (${types[x.id]}) -> $result"
         .Permute(x, order) => "transpose %v${x.id}, dims = $order : (${types[x.id]}) -> $result"
+        .Bitcast(x) => "bitcast_convert %v${x.id} : (${types[x.id]}) -> $result"
         .Reshape(x) => "reshape %v${x.id} : (${types[x.id]}) -> $result"
         .Reverse(x, k) => "reverse %v${x.id}, dims = [$k] : $result"
         .Slice(x, k, start, limit, stride) => {
