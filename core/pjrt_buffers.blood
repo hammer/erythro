@@ -17,11 +17,15 @@ pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, 
 }
 
 pub fn Pjrt.put_f32_axis(p: Pjrt, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    group_upload_f32(p, p.devices, shape, data, axis)?
+}
+
+priv fn group_upload_f32(p: Pjrt, devices: Vec<u64>, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
     let addr = raw_zeros(data.len() * 4)?
     defer PjrtLib.free(addr)
     let _ = PjrtLib.copy_in_f32(addr, data, data.len() * 4)
-    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, [n for n in shape], axis, addr, "f32", p.staging)?, axis)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, [n for n in shape], axis, addr, "f32", p.staging)?, axis)
 }
 
 pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -40,11 +44,15 @@ pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, 
 }
 
 pub fn Pjrt.put_i32_axis(p: Pjrt, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    group_upload_i32(p, p.devices, shape, data, axis)?
+}
+
+priv fn group_upload_i32(p: Pjrt, devices: Vec<u64>, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
     let addr = raw_zeros(data.len() * 4)?
     defer PjrtLib.free(addr)
     let _ = PjrtLib.copy_in_i32(addr, data, data.len() * 4)
-    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, [n for n in shape], axis, addr, "i32", p.staging)?, axis)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, [n for n in shape], axis, addr, "i32", p.staging)?, axis)
 }
 
 pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {

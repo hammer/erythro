@@ -397,6 +397,25 @@ priv struct RawBufferElementType {
 
 @derive(Copy)
 @repr(C)
+priv struct RawBufferCopyToDevice {
+    struct_size: u64 = 40
+    extension_start: u64 = 0
+    buffer: u64 = 0
+    dst_device: u64 = 0
+    dst_buffer: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawBufferDevice {
+    struct_size: u64 = 32
+    extension_start: u64 = 0
+    buffer: u64 = 0
+    device: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
 priv struct RawEventAwait {
     struct_size: u64 = 24
     extension_start: u64 = 0
@@ -442,6 +461,8 @@ priv struct RawApi {
     api_buffer_dimensions: u64
     api_buffer_is_deleted: u64
     api_buffer_element_type: u64
+    api_buffer_copy_to_device: u64
+    api_buffer_device: u64
     api_event_await: u64
     api_event_destroy: u64
 }
@@ -500,6 +521,8 @@ priv fn api_table(ptr: u64) -> RawApi needs { std.Unsafe } fails { PjrtError } {
         api_buffer_dimensions: api_slot(ptr, 520)?,
         api_buffer_is_deleted: api_slot(ptr, 584)?,
         api_buffer_element_type: api_slot(ptr, 512)?,
+        api_buffer_copy_to_device: api_slot(ptr, 592)?,
+        api_buffer_device: api_slot(ptr, 560)?,
         api_event_await: api_slot(ptr, 104)?,
         api_event_destroy: api_slot(ptr, 80)?,
     }
@@ -566,6 +589,8 @@ extern service PjrtLib {
     @indirect fn api_buffer_dimensions(fp: u64, mut args: RawBufferDimensions) -> u64
     @indirect fn api_buffer_is_deleted(fp: u64, mut args: RawBufferIsDeleted) -> u64
     @indirect fn api_buffer_element_type(fp: u64, mut args: RawBufferElementType) -> u64
+    @indirect fn api_buffer_copy_to_device(fp: u64, mut args: RawBufferCopyToDevice) -> u64
+    @indirect fn api_buffer_device(fp: u64, mut args: RawBufferDevice) -> u64
     @indirect fn api_event_await(fp: u64, mut args: RawEventAwait) -> u64
     @indirect fn api_event_destroy(fp: u64, mut args: RawEventDestroy) -> u64
 }

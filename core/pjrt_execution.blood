@@ -33,6 +33,10 @@ pub fn PjrtProgram.input_axis(program: PjrtProgram, i: u64) -> i64 {
 }
 
 pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    p.prepare_at(a, 0)?
+}
+
+pub fn Pjrt.prepare_at(p: Pjrt, a: Artifact, first: u64) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     if !a.declarations.is_empty() {
         std.sys.Stdio.eprintln("unresolved kernel @${a.declarations[0].symbol} before PJRT compilation")
         fail PjrtError.InvalidTrial
@@ -41,9 +45,11 @@ pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.me
     let output_axes = pjrt_axes(a.outputs, a.mesh)?
     let partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
     let custom = p.pool.with { mut state => !state.handlers.is_empty() }
-    let executable = compile_pjrt(p.api, p.client, p.devices, p.platform, p.plugin, a, custom)?
+    if first >= p.devices.len() || partitions == 0 || partitions > p.devices.len() - first { fail PjrtError.InvalidFeed }
+    let devices = p.devices.slice(first, first + partitions)
+    let executable = compile_pjrt(p.api, p.client, devices, p.platform, p.plugin, a, custom)?
     p.pool.with { mut state => state.programs.push(executable) }
-    PjrtProgram { owner: p.session, executable, partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
+    PjrtProgram { owner: p.session, executable, devices, partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
 }
 
 priv fn release_outputs(api: RawApi, buffers: Vec<Vec<u64>>) needs { PjrtLib, std.sys.Stdio } {
@@ -101,7 +107,13 @@ priv fn launch_step(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Pendi
             fail PjrtError.InvalidFeed
         }
         validate_pjrt(p.api, b.shards, port.shape, b.axis, port.dtype)?
-        for d in 0..n { args.add(n + d * ni + i).write(b.shards[d]) }
+        for d in 0..n {
+            if p.devices.len() > n && shard_device(p.api, b.shards[d])? != program.devices[d] {
+                std.sys.Stdio.eprintln("wrong device group for ${port.name}")
+                fail PjrtError.InvalidFeed
+            }
+            args.add(n + d * ni + i).write(b.shards[d])
+        }
         // A scorer uses replica zero. It must leave all replicas intact.
         if n != b.shards.len() { protect[i] = true }
         if seen.lookup(id) is .Some(previous) {

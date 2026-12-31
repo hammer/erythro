@@ -37,6 +37,8 @@ CALLS = (
     "Buffer_Dimensions",
     "Buffer_IsDeleted",
     "Buffer_ElementType",
+    "Buffer_CopyToDevice",
+    "Buffer_Device",
     "Event_Await",
     "Event_Destroy",
 )

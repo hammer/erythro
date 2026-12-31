@@ -34,6 +34,7 @@ pub linear struct Pjrt {
 pub struct PjrtProgram {
     priv owner: u64
     priv executable: u64
+    priv devices: Vec<u64>
     priv partitions: u64
     priv input_axes: Vec<i64>
     priv output_axes: Vec<i64>
