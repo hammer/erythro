@@ -1,0 +1,48 @@
+namespace ptx
+
+/// Sum each contiguous row into one f32 value. Launch one 32-thread block
+/// per row (`grid = rows, block = 32`). Parameters: `src` (`u64`), `dst` (`u64`),
+/// `cols` (`u32`). A zero-width row writes 0.0. Output must not alias input.
+pub fn row_sum_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(.param .u64 src, .param .u64 dst, .param .u32 cols)\n"
+    s.push("""
+.reqntid 32, 1, 1 {
+    .reg .pred %done;
+    .reg .b32 %lane, %row, %n;
+    .reg .b64 %base, %out, %row_start, %idx, %end, %ptr;
+    .reg .f32 %sum, %v;
+    ld.param.u64 %base, [src];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %n, [cols];
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    mul.wide.u32 %row_start, %row, %n;
+    cvt.u64.u32 %end, %n;
+    cvt.u64.u32 %idx, %lane;
+    mov.f32 %sum, 0f00000000;
+NEXT:
+    setp.ge.u64 %done, %idx, %end;
+    @%done bra REDUCE;
+    add.u64 %ptr, %row_start, %idx;
+    shl.b64 %ptr, %ptr, 2;
+    add.u64 %ptr, %base, %ptr;
+    ld.global.f32 %v, [%ptr];
+    add.rn.f32 %sum, %sum, %v;
+    add.u64 %idx, %idx, 32;
+    bra NEXT;
+REDUCE:
+""")
+    s.push("\n")
+    warp_sum(mut s, "%sum", "%v", false)
+    s.push("""
+    setp.ne.u32 %done, %lane, 0;
+    @%done ret;
+    mul.wide.u32 %ptr, %row, 4;
+    add.u64 %ptr, %out, %ptr;
+    st.global.f32 [%ptr], %sum;
+    ret;
+}
+""")
+    s
+}

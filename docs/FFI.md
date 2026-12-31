@@ -1,6 +1,6 @@
 # Call a custom kernel from Blood
 
-Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Hemax builds skip this step. See the [CPU gate](../examples/ffi/ffi_gate.cc), [CUDA gate](../examples/ffi/ffi_gate_cuda.cu) and [Blood caller](../cli/native_ffi.blood).
+Build a custom kernel when you want XLA to call an operation from your own library. Ordinary Hemax builds skip this step. See the [CPU gate](../examples/ffi/ffi_gate.cc), [CUDA gate](../examples/ffi/ffi_gate_cuda.cu) and [Blood caller](../cli/native_ffi.blood). For zero-`nvcc` NVIDIA kernels generated directly in Blood, see [pure-Blood PTX kernels](PTX.md).
 
 To substitute a kernel in an existing training recipe, use the [native linker](../examples/kernels/README.md). The examples below show how to define a new operation and its gradient in the Blood trace.
 

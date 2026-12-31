@@ -392,7 +392,7 @@ priv fn run_native(p: Pjrt, train: PjrtProgram, score: PjrtProgram, c: Training,
     NativeResult { seed, initial_loss, loss, last_train_loss, updates_ns, expert_counts }
 }
 
-priv fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs { std.Unsafe, std.mem.Arena, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, DataError, std.Malformed, std.sys.IoError } {
+priv fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs { std.Unsafe, std.mem.Arena, std.sys.Clock, PjrtLib, PtxFfiLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, DataError, std.Malformed, std.sys.IoError } {
     let batches = native_batches(c.model, t)?
     let begin = std.sys.Clock.now()
     let a = provide { Trace.Local } { c.compile() }
@@ -405,7 +405,7 @@ priv fn native_sweep(p: Pjrt, c: Training, t: NativeTrial) -> NativeReport needs
     NativeReport { trace_compile_ns, data, steps: t.steps, data_seed: t.data_seed, trials }
 }
 
-priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, DataError, std.Malformed, std.json.Bad, std.sys.IoError } {
+priv fn native_main(name: str) needs { std.Unsafe, std.sys.Clock, PjrtLib, PtxFfiLib, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { PjrtError, DataError, std.Malformed, std.json.Bad, std.sys.IoError } {
     let .Some(dir) = std.sys.Env.arg(2) else {
         std.sys.Stdio.eprintln("expected a trusted PJRT installation directory")
         fail PjrtError.Loader

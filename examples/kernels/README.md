@@ -24,7 +24,7 @@ model='{"compute":"fp32","linked_embedding":true,"kernels":[{"symbol":"embedding
 
 ## Choose the signature
 
-`./hemax emit kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file or an `ffi` object. Omit flags and bindings for built-in operations.
+`./hemax emit kernels` prints the signatures for your exact model, microbatch and compute type. Supply one binding per declared symbol in `kernels`, each with a `stablehlo` file, an `ffi` object, or a [`ptx`](../../docs/PTX.md) object. Omit flags and bindings for built-in operations.
 
 | Training flag | Required functions |
 | --- | --- |

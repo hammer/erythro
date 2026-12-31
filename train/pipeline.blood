@@ -55,7 +55,7 @@ priv fn linked_stage(s: hemax.Stage, c: hemax.Training) -> hemax.LinkedProgram n
     hemax.link_files(move artifact, used)?
 }
 
-priv fn compile_block(p: hemax.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, hemax.PjrtLib } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
+priv fn compile_block(p: hemax.Pjrt, job: Pipeline, index: u64) -> Block needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, std.mem.Arena, hemax.PjrtLib, hemax.PtxFfiLib } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
     let c = job.recipe.training
     let owners = job.owners
     let first = index * owners
@@ -376,7 +376,7 @@ priv struct PipelineReport {
     peak_bytes: Vec<u64> = []
 }
 
-priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.sys.IoError, std.Malformed, std.json.Bad, StorageError } {
+priv fn pipeline(p: hemax.Pjrt, job: Pipeline) -> PipelineReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Stdio } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.sys.IoError, std.Malformed, std.json.Bad, StorageError } {
     let r = job.recipe
     let c = r.training
     let blocks: Vec<Block> = []

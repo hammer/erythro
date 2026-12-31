@@ -88,7 +88,7 @@ priv fn expert_feed(p: Pjrt, program: PjrtProgram, c: ExpertProbe, load: str) ->
 // The comparison driver streams one batch in expert-bank artifact order.
 // Keep the inputs on-device. Synchronize, then release every set of
 // outputs before launching the next sample. Copy only the final result.
-priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, PtxFfiLib, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     let c = q.probe
     if c.tokens == 0 || c.width == 0 || c.hidden == 0 || c.k == 0 || c.k > c.experts || c.experts > 2147483647 || c.tokens > 2147483616 / c.k || q.samples == 0 {
         fail PjrtError.InvalidTrial

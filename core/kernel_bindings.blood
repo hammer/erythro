@@ -13,7 +13,51 @@ pub struct FfiBinding {
     dependencies: Vec<str> = []
 }
 
-/// Choose a file containing a StableHLO function or a shared library and export.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PtxParamBinding {
+    kind: str
+    index: u64 = 0
+    axis: u64 = 0
+    @std.Json(omit_empty)
+    attr: str = ""
+    u64_value: u64 = 0
+    f32_value: f32 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PtxGridSpec {
+    kind: str
+    buffer: u64 = 0
+    axis: u64 = 0
+    divisor: u64 = 1
+}
+
+/// Bind a kernel symbol to a built-in Blood PTX emitter or an explicit PTX
+/// module (`file` or inline `source`) with a declarative launch specification.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PtxBinding {
+    @std.Json(omit_empty)
+    builtin: str = ""
+    @std.Json(omit_empty)
+    file: str = ""
+    @std.Json(omit_empty)
+    source: str = ""
+    @std.Json(omit_empty)
+    entry: str = ""
+    block: u64 = 256
+    shared_bytes: u64 = 0
+    @std.Json(omit_empty)
+    grid: Option<PtxGridSpec> = .None
+    @std.Json(omit_empty)
+    params: Vec<PtxParamBinding> = []
+    @std.Json(omit_empty)
+    options: Option<FfiOptions> = .None
+}
+
+/// Choose a StableHLO file, a shared library FFI export, or a CUDA PTX binding.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct KernelBinding {
@@ -22,6 +66,36 @@ pub struct KernelBinding {
     stablehlo: str = ""
     @std.Json(omit_empty)
     ffi: Option<FfiBinding> = .None
+    @std.Json(omit_empty)
+    ptx: Option<PtxBinding> = .None
+}
+
+priv fn ptx_binding_error(symbol: str, p: PtxBinding) -> Option<str> {
+    let modes = (if !p.builtin.is_empty() { 1u64 } else { 0 }) +
+        (if !p.file.is_empty() { 1u64 } else { 0 }) +
+        (if !p.source.is_empty() { 1u64 } else { 0 })
+    if modes != 1 {
+        return .Some("provide exactly one of builtin, file, or source in ptx binding for @$symbol")
+    }
+    if !p.builtin.is_empty() {
+        if !(p.builtin is "embedding_vjp" | "embedding_bf16_vjp" | "gate" | "gate_vjp" | "norm2" | "norm2_vjp") {
+            return .Some("unknown built-in PTX kernel '${p.builtin}' for @$symbol")
+        }
+        return .None
+    }
+    if !valid_symbol(p.entry) {
+        return .Some("provide a valid PTX entry symbol for @$symbol")
+    }
+    if p.block == 0 || p.block > 1024 {
+        return .Some("PTX block size must be 1..1024 for @$symbol")
+    }
+    if p.grid is .None {
+        return .Some("provide a grid specification for custom PTX binding @$symbol")
+    }
+    if p.params.is_empty() || p.params.len() > 32 {
+        return .Some("provide 1..32 parameter bindings for custom PTX binding @$symbol")
+    }
+    .None
 }
 
 pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
@@ -29,10 +103,11 @@ pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
     for b in bindings {
         if !valid_symbol(b.symbol) { return .Some("invalid kernel symbol @${b.symbol}") }
         if !seen.insert(b.symbol.clone()) { return .Some("duplicate binding for @${b.symbol}") }
-        let has_text = !b.stablehlo.is_empty()
-        let has_handler = b.ffi is .Some(_)
-        if has_text == has_handler {
-            return .Some("provide exactly one of stablehlo or ffi for @${b.symbol}")
+        let kinds = (if !b.stablehlo.is_empty() { 1u64 } else { 0 }) +
+            (if b.ffi is .Some(_) { 1u64 } else { 0 }) +
+            (if b.ptx is .Some(_) { 1u64 } else { 0 })
+        if kinds != 1 {
+            return .Some("provide exactly one of stablehlo, ffi, or ptx for @${b.symbol}")
         }
         if b.ffi is .Some(f) {
             if !(f.platform is "cpu" | "cuda" | "rocm" | "tpu") { return .Some("unknown FFI platform ${f.platform}") }
@@ -45,6 +120,9 @@ pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
                     return .Some("provide distinct, nonempty dependency paths for @${b.symbol}")
                 }
             }
+        }
+        if b.ptx is .Some(p) {
+            if ptx_binding_error(b.symbol, p) is .Some(msg) { return .Some(msg) }
         }
     }
     .None

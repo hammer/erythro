@@ -22,6 +22,8 @@ blood test
 blood test --engine native
 blood build hemax.main --release -o hemax
 ./hemax plan examples/recipes/trace.json
+env -i PATH=/nonexistent ./hemax emit ptx sm_80 all >/dev/null
+env -i PATH=/nonexistent ./hemax emit ptx sm_90 gate >/dev/null
 if ! wait "$pjrt_pid"; then
     cat "$work/pjrt.log" >&2
     exit 1

@@ -1,0 +1,414 @@
+namespace ptx
+
+/// Standalone demo suite matching blood-kernels (`saxpy`, `square`, `row_sum`,
+/// plus BF16 `scale_bf16`).
+pub fn demo_module(target: Target) -> str fails { Invalid } {
+    let axpy = map_f32(Map {
+        name: "saxpy"
+        inputs: 2
+        scalars: 1
+        body: "fma.rn.f32 %y, %a0, %x0, %x1;"
+    })?
+    let square = map_f32(Map {
+        name: "square"
+        body: "mul.rn.f32 %y, %x0, %x0;"
+    })?
+    let sum = row_sum_f32("row_sum")?
+    let scale_bf16 = map_bf16(Map {
+        name: "scale_bf16"
+        inputs: 1
+        scalars: 1
+        body: "mul.rn.f32 %y, %a0, %x0;"
+    })?
+    program(target, [axpy, square, sum, scale_bf16])
+}
+
+/// Deterministic FP32 embedding scatter-add pullback matching
+/// `examples/kernels/embedding_cuda.cu`. One thread owns each `(row, col)`
+/// output slot and accumulates matching token positions in FP32.
+/// Parameters: `ids` (`u64`), `cot` (`u64`), `dw` (`u64`),
+/// `tokens` (`u64`), `width` (`u64`), `elements` (`u64`).
+pub fn embedding_vjp_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 ids,
+    .param .u64 cot,
+    .param .u64 dw,
+    .param .u64 tokens,
+    .param .u64 width,
+    .param .u64 elements
+) {
+    .reg .pred %done, %hit;
+    .reg .b32 %b, %w, %t, %tok;
+    .reg .b64 %idx, %n_tok, %n_w, %n_el, %row, %col, %i, %off, %ptr, %ids_p, %cot_p, %dw_p, %tmp;
+    .reg .s64 %tok64, %row64;
+    .reg .f32 %sum, %g;
+    ld.param.u64 %ids_p, [ids];
+    ld.param.u64 %cot_p, [cot];
+    ld.param.u64 %dw_p, [dw];
+    ld.param.u64 %n_tok, [tokens];
+    ld.param.u64 %n_w, [width];
+    ld.param.u64 %n_el, [elements];
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %w, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %idx, %b, %w;
+    cvt.u64.u32 %tmp, %t;
+    add.u64 %idx, %idx, %tmp;
+    setp.ge.u64 %done, %idx, %n_el;
+    @%done ret;
+    div.u64 %row, %idx, %n_w;
+    rem.u64 %col, %idx, %n_w;
+    mov.b64 %row64, %row;
+    mov.f32 %sum, 0f00000000;
+    mov.u64 %i, 0;
+LOOP:
+    setp.ge.u64 %done, %i, %n_tok;
+    @%done bra STORE;
+    shl.b64 %off, %i, 2;
+    add.u64 %ptr, %ids_p, %off;
+    ld.global.s32 %tok, [%ptr];
+    cvt.s64.s32 %tok64, %tok;
+    setp.eq.s64 %hit, %tok64, %row64;
+    @!%hit bra NEXT;
+    mul.lo.u64 %off, %i, %n_w;
+    add.u64 %off, %off, %col;
+    shl.b64 %off, %off, 2;
+    add.u64 %ptr, %cot_p, %off;
+    ld.global.f32 %g, [%ptr];
+    add.rn.f32 %sum, %sum, %g;
+NEXT:
+    add.u64 %i, %i, 1;
+    bra LOOP;
+STORE:
+    shl.b64 %off, %idx, 2;
+    add.u64 %ptr, %dw_p, %off;
+    st.global.f32 [%ptr], %sum;
+    ret;
+}
+""")
+    s
+}
+
+/// Deterministic BF16 embedding scatter-add pullback matching
+/// `examples/kernels/embedding_cuda.cu`. Promotes BF16 cotangents to FP32,
+/// accumulates in FP32, and rounds once to BF16 on store.
+pub fn embedding_vjp_bf16(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 ids,
+    .param .u64 cot,
+    .param .u64 dw,
+    .param .u64 tokens,
+    .param .u64 width,
+    .param .u64 elements
+) {
+    .reg .pred %done, %hit;
+    .reg .b16 %bf;
+    .reg .b32 %b, %w, %t, %tok, %bits;
+    .reg .b64 %idx, %n_tok, %n_w, %n_el, %row, %col, %i, %off, %ptr, %ids_p, %cot_p, %dw_p, %tmp;
+    .reg .s64 %tok64, %row64;
+    .reg .f32 %sum, %g;
+    ld.param.u64 %ids_p, [ids];
+    ld.param.u64 %cot_p, [cot];
+    ld.param.u64 %dw_p, [dw];
+    ld.param.u64 %n_tok, [tokens];
+    ld.param.u64 %n_w, [width];
+    ld.param.u64 %n_el, [elements];
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %w, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %idx, %b, %w;
+    cvt.u64.u32 %tmp, %t;
+    add.u64 %idx, %idx, %tmp;
+    setp.ge.u64 %done, %idx, %n_el;
+    @%done ret;
+    div.u64 %row, %idx, %n_w;
+    rem.u64 %col, %idx, %n_w;
+    mov.b64 %row64, %row;
+    mov.f32 %sum, 0f00000000;
+    mov.u64 %i, 0;
+LOOP:
+    setp.ge.u64 %done, %i, %n_tok;
+    @%done bra STORE;
+    shl.b64 %off, %i, 2;
+    add.u64 %ptr, %ids_p, %off;
+    ld.global.s32 %tok, [%ptr];
+    cvt.s64.s32 %tok64, %tok;
+    setp.eq.s64 %hit, %tok64, %row64;
+    @!%hit bra NEXT;
+    mul.lo.u64 %off, %i, %n_w;
+    add.u64 %off, %off, %col;
+    shl.b64 %off, %off, 1;
+    add.u64 %ptr, %cot_p, %off;
+    ld.global.b16 %bf, [%ptr];
+""")
+    s.push("\n")
+    bf16_to_f32(mut s, "%g", "%bits", "%bf")
+    s.push("""
+    add.rn.f32 %sum, %sum, %g;
+NEXT:
+    add.u64 %i, %i, 1;
+    bra LOOP;
+STORE:
+""")
+    f32_to_bf16(mut s, "%bf", "%sum")
+    s.push("""
+    shl.b64 %off, %idx, 1;
+    add.u64 %ptr, %dw_p, %off;
+    st.global.b16 [%ptr], %bf;
+    ret;
+}
+""")
+    s
+}
+
+/// Column-major aliased masked ReLU^2 gate matching `examples/ffi/ffi_gate_cuda.cu`.
+/// Parameters: `x` (aliased in/out, `u64`), `w` (`u64`), `mask` (`u64`),
+/// `rows` (`u64`), `cols` (`u64`), `scale` (`f32`), `enabled` (`s64`).
+pub fn gate_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 x_ptr,
+    .param .u64 w_ptr,
+    .param .u64 mask_ptr,
+    .param .u64 rows,
+    .param .u64 cols,
+    .param .f32 scale,
+    .param .s64 enabled
+) {
+    .reg .pred %done, %hit;
+    .reg .b32 %b, %w, %t, %m;
+    .reg .b64 %col, %n_rows, %n_cols, %row, %base, %off, %ptr, %xp, %wp, %mp, %tmp;
+    .reg .s64 %m64, %en;
+    .reg .f32 %sc, %wv, %xv, %h, %y, %z;
+    ld.param.u64 %xp, [x_ptr];
+    ld.param.u64 %wp, [w_ptr];
+    ld.param.u64 %mp, [mask_ptr];
+    ld.param.u64 %n_rows, [rows];
+    ld.param.u64 %n_cols, [cols];
+    ld.param.f32 %sc, [scale];
+    ld.param.s64 %en, [enabled];
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %w, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %col, %b, %w;
+    cvt.u64.u32 %tmp, %t;
+    add.u64 %col, %col, %tmp;
+    setp.ge.u64 %done, %col, %n_cols;
+    @%done ret;
+    shl.b64 %off, %col, 2;
+    add.u64 %ptr, %wp, %off;
+    ld.global.f32 %wv, [%ptr];
+    mul.lo.u64 %base, %col, %n_rows;
+    mov.f32 %z, 0f00000000;
+    mov.u64 %row, 0;
+LOOP:
+    setp.ge.u64 %done, %row, %n_rows;
+    @%done ret;
+    shl.b64 %off, %row, 2;
+    add.u64 %ptr, %mp, %off;
+    ld.global.s32 %m, [%ptr];
+    cvt.s64.s32 %m64, %m;
+    add.u64 %off, %base, %row;
+    shl.b64 %off, %off, 2;
+    add.u64 %ptr, %xp, %off;
+    ld.global.f32 %xv, [%ptr];
+    max.f32 %h, %xv, %z;
+    setp.eq.s64 %hit, %m64, %en;
+    mul.rn.f32 %y, %sc, %h;
+    mul.rn.f32 %y, %y, %h;
+    mul.rn.f32 %y, %y, %wv;
+    selp.f32 %y, %y, %z, %hit;
+    st.global.f32 [%ptr], %y;
+    add.u64 %row, %row, 1;
+    bra LOOP;
+}
+""")
+    s
+}
+
+/// Column-major masked ReLU^2 pullback matching `examples/ffi/ffi_gate_cuda.cu`.
+/// Parameters: `x`, `w`, `mask`, `cot`, `dx`, `dw` (`u64`),
+/// `rows`, `cols` (`u64`), `scale` (`f32`), `enabled` (`s64`).
+pub fn gate_vjp_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 x_ptr,
+    .param .u64 w_ptr,
+    .param .u64 mask_ptr,
+    .param .u64 cot_ptr,
+    .param .u64 dx_ptr,
+    .param .u64 dw_ptr,
+    .param .u64 rows,
+    .param .u64 cols,
+    .param .f32 scale,
+    .param .s64 enabled
+) {
+    .reg .pred %done, %hit;
+    .reg .b32 %b, %w, %t, %m;
+    .reg .b64 %col, %n_rows, %n_cols, %row, %base, %off, %ptr, %xp, %wp, %mp, %cp, %dxp, %dwp, %tmp;
+    .reg .s64 %m64, %en;
+    .reg .f32 %sc, %wv, %xv, %cv, %h, %g, %dxv, %grad, %term, %z, %two;
+    ld.param.u64 %xp, [x_ptr];
+    ld.param.u64 %wp, [w_ptr];
+    ld.param.u64 %mp, [mask_ptr];
+    ld.param.u64 %cp, [cot_ptr];
+    ld.param.u64 %dxp, [dx_ptr];
+    ld.param.u64 %dwp, [dw_ptr];
+    ld.param.u64 %n_rows, [rows];
+    ld.param.u64 %n_cols, [cols];
+    ld.param.f32 %sc, [scale];
+    ld.param.s64 %en, [enabled];
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %w, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %col, %b, %w;
+    cvt.u64.u32 %tmp, %t;
+    add.u64 %col, %col, %tmp;
+    setp.ge.u64 %done, %col, %n_cols;
+    @%done ret;
+    shl.b64 %off, %col, 2;
+    add.u64 %ptr, %wp, %off;
+    ld.global.f32 %wv, [%ptr];
+    mul.lo.u64 %base, %col, %n_rows;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %two, 0f40000000;
+    mov.f32 %grad, 0f00000000;
+    mov.u64 %row, 0;
+LOOP:
+    setp.ge.u64 %done, %row, %n_rows;
+    @%done bra STORE;
+    shl.b64 %off, %row, 2;
+    add.u64 %ptr, %mp, %off;
+    ld.global.s32 %m, [%ptr];
+    cvt.s64.s32 %m64, %m;
+    add.u64 %off, %base, %row;
+    shl.b64 %off, %off, 2;
+    add.u64 %ptr, %xp, %off;
+    ld.global.f32 %xv, [%ptr];
+    add.u64 %ptr, %cp, %off;
+    ld.global.f32 %cv, [%ptr];
+    max.f32 %h, %xv, %z;
+    setp.eq.s64 %hit, %m64, %en;
+    mul.rn.f32 %g, %sc, %cv;
+    selp.f32 %g, %g, %z, %hit;
+    mul.rn.f32 %dxv, %g, %two;
+    mul.rn.f32 %dxv, %dxv, %h;
+    mul.rn.f32 %dxv, %dxv, %wv;
+    add.u64 %ptr, %dxp, %off;
+    st.global.f32 [%ptr], %dxv;
+    mul.rn.f32 %term, %g, %h;
+    mul.rn.f32 %term, %term, %h;
+    add.rn.f32 %grad, %grad, %term;
+    add.u64 %row, %row, 1;
+    bra LOOP;
+STORE:
+    shl.b64 %off, %col, 2;
+    add.u64 %ptr, %dwp, %off;
+    st.global.f32 [%ptr], %grad;
+    ret;
+}
+""")
+    s
+}
+
+/// Sum of squares reduction matching `examples/ffi/ffi_gate_cuda.cu`.
+/// Launch with `grid = 1, block = 1`. Parameters: `x` (`u64`), `out` (`u64`), `count` (`u64`).
+pub fn norm2_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 x_ptr,
+    .param .u64 out_ptr,
+    .param .u64 count
+) {
+    .reg .pred %done;
+    .reg .b64 %xp, %op, %n, %i, %off, %ptr;
+    .reg .f32 %total, %v, %sq;
+    ld.param.u64 %xp, [x_ptr];
+    ld.param.u64 %op, [out_ptr];
+    ld.param.u64 %n, [count];
+    mov.f32 %total, 0f00000000;
+    mov.u64 %i, 0;
+LOOP:
+    setp.ge.u64 %done, %i, %n;
+    @%done bra STORE;
+    shl.b64 %off, %i, 2;
+    add.u64 %ptr, %xp, %off;
+    ld.global.f32 %v, [%ptr];
+    mul.rn.f32 %sq, %v, %v;
+    add.rn.f32 %total, %total, %sq;
+    add.u64 %i, %i, 1;
+    bra LOOP;
+STORE:
+    st.global.f32 [%op], %total;
+    ret;
+}
+""")
+    s
+}
+
+/// Pullback for sum of squares matching `examples/ffi/ffi_gate_cuda.cu`.
+/// Parameters: `x` (`u64`), `cot` (`u64`), `dx` (`u64`), `count` (`u64`).
+pub fn norm2_vjp_f32(name: str) -> str fails { Invalid } {
+    validate_symbol(name)?
+    let s = ".visible .entry $name(\n"
+    s.push("""
+    .param .u64 x_ptr,
+    .param .u64 cot_ptr,
+    .param .u64 dx_ptr,
+    .param .u64 count
+) {
+    .reg .pred %done;
+    .reg .b32 %b, %w, %t;
+    .reg .b64 %idx, %n, %xp, %cp, %dxp, %off, %ptr, %tmp;
+    .reg .f32 %v, %c, %two, %out;
+    ld.param.u64 %xp, [x_ptr];
+    ld.param.u64 %cp, [cot_ptr];
+    ld.param.u64 %dxp, [dx_ptr];
+    ld.param.u64 %n, [count];
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %w, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %idx, %b, %w;
+    cvt.u64.u32 %tmp, %t;
+    add.u64 %idx, %idx, %tmp;
+    setp.ge.u64 %done, %idx, %n;
+    @%done ret;
+    ld.global.f32 %c, [%cp];
+    shl.b64 %off, %idx, 2;
+    add.u64 %ptr, %xp, %off;
+    ld.global.f32 %v, [%ptr];
+    mov.f32 %two, 0f40000000;
+    mul.rn.f32 %out, %two, %v;
+    mul.rn.f32 %out, %out, %c;
+    add.u64 %ptr, %dxp, %off;
+    st.global.f32 [%ptr], %out;
+    ret;
+}
+""")
+    s
+}
+
+/// Complete gate + norm2 module matching `examples/ffi/ffi_gate_cuda.cu`.
+pub fn gate_module(target: Target) -> str fails { Invalid } {
+    program(target, [
+        gate_f32("hemax_gate")?,
+        gate_vjp_f32("hemax_gate_vjp")?,
+        norm2_f32("hemax_norm2")?,
+        norm2_vjp_f32("hemax_norm2_vjp")?,
+    ])
+}
+
+/// Complete embedding VJP module (FP32 + BF16) matching `examples/kernels/embedding_cuda.cu`.
+pub fn embedding_module(target: Target) -> str fails { Invalid } {
+    program(target, [
+        embedding_vjp_f32("hemax_embedding_vjp")?,
+        embedding_vjp_bf16("hemax_embedding_bf16_vjp")?,
+    ])
+}

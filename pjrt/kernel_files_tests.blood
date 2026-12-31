@@ -60,3 +60,36 @@ test "declared FFI dependency bytes invalidate both resolved graphs and an activ
         assert !remember_file(mut loaded, f.dependencies[1], file_digest(f.dependencies[1])?)
     }
 }
+
+test "PTX bindings fingerprint built-in and file sources and enforce opt-in on custom PTX" {
+    let a = provide { Trace.Local } { file_probe_pullbacks() }
+    let builtin_b = KernelBinding {
+        symbol: "pull"
+        ptx: .Some(PtxBinding { builtin: "embedding_vjp" })
+    }
+    let custom_b = KernelBinding {
+        symbol: "pull_extra"
+        ptx: .Some(PtxBinding {
+            file: "./custom.ptx"
+            entry: "my_k"
+            block: 64
+            grid: .Some(PtxGridSpec { kind: "cover_ret_elems", buffer: 0, divisor: 64 })
+            params: [PtxParamBinding { kind: "ret_ptr", index: 0 }]
+        })
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        // Built-in PTX needs no --allow-ffi; custom PTX file does.
+        require_ffi_opt_in([builtin_b.clone()], false)?
+        let rejected = try { require_ffi_opt_in([custom_b.clone()], false)?; false } catch { PjrtError.InvalidTrial => true, _ => ? }
+        assert rejected
+        require_ffi_opt_in([custom_b.clone()], true)?
+
+        std.sys.write_text("./custom.ptx", ".version 8.0\n.target sm_80\n")?
+        let before = link_files(a.clone(), [builtin_b.clone(), custom_b.clone()])?
+        assert before.graph.mlir.contains("stablehlo.custom_call @hemax_ptx_hemax_embedding_vjp_")
+        assert before.graph.mlir.contains("stablehlo.custom_call @hemax_ptx_my_k_")
+        std.sys.write_text("./custom.ptx", ".version 8.0\n.target sm_90\n")?
+        let after = link_files(move a, [builtin_b, custom_b])?
+        assert before.graph.mlir != after.graph.mlir
+    }
+}

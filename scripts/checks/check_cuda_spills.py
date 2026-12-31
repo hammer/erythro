@@ -1,4 +1,4 @@
-"""Compile Hemax CUDA FFI kernels with `nvcc --ptxas-options=-v` and gate register spills."""
+"""Compile Hemax CUDA FFI kernels (`nvcc`) or Blood PTX (`ptxas -v`) and gate register spills."""
 
 import argparse
 from dataclasses import asdict, dataclass
@@ -142,6 +142,78 @@ def find_spill_violations(
     return violations
 
 
+PTX_SUITES: tuple[str, ...] = ("demo", "gate", "embedding", "embedding-bf16", "all")
+
+
+def build_ptxas_command(
+    ptx_path: Path,
+    output: Path,
+    arch: str,
+    ptxas: str,
+) -> list[str]:
+    return [
+        ptxas,
+        "-v",
+        f"-arch={arch}",
+        str(ptx_path),
+        "-o",
+        str(output),
+    ]
+
+
+def assemble_ptx_and_inspect(
+    name: str,
+    source_label: str,
+    ptx_source: str,
+    arch: str,
+    ptxas: str,
+) -> dict:
+    with TemporaryDirectory() as tmp:
+        ptx_path = Path(tmp) / f"{name}.ptx"
+        out_path = Path(tmp) / f"{name}.cubin"
+        ptx_path.write_text(ptx_source)
+        cmd = build_ptxas_command(
+            ptx_path=ptx_path,
+            output=out_path,
+            arch=arch,
+            ptxas=ptxas,
+        )
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ptxas failed for {name} ({source_label}, {arch}):\n{combined.strip()}"
+            )
+        kernels, warnings = parse_ptxas_log(combined)
+        violations = find_spill_violations(kernels, warnings)
+        return {
+            "target": name,
+            "source": source_label,
+            "arch": arch,
+            "command": cmd,
+            "kernels": [asdict(k) for k in kernels],
+            "warnings": warnings,
+            "violations": violations,
+            "ok": len(violations) == 0,
+        }
+
+
+def emit_ptx_suite(hemax: Path, arch: str, suite: str) -> str:
+    if suite not in PTX_SUITES:
+        known = ", ".join(PTX_SUITES)
+        raise ValueError(f"unknown PTX suite {suite!r}; expected one of: {known}")
+    proc = subprocess.run(
+        [str(hemax), "emit", "ptx", arch, suite],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"hemax emit ptx {arch} {suite} failed:\n{proc.stderr.strip()}"
+        )
+    return proc.stdout
+
+
 def build_nvcc_command(
     source: Path,
     include_dir: Path,
@@ -255,6 +327,30 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="explicit .cu source file to compile instead of named targets",
     )
+    parser.add_argument(
+        "--ptx-suite",
+        action="append",
+        default=[],
+        help="Blood PTX suite to emit and inspect via ptxas -v (demo, gate, embedding, embedding-bf16, all); repeatable",
+    )
+    parser.add_argument(
+        "--ptx-file",
+        action="append",
+        type=Path,
+        default=[],
+        help="PTX file to inspect directly via ptxas -v (no nvcc or XLA headers needed); repeatable",
+    )
+    parser.add_argument(
+        "--ptxas",
+        default=os.environ.get("PTXAS", "ptxas"),
+        help="ptxas assembler path (default: $PTXAS or ptxas)",
+    )
+    parser.add_argument(
+        "--hemax",
+        type=Path,
+        default=ROOT / "hemax",
+        help="hemax binary path for --ptx-suite (default: ./hemax)",
+    )
     parser.add_argument("--arch", default="sm_90", help="CUDA architecture (default: sm_90)")
     parser.add_argument(
         "--nvcc",
@@ -300,8 +396,51 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"SPILL GATE FAILED: {v}", file=sys.stderr)
         return 1 if (args.check_spills and violations) else 0
 
+    if args.ptx_suite or args.ptx_file:
+        results = []
+        any_violations = False
+        for suite in args.ptx_suite:
+            ptx_source = emit_ptx_suite(args.hemax.resolve(strict=True), args.arch, suite)
+            res = assemble_ptx_and_inspect(
+                name=f"ptx:{suite}",
+                source_label=f"hemax emit ptx {args.arch} {suite}",
+                ptx_source=ptx_source,
+                arch=args.arch,
+                ptxas=args.ptxas,
+            )
+            results.append(res)
+            if res["violations"]:
+                any_violations = True
+        for ptx_file in args.ptx_file:
+            resolved = ptx_file.resolve(strict=True)
+            res = assemble_ptx_and_inspect(
+                name=resolved.stem,
+                source_label=str(resolved),
+                ptx_source=resolved.read_text(),
+                arch=args.arch,
+                ptxas=args.ptxas,
+            )
+            results.append(res)
+            if res["violations"]:
+                any_violations = True
+        if args.json:
+            print(json.dumps({"ok": not any_violations, "targets": results}, indent=2))
+        else:
+            for res in results:
+                print(f"[{res['target']}] {res['source']} ({res['arch']}): {len(res['kernels'])} kernels")
+                for k in res["kernels"]:
+                    regs = f" regs={k['registers']}" if k["registers"] is not None else ""
+                    print(
+                        f"  {k['name']}: stack={k['stack_frame_bytes']}B "
+                        f"spill_stores={k['spill_stores_bytes']}B "
+                        f"spill_loads={k['spill_loads_bytes']}B{regs}"
+                    )
+                for v in res["violations"]:
+                    print(f"SPILL GATE FAILED [{res['target']}]: {v}", file=sys.stderr)
+        return 1 if (args.check_spills and any_violations) else 0
+
     if args.include is None:
-        parser.error("--include XLA_INCLUDE_DIR is required unless --parse-log is set")
+        parser.error("--include XLA_INCLUDE_DIR is required unless --parse-log, --ptx-suite, or --ptx-file is set")
     include_dir = args.include.resolve(strict=True)
     targets = resolve_targets(args.target, args.source)
     if args.output is not None and len(targets) != 1:

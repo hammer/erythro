@@ -17,7 +17,8 @@ Hemax traces tensor operations in Blood, differentiates the graph, lowers it to 
 | Component | What you’ll find |
 | --- | --- |
 | [Hemax core](core/) | [Array operations and gradients](docs/ARRAYS.md), graph transformations, sharding and StableHLO lowering with no FFI capability. You can [use it without the decoder](docs/VALIDATION.md#use-hemax-without-the-decoder). |
-| [Hemax PJRT](pjrt/) | [PJRT C API bindings and runtime](docs/PJRT.md), device groups, executable cache and FFI handler registration. |
+| [Hemax PTX & CUDA](ptx/) | [Pure-Blood PTX kernel emitters](docs/PTX.md) (`ptx/`, zero FFI) and lazy `dlopen("libcuda.so.1")` [CUDA Driver runtime](cuda/) (`cuda/`) with an in-process XLA FFI PTX bridge that needs no `nvcc` or external `.so` libraries. |
+| [Hemax PJRT](pjrt/) | [PJRT C API bindings and runtime](docs/PJRT.md), device groups, executable cache and FFI/PTX handler registration. |
 | [Hemax models](model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives and optimizers with no FFI capability. [Follow one update through the source](docs/TRAINING.md#follow-an-update). |
 | [Hemax tokenizer](tokenizer/) | Standalone pure-Blood Hugging Face BPE and WordLevel tokenizer with Unicode General Category/NFC tables, normalizers, pre-tokenizers and bounded per-worker piece caches (no FFI). |
 | [Hemax corpus](corpus/) | Standalone pure-Blood streaming corpus packer and NPY token reader supporting `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz` and native `.parquet` with document deduplication, deterministic Feistel shuffling and document packing (no FFI). |

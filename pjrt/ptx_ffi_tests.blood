@@ -1,0 +1,19 @@
+namespace hemax
+
+test "C11 XLA FFI PTX trampoline passes metadata, dry-run marshaling and error checks on CPU" {
+    provide { PtxFfiLib } {
+        assert ptx_ffi_selftest() == 0
+    }
+}
+
+test "built-in PTX launch specs have deterministic digests and valid structure" {
+    for name in ["embedding_vjp", "embedding_bf16_vjp", "gate", "gate_vjp", "norm2", "norm2_vjp"] {
+        let .Ok(spec) = builtin_ptx_spec(name, .Sm80) else { assert false }
+        assert !spec.entry.is_empty()
+        assert spec.source.contains(".visible .entry ${spec.entry}(")
+        let d1 = ptx_spec_digest(spec)
+        let .Ok(spec2) = builtin_ptx_spec(name, .Sm80) else { assert false }
+        assert d1 == ptx_spec_digest(spec2)
+    }
+    assert builtin_ptx_spec("does_not_exist", .Sm80) is .Err(_)
+}

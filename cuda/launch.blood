@@ -1,0 +1,128 @@
+namespace cuda
+
+@derive(Copy)
+pub struct Launch {
+    pub grid: u32
+    pub block: u32
+    pub grid_y: u32 = 1
+    pub grid_z: u32 = 1
+    pub block_y: u32 = 1
+    pub block_z: u32 = 1
+    pub shared_bytes: u32 = 0
+    pub stream: u64 = 0
+}
+
+/// Size a 1D launch covering `count` work items without overflowing at `u32.MAX`.
+pub fn cover(count: u32, threads: u32) -> Launch fails { CudaError } {
+    if count == 0 || threads == 0 || threads > 1024 {
+        fail CudaError { call: "cover", code: -1, detail: "invalid launch count or thread block size" }
+    }
+    let shape = Launch { grid: (count - 1) / threads + 1, block: threads }
+    validate(shape)?
+    shape
+}
+
+pub fn validate(s: Launch) fails { CudaError } {
+    if s.grid == 0 || s.grid > 2147483647 || s.grid_y == 0 || s.grid_y > 65535 ||
+        s.grid_z == 0 || s.grid_z > 65535 || s.block == 0 || s.block > 1024 ||
+        s.block_y == 0 || s.block_y > 1024 || s.block_z == 0 || s.block_z > 64 ||
+        s.block * s.block_y * s.block_z > 1024 {
+        fail CudaError { call: "validate", code: -1, detail: "invalid CUDA grid or block dimensions" }
+    }
+}
+
+/// Typed host argument slot. `U64` holds device addresses or 64-bit unsigned ints;
+/// `I64` holds signed 64-bit ints; `U32`/`I32`/`F32` occupy 4-byte slots.
+@derive(Copy)
+pub enum Arg {
+    U64(u64)
+    I64(i64)
+    U32(u32)
+    I32(i32)
+    F32(f32)
+}
+
+priv fn arg_bits(arg: Arg) -> u64 {
+    match arg {
+        .U64(v) => v
+        .I64(v) => v.to_u64()
+        .U32(v) => v.to_u64()
+        .I32(v) => v.to_u32().to_u64()
+        .F32(v) => v.to_bits().to_u64()
+    }
+}
+
+priv fn arg_width(arg: Arg) -> u64 {
+    match arg {
+        .U64(_) | .I64(_) => 8
+        .U32(_) | .I32(_) | .F32(_) => 4
+    }
+}
+
+@derive(Copy)
+priv struct ParamSlot { offset: u64, size: u64 }
+
+/// Bound kernel handle whose parameter count, offsets, and byte widths have been
+/// verified once via `cuFuncGetParamInfo`. Keep the parent `Module` alive while used.
+pub struct Kernel {
+    priv handle: u64
+    priv params: Vec<ParamSlot>
+    priv bytes: u64
+}
+
+pub fn Context.bind(ctx: Context, module: Module, name: str, count: u64) -> Kernel needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if count > 64 {
+        fail CudaError { call: "bind", code: -1, detail: "too many kernel parameters" }
+    }
+    let handle: u64 = 0
+    provide { std.mem.Arena } {
+        let c_name = std.ffi.CStr.from_str(name) catch {
+            std.Malformed { .. } => fail CudaError { call: "cuModuleGetFunction", code: -1, detail: "NUL byte in kernel name" }
+        }
+        check(DriverLib.cu_module_get_fn(ctx.api.cu_module_get_fn, mut handle, module.handle, c_name), "cuModuleGetFunction")?
+    }
+    let params: Vec<ParamSlot> = []
+    let bytes: u64 = 0
+    for i in 0..count {
+        let offset: u64 = 0
+        let size: u64 = 0
+        check(DriverLib.cu_func_param_info(ctx.api.cu_func_param_info, handle, i, mut offset, mut size), "cuFuncGetParamInfo")?
+        if size != 4 && size != 8 {
+            fail CudaError { call: "cuFuncGetParamInfo", code: -1, detail: "expected 4 or 8 byte kernel parameter" }
+        }
+        params.push(ParamSlot { offset, size })
+        if offset + size > bytes { bytes = offset + size }
+    }
+    Kernel { handle, params, bytes }
+}
+
+priv fn validate_args(kernel: Kernel, args: [Arg]) fails { CudaError } {
+    if args.len() != kernel.params.len() {
+        fail CudaError { call: "launch", code: -1, detail: "expected ${kernel.params.len()} arguments, got ${args.len()}" }
+    }
+    for i in 0..args.len() {
+        if arg_width(args[i]) != kernel.params[i].size {
+            fail CudaError { call: "launch", code: -1, detail: "argument $i width mismatch" }
+        }
+    }
+}
+
+/// Submit a checked parameter buffer using exact offsets reported by the driver.
+pub fn Context.launch(ctx: Context, kernel: Kernel, shape: Launch, args: [Arg]) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    validate(shape)?
+    validate_args(kernel, args)?
+    let base = DriverLib.alloc_zero(1, 8 + kernel.bytes)
+    if base == 0 {
+        fail CudaError { call: "calloc", code: -1, detail: "failed to allocate parameter buffer" }
+    }
+    defer DriverLib.free_host(base)
+    let _ = DriverLib.copy_u64(base, [kernel.bytes], 8)
+    for i in 0..args.len() {
+        let p = kernel.params[i]
+        let _ = DriverLib.copy_u64(base + 8 + p.offset, [arg_bits(args[i])], p.size)
+    }
+    // CU_LAUNCH_PARAM_BUFFER_POINTER (1), BUFFER_SIZE (2), END (0) from cuda.h.
+    let config: Vec<u64> = [1, base + 8, 2, base, 0]
+    check(DriverLib.cu_launch(ctx.api.cu_launch, kernel.handle, shape.grid, shape.grid_y, shape.grid_z,
+        shape.block, shape.block_y, shape.block_z, shape.shared_bytes, shape.stream, 0, config), "cuLaunchKernel")?
+}

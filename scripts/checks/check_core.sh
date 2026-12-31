@@ -8,11 +8,12 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 git init -q "$scratch"
 cd "$scratch"
-mkdir core pjrt pure plugins
+mkdir core ptx pjrt pure plugins
 cp "$root"/core/*.blood core/
-cp "$root"/pjrt/*.blood pjrt/
+cp "$root"/ptx/*.blood ptx/
+cp "$root"/pjrt/*.blood "$root"/pjrt/*.c pjrt/
 cat > workspace.blood <<'EOF'
-Workspace { members: [".", "pure", "core", "pjrt"] }
+Workspace { members: [".", "pure", "core", "ptx", "pjrt"] }
 EOF
 cat > pure/package.blood <<'EOF'
 Package {

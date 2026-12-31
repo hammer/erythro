@@ -1,0 +1,102 @@
+namespace cuda
+
+/// Linear owner of a device memory allocation. Synchronize outstanding work
+/// before calling `free(move buf)`.
+pub linear struct Buffer {
+    priv address: u64
+    priv bytes: u64
+    priv free_fp: u64
+}
+
+pub fn Buffer.address(buf: Buffer) -> u64 { buf.address }
+pub fn Buffer.bytes(buf: Buffer) -> u64 { buf.bytes }
+
+pub fn Context.alloc(ctx: Context, bytes: u64) -> Buffer needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if bytes == 0 {
+        fail CudaError { call: "cuMemAlloc_v2", code: -1, detail: "empty allocation" }
+    }
+    let address: u64 = 0
+    check(DriverLib.cu_mem_alloc(ctx.api.cu_mem_alloc, mut address, bytes), "cuMemAlloc_v2")?
+    Buffer { address, bytes, free_fp: ctx.api.cu_mem_free }
+}
+
+pub fn free(move buf: Buffer) -> i32 needs { DriverLib, std.Unsafe } {
+    let Buffer { address, free_fp, .. } = move buf
+    DriverLib.cu_mem_free(free_fp, address)
+}
+
+pub fn Context.zero(ctx: Context, buf: Buffer) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    check(DriverLib.cu_memset_d8(ctx.api.cu_memset_d8, buf.address, 0, buf.bytes), "cuMemsetD8_v2")?
+}
+
+pub fn Context.upload_f32(ctx: Context, buf: Buffer, data: [f32]) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 4 {
+        fail CudaError { call: "upload_f32", code: -1, detail: "upload exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_htod_f32(ctx.api.cu_htod, buf.address, data, data.len() * 4), "cuMemcpyHtoD_v2")?
+    }
+}
+
+pub fn Context.download_f32(ctx: Context, mut data: [f32], buf: Buffer) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 4 {
+        fail CudaError { call: "download_f32", code: -1, detail: "download exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_dtoh_f32(ctx.api.cu_dtoh, mut data, buf.address, data.len() * 4), "cuMemcpyDtoH_v2")?
+    }
+}
+
+pub fn Context.upload_i32(ctx: Context, buf: Buffer, data: [i32]) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 4 {
+        fail CudaError { call: "upload_i32", code: -1, detail: "upload exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_htod_i32(ctx.api.cu_htod, buf.address, data, data.len() * 4), "cuMemcpyHtoD_v2")?
+    }
+}
+
+pub fn Context.download_i32(ctx: Context, mut data: [i32], buf: Buffer) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 4 {
+        fail CudaError { call: "download_i32", code: -1, detail: "download exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_dtoh_i32(ctx.api.cu_dtoh, mut data, buf.address, data.len() * 4), "cuMemcpyDtoH_v2")?
+    }
+}
+
+pub fn Context.upload_u16(ctx: Context, buf: Buffer, data: [u16]) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 2 {
+        fail CudaError { call: "upload_u16", code: -1, detail: "upload exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_htod_u16(ctx.api.cu_htod, buf.address, data, data.len() * 2), "cuMemcpyHtoD_v2")?
+    }
+}
+
+pub fn Context.download_u16(ctx: Context, mut data: [u16], buf: Buffer) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes / 2 {
+        fail CudaError { call: "download_u16", code: -1, detail: "download exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_dtoh_u16(ctx.api.cu_dtoh, mut data, buf.address, data.len() * 2), "cuMemcpyDtoH_v2")?
+    }
+}
+
+pub fn Context.upload_bytes(ctx: Context, buf: Buffer, data: [u8]) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes {
+        fail CudaError { call: "upload_bytes", code: -1, detail: "upload exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_htod_u8(ctx.api.cu_htod, buf.address, data, data.len()), "cuMemcpyHtoD_v2")?
+    }
+}
+
+pub fn Context.download_bytes(ctx: Context, mut data: [u8], buf: Buffer) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    if data.len() > buf.bytes {
+        fail CudaError { call: "download_bytes", code: -1, detail: "download exceeds buffer size" }
+    }
+    if !data.is_empty() {
+        check(DriverLib.cu_dtoh_u8(ctx.api.cu_dtoh, mut data, buf.address, data.len()), "cuMemcpyDtoH_v2")?
+    }
+}

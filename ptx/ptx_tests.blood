@@ -1,0 +1,95 @@
+namespace ptx
+
+test "target arch names, PTX versions and compute capability mapping" {
+    assert Target.Sm80.arch_name() == "sm_80"
+    assert Target.Sm80.ptx_version() == "8.0"
+    assert Target.Sm89.arch_name() == "sm_89"
+    assert Target.Sm90.arch_name() == "sm_90"
+    assert Target.Sm90a.arch_name() == "sm_90a"
+    assert Target.Sm100a.ptx_version() == "8.6"
+    assert Target.Sm120a.ptx_version() == "8.7"
+    assert Target.Sm121a.ptx_version() == "8.8"
+    assert target_for_cc(8, 0) == .Sm80
+    assert target_for_cc(8, 9) == .Sm89
+    assert target_for_cc(9, 0) == .Sm90
+    assert target_for_cc(10, 0) == .Sm100a
+    assert target_for_cc(12, 0) == .Sm120a
+    assert target_for_cc(12, 1) == .Sm121a
+    assert parse_target("sm_90") is .Ok(.Sm90)
+    assert parse_target("sm_75") is .Err(_)
+}
+
+test "map_f32 passes inputs, output, scalars and count with bounds guard before loads" {
+    let entry = map_f32(Map {
+        name: "axpy"
+        inputs: 2
+        scalars: 1
+        body: "fma.rn.f32 %y, %a0, %x0, %x1;"
+    })?
+    assert entry.contains(".param .u64 input0,\n    .param .u64 input1,\n    .param .u64 output,\n    .param .f32 coeff0,\n    .param .u32 count")
+    assert entry.find("@%done ret;")? < entry.find("ld.global.f32")?
+    assert entry.find("ld.global.f32 %x1")? < entry.find("st.global.f32")?
+}
+
+test "map_bf16 promotes inputs via shift and rounds once on store" {
+    let entry = map_bf16(Map {
+        name: "scale_bf16"
+        inputs: 1
+        scalars: 1
+        body: "mul.rn.f32 %y, %a0, %x0;"
+    })?
+    assert entry.contains("shl.b64 %off, %idx, 1;")
+    assert entry.contains("ld.global.b16 %bf, [%ptr];")
+    assert entry.contains("shl.b32 %bits, %bits, 16;")
+    assert entry.contains("cvt.rn.bf16.f32 %bf, %y;")
+    assert entry.contains("st.global.b16 [%ptr], %bf;")
+    assert !entry.contains("cvt.f32.bf16")
+}
+
+test "invalid symbols and arities are rejected before emission" {
+    for name in ["", "_", "9kernel", "x.y", "x()", "a\nb"] {
+        let ok = try { let _ = row_sum_f32(name)?; true } catch { Invalid { .. } => false }
+        assert !ok
+    }
+    for n in [0u64, 9, 200] {
+        let ok = try { let _ = map_f32(Map { name: "k", inputs: n, body: "ret;" })?; true } catch { Invalid { .. } => false }
+        assert !ok
+    }
+    let empty_body = try { let _ = map_bf16(Map { name: "k", body: "" })?; true } catch { Invalid { .. } => false }
+    assert !empty_body
+}
+
+test "row_sum reduces all 32 lanes with five butterfly exchanges" {
+    let s = row_sum_f32("reduce_1")?
+    assert s.contains(".reqntid 32, 1, 1")
+    for step in [16u64, 8, 4, 2, 1] {
+        assert s.contains("shfl.sync.bfly.b32 %v, %sum, $step, 31, 0xffffffff;")
+    }
+    assert !s.contains("ftz")
+}
+
+test "load4 and warp_max emit expected PTX syntax" {
+    let s = header(.Sm90)
+    load4(mut s, "ld.global.ca.v4.u32", "v", 4, "%addr", 16)
+    warp_max(mut s, "%m", "%tmp")
+    assert s.contains(".version 8.0\n.target sm_90\n.address_size 64")
+    assert s.contains("{%v4, %v5, %v6, %v7}, [%addr+16]")
+    assert s.contains("max.f32 %m, %m, %tmp;")
+}
+
+test "gate and embedding PTX modules declare all expected entry points" {
+    let gate = gate_module(.Sm90)?
+    for entry in ["hemax_gate", "hemax_gate_vjp", "hemax_norm2", "hemax_norm2_vjp"] {
+        assert gate.contains(".visible .entry $entry(")
+    }
+    let emb = embedding_module(.Sm89)?
+    assert emb.contains(".target sm_89")
+    assert emb.contains(".visible .entry hemax_embedding_vjp(")
+    assert emb.contains(".visible .entry hemax_embedding_bf16_vjp(")
+    assert emb.contains("cvt.rn.bf16.f32 %bf, %sum;")
+    let demo = demo_module(.Sm121a)?
+    assert demo.contains(".version 8.8\n.target sm_121a")
+    for entry in ["saxpy", "square", "row_sum", "scale_bf16"] {
+        assert demo.contains(".visible .entry $entry(")
+    }
+}

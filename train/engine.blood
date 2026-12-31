@@ -62,7 +62,7 @@ priv fn linked_update(r: Recipe) -> (hemax.LinkedProgram, Vec<str>) needs { std.
     (hemax.link_files(move a, r.training.kernels)?, move sites)
 }
 
-pub fn prepare(p: hemax.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
+pub fn prepare(p: hemax.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Unsafe, std.mem.Arena, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, std.Malformed, std.sys.IoError } {
     check_recipe(r)?
     let (graph, update_sites) = provide { hemax.Trace.Local } { update_graph(r) }
     let link_start = std.sys.Clock.now()
@@ -238,7 +238,7 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
 }
 
 /// Train one recipe across paired seeds, reusing both executables and streaming batches.
-pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
+pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_recipe(r)?
     if !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
         std.sys.Stdio.eprintln("export_hf requires a fresh directory")

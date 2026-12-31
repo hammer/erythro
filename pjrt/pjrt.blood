@@ -17,6 +17,7 @@ priv struct Pool {
     pending: Map<u64, PendingStep> = Map.new()
     next: u64 = 1
     handlers: Map<str, str> = Map.new()
+    external_ffi: bool = false
     linked_files: Map<str, u64> = Map.new()
 }
 
@@ -174,7 +175,10 @@ pub fn Pjrt.register_ffi(p: Pjrt, library: str, name: str, target: str) needs { 
         handler, platform_name: std.ffi.CStr.from_str(backend)?.as_ptr(), platform_name_size: backend.len()
     }
     check_api_error(p.api, PjrtLib.api_ffi_register_handler(p.api.api_ffi_register_handler, mut a))?
-    p.pool.with { mut state => state.handlers.insert(target.clone(), key.clone()) }
+    p.pool.with { mut state =>
+        state.handlers.insert(target.clone(), key.clone())
+        state.external_ffi = true
+    }
 }
 
 pub fn Pjrt.peak_bytes(p: Pjrt, count: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {

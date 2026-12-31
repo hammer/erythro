@@ -168,6 +168,91 @@ ptxas warning : Registers are spilled to local memory in function '_Z11device_fu
             self.assertEqual(sh_bad.returncode, 1)
             self.assertIn("SPILL GATE FAILED", sh_bad.stderr)
 
+    def test_ptx_mode_and_shell_wrapper(self):
+        with TemporaryDirectory() as root:
+            work = Path(root)
+            ptx_file = work / "sample.ptx"
+            ptx_file.write_text(".version 8.0\n.target sm_90\n.address_size 64\n")
+            fake_hemax = work / "fake_hemax.sh"
+            fake_hemax.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "echo '.version 8.0'\n"
+                "echo '.target sm_90'\n"
+                "echo '.address_size 64'\n"
+            )
+            fake_hemax.chmod(fake_hemax.stat().st_mode | stat.S_IXUSR)
+            fake_ptxas = work / "fake_ptxas.sh"
+            fake_ptxas.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "cat <<'EOF' >&2\n"
+                + CLEAN_PTXAS
+                + "EOF\n"
+            )
+            fake_ptxas.chmod(fake_ptxas.stat().st_mode | stat.S_IXUSR)
+
+            cmd = spills.build_ptxas_command(ptx_file, work / "out.cubin", "sm_90", "ptxas")
+            self.assertEqual(cmd[0:3], ["ptxas", "-v", "-arch=sm_90"])
+
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/checks/check_cuda_spills.py"),
+                    "--check-spills",
+                    "--ptx-file",
+                    str(ptx_file),
+                    "--ptxas",
+                    str(fake_ptxas),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertTrue(json.loads(ok.stdout)["ok"])
+
+            env = dict(os.environ, PTXAS=str(fake_ptxas))
+            sh_ok = subprocess.run(
+                [
+                    str(ROOT / "scripts/checks/check_kernels.sh"),
+                    "--check-spills",
+                    "--ptx",
+                    "all",
+                    "--arch",
+                    "sm_90",
+                    "--hemax",
+                    str(fake_hemax),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sh_ok.returncode, 0, sh_ok.stderr)
+
+            fake_ptxas.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "cat <<'EOF' >&2\n"
+                + SPILLING_PTXAS
+                + "EOF\n"
+            )
+            sh_bad = subprocess.run(
+                [
+                    str(ROOT / "scripts/checks/check_kernels.sh"),
+                    "--check-spills",
+                    "--ptx",
+                    "gate",
+                    "--hemax",
+                    str(fake_hemax),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sh_bad.returncode, 1)
+            self.assertIn("SPILL GATE FAILED", sh_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

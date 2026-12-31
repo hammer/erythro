@@ -9,6 +9,33 @@ if [[ ${1:-} == "--check-spills" ]]; then
     if [[ ${1:-} == "--parse-log" ]]; then
         exec python3 "$root/scripts/checks/check_cuda_spills.py" --check-spills "$@"
     fi
+    if [[ ${1:-} == "--ptx" ]]; then
+        shift
+        args=(--check-spills)
+        saw_suite=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --arch|--ptxas|--hemax|--ptx-file)
+                    args+=("$1" "${2:?missing value for $1}")
+                    if [[ $1 == "--ptx-file" ]]; then saw_suite=1; fi
+                    shift 2
+                    ;;
+                --json)
+                    args+=("$1")
+                    shift
+                    ;;
+                *)
+                    args+=(--ptx-suite "$1")
+                    saw_suite=1
+                    shift
+                    ;;
+            esac
+        done
+        if (( ! saw_suite )); then
+            args+=(--ptx-suite all)
+        fi
+        exec python3 "$root/scripts/checks/check_cuda_spills.py" "${args[@]}"
+    fi
     include=${1:?usage: check_kernels.sh --check-spills XLA_INCLUDE_DIR [experts|embedding|ffi-gate|all] [--arch sm_90]}
     shift
     args=(--check-spills --include "$include")
@@ -110,6 +137,15 @@ native "$runner" compare "$plugin" "$(pair "$builtin" "$linked")" > control
 grep -q '"ties":0' control
 sed 's/dense<0.0>/dense<0x7FC00000>/' "$root/examples/kernels/zero.mlir" > gradient.mlir
 reject 'kernel @embedding_vjp' "$runner" train "$plugin" "$(train '"check_finite":true')"
+
+# Verify Blood-PTX binding guardrails on CPU: built-ins skip --allow-ffi and
+# reject cleanly on CPU; custom file/source bindings require --allow-ffi.
+ptx_builtin='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ptx":{"builtin":"embedding_vjp"}}]}'
+reject 'requires cuda' "$runner" compare "$plugin" "$(pair "$builtin" "$ptx_builtin")"
+printf '.version 8.0\n.target sm_80\n.address_size 64\n.visible .entry noop() { ret; }\n' > "$work/custom.ptx"
+ptx_custom='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ptx":{"file":"'"$work/custom.ptx"'","entry":"noop","block":32,"grid":{"kind":"fixed","divisor":1},"params":[{"kind":"ret_ptr","index":0}]}}]}'
+reject --allow-ffi "$runner" compare "$plugin" "$(pair "$builtin" "$ptx_custom")"
+reject 'requires cuda' "$runner" compare "$plugin" "$(pair "$builtin" "$ptx_custom")" --allow-ffi
 
 failed=0
 if ! wait "$bf16_pid"; then cat "$work/bfloat.err" >&2; failed=1; fi

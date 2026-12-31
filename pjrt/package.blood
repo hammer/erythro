@@ -1,11 +1,17 @@
 Package {
     name: "hemax_pjrt"
     version: "0.1.0"
-    deps: [Dep { name: "hemax_core" }]
+    deps: [Dep { name: "hemax_core" }, Dep { name: "hemax_ptx" }]
     ffi: Ffi {
         symbols: ["dlopen", "dlsym", "dlerror", "dlclose", "@indirect", "calloc", "free",
             "aligned_alloc", "memcpy", "getenv", "realpath", "lstat", "geteuid", "mkdir",
-            "open", "close", "flock", "read", "write", "rename", "unlink", "__errno_location"]
-        linux: Link { libs: ["dl"] }
+            "open", "close", "flock", "read", "write", "rename", "unlink", "__errno_location",
+            "hemax_ptx_*"]
+        linux: Link {
+            c_sources: ["ptx_ffi.c"]
+            c_flags: ["-std=c11", "-O2", "-pthread"]
+            libs: ["dl", "pthread"]
+            ld_flags: ["-pthread"]
+        }
     }
 }

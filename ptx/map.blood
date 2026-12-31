@@ -1,0 +1,130 @@
+namespace ptx
+
+/// One thread computes one output element. The body receives `%x0..%x7`
+/// for input values (promoted to f32) and `%a0..%a7` for scalar f32
+/// coefficients, and writes `%y`. `%t0..%t7` are scratch f32 registers.
+pub struct Map {
+    pub name: str
+    pub inputs: u64 = 1
+    pub scalars: u64 = 0
+    pub body: str
+}
+
+/// Generate a 1D elementwise f32 kernel.
+/// Parameters in order: input pointers (`u64`), output pointer (`u64`),
+/// scalar coefficients (`f32`), and element count (`u32`). In-place safe.
+pub fn map_f32(spec: Map) -> str fails { Invalid } {
+    validate_symbol(spec.name)?
+    if spec.inputs == 0 || spec.inputs > 8 || spec.scalars > 8 {
+        fail Invalid { reason: "expected 1..8 inputs and 0..8 scalars" }
+    }
+    if spec.body.is_empty() {
+        fail Invalid { reason: "missing map body" }
+    }
+    let s = ".visible .entry ${spec.name}(\n"
+    for i in 0..spec.inputs {
+        s.push("    .param .u64 input$i,\n")
+    }
+    s.push("    .param .u64 output,\n")
+    for i in 0..spec.scalars {
+        s.push("    .param .f32 coeff$i,\n")
+    }
+    s.push("""
+    .param .u32 count
+) {
+    .reg .pred %done;
+    .reg .b32 %block, %width, %tid0, %n;
+    .reg .b64 %idx, %off, %ptr, %tmp;
+    .reg .f32 %x<8>, %a<8>, %y, %t<8>;
+    ld.param.u32 %n, [count];
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %tid0, %tid.x;
+    mul.wide.u32 %idx, %block, %width;
+    cvt.u64.u32 %tmp, %tid0;
+    add.u64 %idx, %idx, %tmp;
+    cvt.u64.u32 %tmp, %n;
+    setp.ge.u64 %done, %idx, %tmp;
+    @%done ret;
+    shl.b64 %off, %idx, 2;
+""")
+    s.push("\n")
+    for i in 0..spec.inputs {
+        s.push("    ld.param.u64 %ptr, [input$i];\n")
+        s.push("    add.u64 %ptr, %ptr, %off;\n")
+        s.push("    ld.global.f32 %x$i, [%ptr];\n")
+    }
+    for i in 0..spec.scalars {
+        s.push("    ld.param.f32 %a$i, [coeff$i];\n")
+    }
+    s.push("    ${spec.body}\n")
+    s.push("""
+    ld.param.u64 %ptr, [output];
+    add.u64 %ptr, %ptr, %off;
+    st.global.f32 [%ptr], %y;
+    ret;
+}
+""")
+    s
+}
+
+/// Generate a 1D elementwise BF16 kernel that promotes inputs to FP32 for
+/// `%x0..%x7` / `%y` computation and rounds `%y` once to BF16 on store.
+/// Parameters: input pointers (`u64`), output pointer (`u64`), scalars (`f32`), count (`u32`).
+pub fn map_bf16(spec: Map) -> str fails { Invalid } {
+    validate_symbol(spec.name)?
+    if spec.inputs == 0 || spec.inputs > 8 || spec.scalars > 8 {
+        fail Invalid { reason: "expected 1..8 inputs and 0..8 scalars" }
+    }
+    if spec.body.is_empty() {
+        fail Invalid { reason: "missing map body" }
+    }
+    let s = ".visible .entry ${spec.name}(\n"
+    for i in 0..spec.inputs {
+        s.push("    .param .u64 input$i,\n")
+    }
+    s.push("    .param .u64 output,\n")
+    for i in 0..spec.scalars {
+        s.push("    .param .f32 coeff$i,\n")
+    }
+    s.push("""
+    .param .u32 count
+) {
+    .reg .pred %done;
+    .reg .b16 %bf;
+    .reg .b32 %block, %width, %tid0, %n, %bits;
+    .reg .b64 %idx, %off, %ptr, %tmp;
+    .reg .f32 %x<8>, %a<8>, %y, %t<8>;
+    ld.param.u32 %n, [count];
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %tid0, %tid.x;
+    mul.wide.u32 %idx, %block, %width;
+    cvt.u64.u32 %tmp, %tid0;
+    add.u64 %idx, %idx, %tmp;
+    cvt.u64.u32 %tmp, %n;
+    setp.ge.u64 %done, %idx, %tmp;
+    @%done ret;
+    shl.b64 %off, %idx, 1;
+""")
+    s.push("\n")
+    for i in 0..spec.inputs {
+        s.push("    ld.param.u64 %ptr, [input$i];\n")
+        s.push("    add.u64 %ptr, %ptr, %off;\n")
+        s.push("    ld.global.b16 %bf, [%ptr];\n")
+        bf16_to_f32(mut s, "%x$i", "%bits", "%bf")
+    }
+    for i in 0..spec.scalars {
+        s.push("    ld.param.f32 %a$i, [coeff$i];\n")
+    }
+    s.push("    ${spec.body}\n")
+    f32_to_bf16(mut s, "%bf", "%y")
+    s.push("""
+    ld.param.u64 %ptr, [output];
+    add.u64 %ptr, %ptr, %off;
+    st.global.b16 [%ptr], %bf;
+    ret;
+}
+""")
+    s
+}

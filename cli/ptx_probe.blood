@@ -1,0 +1,272 @@
+namespace hemax
+
+priv fn emit_ptx_main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage } {
+    let arch = std.sys.Env.arg(2) ?? "sm_80"
+    let kind = std.sys.Env.arg(3) ?? "demo"
+    if std.sys.Env.arg(4) is .Some(_) {
+        std.sys.Stdio.eprintln("usage: hemax emit ptx [sm_80|sm_89|sm_90|sm_90a|sm_100a|sm_120a|sm_121a] [demo|gate|embedding|embedding-bf16|all]")
+        fail Usage.InvalidTraining
+    }
+    let target = match ptx.parse_target(arch) {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.reason)
+            fail Usage.InvalidTraining
+        }
+    }
+    let text: Result<str, ptx.Invalid> = match kind {
+        "demo" => try ptx.demo_module(target)
+        "gate" => try ptx.gate_module(target)
+        "embedding" => try ptx.embedding_module(target)
+        "embedding-bf16" => {
+            match try ptx.embedding_vjp_bf16("hemax_embedding_bf16_vjp") {
+                .Ok(entry) => Result.Ok(ptx.program(target, [entry]))
+                .Err(e) => Result.Err(e)
+            }
+        }
+        "all" => {
+            let entries: Vec<str> = []
+            for item in [
+                try ptx.map_f32(ptx.Map { name: "saxpy", inputs: 2, scalars: 1, body: "fma.rn.f32 %y, %a0, %x0, %x1;" }),
+                try ptx.map_f32(ptx.Map { name: "square", body: "mul.rn.f32 %y, %x0, %x0;" }),
+                try ptx.row_sum_f32("row_sum"),
+                try ptx.map_bf16(ptx.Map { name: "scale_bf16", inputs: 1, scalars: 1, body: "mul.rn.f32 %y, %a0, %x0;" }),
+                try ptx.gate_f32("hemax_gate"),
+                try ptx.gate_vjp_f32("hemax_gate_vjp"),
+                try ptx.norm2_f32("hemax_norm2"),
+                try ptx.norm2_vjp_f32("hemax_norm2_vjp"),
+                try ptx.embedding_vjp_f32("hemax_embedding_vjp"),
+                try ptx.embedding_vjp_bf16("hemax_embedding_bf16_vjp"),
+            ] {
+                match item {
+                    .Ok(entry) => entries.push(entry.clone())
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(e.reason)
+                        fail Usage.InvalidTraining
+                    }
+                }
+            }
+            Result.Ok(ptx.program(target, entries))
+        }
+        _ => {
+            std.sys.Stdio.eprintln("unknown PTX suite '$kind' (expected demo, gate, embedding, embedding-bf16, or all)")
+            fail Usage.InvalidTraining
+        }
+    }
+    match text {
+        .Ok(src) => std.sys.Stdio.write_out(src)?
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.reason)
+            fail Usage.InvalidTraining
+        }
+    }
+}
+
+priv fn log_cuda(e: cuda.CudaError) needs { std.sys.Stdio } {
+    if e.detail.is_empty() {
+        std.sys.Stdio.eprintln("CUDA ${e.call} failed (${e.code})")
+    } else {
+        std.sys.Stdio.eprintln("CUDA ${e.call} failed (${e.code}): ${e.detail}")
+    }
+}
+
+priv fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits()
+    let lsb = (bits >> 16) & 1u32
+    let rounded = bits + 0x7fffu32 + lsb
+    (rounded >> 16).to_u16()
+}
+
+/// Standalone CUDA Driver API verification: JIT-compiles Blood-emitted PTX
+/// for the live GPU's compute capability and verifies `saxpy`, in-place
+/// `square`, partial-warp `row_sum` with 4 tail guards, and `scale_bf16`.
+priv fn probe_ptx_cuda() needs { cuda.DriverLib, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.sys.IoError } {
+    let ctx = cuda.open(0) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    defer { let _ = cuda.close(move ctx) }
+    let target = ctx.target()
+    let source = match try ptx.demo_module(target) {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.reason)
+            fail PjrtError.InvalidTrial
+        }
+    }
+    let module = ctx.load_ptx(source) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    defer { let _ = cuda.unload(move module) }
+    let axpy = ctx.bind(module, "saxpy", 5) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    let square = ctx.bind(module, "square", 3) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    let sum = ctx.bind(module, "row_sum", 3) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    let scale_bf16 = ctx.bind(module, "scale_bf16", 4) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+
+    // 13 * 79 = 1027 leaves a partial warp per row and 3 live lanes in the final
+    // 256-thread block. Four guard slots follow the valid range.
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..1031 {
+        x.push((i % 7).to_f32() - 3.0)
+        y.push((i % 5).to_f32())
+    }
+    let a = ctx.alloc(x.len() * 4) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    defer { let _ = cuda.free(move a) }
+    let b = ctx.alloc(y.len() * 4) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    defer { let _ = cuda.free(move b) }
+    ctx.upload_f32(a, x) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    ctx.upload_f32(b, y) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+
+    let shape = cuda.cover(1027, 256) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    ctx.launch(axpy, shape, [
+        .U64(a.address()), .U64(b.address()), .U64(b.address()), .F32(-2.0), .U32(1027)
+    ]) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    ctx.launch(square, shape, [.U64(b.address()), .U64(b.address()), .U32(1027)]) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    ctx.launch(sum, cuda.Launch { grid: 13, block: 32 }, [
+        .U64(b.address()), .U64(a.address()), .U32(79)
+    ]) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+
+    // Exercise BF16 map kernel (shift promotion + single round-to-nearest-even store).
+    let bf_in: Vec<u16> = [f32_to_bf16_bits((i % 11).to_f32() - 5.0) for i in 0..67]
+    let bf_buf = ctx.alloc(bf_in.len() * 2) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    defer { let _ = cuda.free(move bf_buf) }
+    ctx.upload_u16(bf_buf, bf_in) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    let bf_shape = cuda.cover(67, 32) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    ctx.launch(scale_bf16, bf_shape, [
+        .U64(bf_buf.address()), .U64(bf_buf.address()), .F32(1.5), .U32(67)
+    ]) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+
+    ctx.sync() catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+
+    let got = y.clone()
+    ctx.download_f32(mut got, b) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    let sums = Vec.filled<f32>(13, 0.0)
+    ctx.download_f32(mut sums, a) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    for row in 0..13 {
+        let expected: f32 = 0.0
+        for j in 0..79 {
+            let i = row * 79 + j
+            let v = y[i] - 2.0 * x[i]
+            assert got[i] == v * v
+            expected += v * v
+        }
+        assert sums[row] == expected
+    }
+    for i in 1027..1031 { assert got[i] == y[i] }
+
+    let bf_out = Vec.filled<u16>(67, 0)
+    ctx.download_u16(mut bf_out, bf_buf) catch { err => { log_cuda(err); fail PjrtError.Runtime } }
+    for i in 0..67 {
+        let expected = f32_to_bf16_bits(((i % 11).to_f32() - 5.0) * 1.5)
+        assert bf_out[i] == expected
+    }
+    std.sys.Stdio.write_out(
+        "{\"ptx_cuda\":true,\"target\":\"${target.arch_name()}\",\"cc\":\"${ctx.cc_major}.${ctx.cc_minor}\",\"driver\":${ctx.driver_version},\"values\":1027,\"rows\":13,\"tail_guards\":4,\"bf16_values\":67}\n"
+    )?
+}
+
+priv fn register_builtin_ptx(p: Pjrt, target: str, builtin: str) needs { PjrtLib, PtxFfiLib, std.sys.Stdio, std.Unsafe, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    let spec = match builtin_ptx_spec(builtin, .Sm80) {
+        .Ok(s) => move s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail PjrtError.InvalidTrial
+        }
+    }
+    p.register_ptx(target, spec)?
+}
+
+/// End-to-end XLA/PJRT CUDA verification using 100% Blood-generated PTX kernels
+/// (zero nvcc, zero C++, zero external .so libraries):
+/// 1. `ffi_probe` with and without remat (16 iters, zero leaked buffers, flat GPU peak).
+/// 2. Linked column-major aliased gate + two-output pullback via `link_files` PTX bindings.
+/// 3. 4-step FP32 and BF16 training parity against built-in Hemax embedding pullback.
+priv fn probe_native_ptx_cuda(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, PtxFfiLib, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { PjrtError, DataError, std.Malformed, std.sys.IoError } {
+    register_builtin_ptx(p, "hemax_gate", "gate")?
+    register_builtin_ptx(p, "hemax_gate_vjp", "gate_vjp")?
+    register_builtin_ptx(p, "hemax_norm2", "norm2")?
+    register_builtin_ptx(p, "hemax_norm2_vjp", "norm2_vjp")?
+
+    for remat in [false, true] {
+        let program = provide { Trace.Local } { p.prepare(ffi_probe(remat).lower())? }
+        let peak_limit: Option<u64> = .None
+        for step in 0..FFI_LEAK_ITERATIONS {
+            let feed: Map<str, u64> = Map.new()
+            feed.insert("x", p.put_f32([7, 5], Vec.filled<f32>(35, 1.0))?)
+            feed.insert("weight", p.put_f32([5], Vec.filled<f32>(5, 1.0))?)
+            feed.insert("mask", p.put_i32([7], Vec.filled<i32>(7, 2))?)
+            feed.insert("cot", p.put_f32([], [1.0])?)
+            let result = p.execute(program, feed)?
+            assert p.read_f32(get_buffer(result, "loss")?, [])? == [57.4560546875]
+            assert p.read_f32(get_buffer(result, "output")?, [7, 5])? == Vec.filled<f32>(35, 1.28125)
+            assert p.read_f32(get_buffer(result, "dx")?, [7, 5])? == Vec.filled<f32>(35, 5.4453125)
+            assert p.read_f32(get_buffer(result, "dweight")?, [5])? == Vec.filled<f32>(5, 10.08984375)
+            p.keep(Map.new())?
+            assert p.live_buffers() == 0
+            peak_limit = check_flat_peak(p, "cuda", peak_limit, step)?
+        }
+    }
+
+    // Linked column-major aliased gate + two-output pullback via PtxBinding.
+    let caller = provide { Trace.Local } {
+        let x = input("x", [3, 2], .F32)
+        let w = input("weight", [2], .F32)
+        let mask = input("mask", [3], .I32)
+        let op = LinkedCall { target: "gate", backward: "gate_vjp" }
+        let y = op.apply([x, w, mask], x.shape(), .F32)
+        let g = grad(y.total(), [x, w])
+        freeze([y.named("output"), g[0].named("dx"), g[1].named("dweight")]).lower()
+    }
+    let attrs: Vec<FfiAttribute> = [.Float { key: "scale", value: 0.75 }, .Integer { key: "enabled", value: 2 }]
+    let forward = FfiOptions {
+        layouts: [[0, 1], [0], [0], [0, 1]]
+        attributes: attrs.clone()
+        alias: .Some(0)
+    }
+    let backward = FfiOptions {
+        layouts: [[0, 1], [0], [0], [0, 1], [0, 1], [0]]
+        attributes: attrs
+    }
+    let linked = link_files(move caller, [
+        KernelBinding { symbol: "gate", ptx: .Some(PtxBinding { builtin: "gate", options: .Some(forward) }) },
+        KernelBinding { symbol: "gate_vjp", ptx: .Some(PtxBinding { builtin: "gate_vjp", options: .Some(backward) }) },
+    ])?
+    let gate_prog = p.prepare_linked(linked)?
+    let peak_limit: Option<u64> = .None
+    for step in 0..FFI_LEAK_ITERATIONS {
+        let feed: Map<str, u64> = Map.new()
+        feed.insert("x", p.put_f32([3, 2], [1.0, 2.0, 3.0, 4.0, -2.0, 1.0])?)
+        feed.insert("weight", p.put_f32([2], [1.0, 0.5])?)
+        feed.insert("mask", p.put_i32([3], [2, 0, 2])?)
+        let out = p.execute(gate_prog, feed)?
+        assert p.read_f32(get_buffer(out, "output")?, [3, 2])? == [0.75, 1.5, 0.0, 0.0, 0.0, 0.375]
+        assert p.read_f32(get_buffer(out, "dx")?, [3, 2])? == [1.5, 1.5, 0.0, 0.0, 0.0, 0.75]
+        assert p.read_f32(get_buffer(out, "dweight")?, [2])? == [0.75, 3.75]
+        p.keep(Map.new())?
+        assert p.live_buffers() == 0
+        peak_limit = check_flat_peak(p, "cuda", peak_limit, step)?
+    }
+
+    // Paired FP32 and BF16 training parity: built-in Hemax vs Blood-PTX embedding_vjp.
+    let trial = NativeTrial { steps: 4, seeds: [31], data_seed: 7 }
+    for compute_fp32 in [true, false] {
+        let base_cfg = Training {
+            compute: if compute_fp32 { "fp32" } else { "bf16" }
+            donate: true
+        }
+        let builtin_name = if compute_fp32 { "embedding_vjp" } else { "embedding_bf16_vjp" }
+        let ptx_cfg = Training {
+            compute: if compute_fp32 { "fp32" } else { "bf16" }
+            donate: true
+            linked_embedding: true
+            kernels: [KernelBinding { symbol: "embedding_vjp", ptx: .Some(PtxBinding { builtin: builtin_name }) }]
+        }
+        let ref_rep = native_sweep(p, base_cfg, trial)?
+        let ptx_rep = native_sweep(p, ptx_cfg, trial)?
+        assert ref_rep.trials[0].initial_loss == ptx_rep.trials[0].initial_loss
+        let diff = (ref_rep.trials[0].loss - ptx_rep.trials[0].loss).abs()
+        let tol = if compute_fp32 { 1.0e-5f32 } else { 1.0e-4f32 }
+        assert diff <= tol
+        assert p.live_buffers() == 0
+    }
+
+    std.sys.Stdio.write_out(
+        "{\"native_ptx_cuda\":true,\"remat\":true,\"linked_gate\":true,\"embedding_fp32_parity\":true,\"embedding_bf16_parity\":true,\"iterations\":16,\"live_buffers\":0}\n"
+    )?
+}

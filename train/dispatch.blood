@@ -40,7 +40,7 @@ pub fn run_balance_probe(dir: str, path: str, gpu: bool) needs { std.Unsafe, hem
     }
 }
 
-pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
+pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
     if command == "tokenize" {
         let output = run_tokenize(std.os.args())?
         std.sys.Stdio.write_out(output)?

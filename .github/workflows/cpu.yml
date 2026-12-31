@@ -22,7 +22,7 @@ jobs:
       - name: Train from an isolated source tree
         run: |
           mkdir "$RUNNER_TEMP/native"
-          git archive HEAD -- '*.blood' '*.sh' '*.json' 'examples/kernels/*.mlir' scripts/pjrt/cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
+          git archive HEAD -- '*.blood' '*.c' '*.sh' '*.json' 'examples/kernels/*.mlir' scripts/pjrt/cuda13.lock | tar -x -C "$RUNNER_TEMP/native"
           cd "$RUNNER_TEMP/native"
           git init -q
           ./scripts/checks/check_native.sh "$RUNNER_TEMP/pjrt"

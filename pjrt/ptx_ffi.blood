@@ -1,0 +1,423 @@
+namespace hemax
+
+// XLA FFI DataType enum values (xla/ffi/api/c_api.h).
+pub const XLA_FFI_DTYPE_ANY: i32 = -1
+pub const XLA_FFI_DTYPE_S32: i32 = 4
+pub const XLA_FFI_DTYPE_S64: i32 = 5
+pub const XLA_FFI_DTYPE_F32: i32 = 11
+pub const XLA_FFI_DTYPE_BF16: i32 = 16
+
+// Grid sizing modes for ptx_ffi.c.
+pub const PTX_GRID_FIXED: i32 = 0
+pub const PTX_GRID_COVER_ARG_ELEMS: i32 = 1
+pub const PTX_GRID_COVER_RET_ELEMS: i32 = 2
+pub const PTX_GRID_COVER_ARG_DIM: i32 = 3
+pub const PTX_GRID_COVER_RET_DIM: i32 = 4
+pub const PTX_GRID_ARG_DIM: i32 = 5
+pub const PTX_GRID_RET_DIM: i32 = 6
+
+// Parameter marshaling modes for ptx_ffi.c.
+pub const PTX_PARAM_ARG_PTR: i32 = 1
+pub const PTX_PARAM_RET_PTR: i32 = 2
+pub const PTX_PARAM_ARG_DIM_I64: i32 = 3
+pub const PTX_PARAM_ARG_DIM_U32: i32 = 4
+pub const PTX_PARAM_ARG_ELEMS_I64: i32 = 5
+pub const PTX_PARAM_ARG_ELEMS_U32: i32 = 6
+pub const PTX_PARAM_RET_DIM_I64: i32 = 7
+pub const PTX_PARAM_RET_DIM_U32: i32 = 8
+pub const PTX_PARAM_RET_ELEMS_I64: i32 = 9
+pub const PTX_PARAM_RET_ELEMS_U32: i32 = 10
+pub const PTX_PARAM_ATTR_F32: i32 = 11
+pub const PTX_PARAM_ATTR_I64: i32 = 12
+pub const PTX_PARAM_CONST_U64: i32 = 13
+pub const PTX_PARAM_CONST_U32: i32 = 14
+pub const PTX_PARAM_CONST_F32: i32 = 15
+
+pub extern service PtxFfiLib {
+    fn begin(target_name: std.ffi.CStr, entry_name: std.ffi.CStr, ptx_source: std.ffi.CStr,
+             bx: u32, by: u32, bz: u32, shared_bytes: u32,
+             grid_kind: i32, grid_buf: u32, grid_axis: u32, grid_div: u32) -> i32 = "hemax_ptx_begin"
+    fn expect_arg(slot: i32, idx: u32, dtype: i32, rank: i32) -> i32 = "hemax_ptx_expect_arg"
+    fn expect_ret(slot: i32, idx: u32, dtype: i32, rank: i32, alias_arg: i32) -> i32 = "hemax_ptx_expect_ret"
+    fn add_param(slot: i32, kind: i32, index: u32, axis: u32, attr_name: std.ffi.CStr,
+                 u64_val: u64, f32_val: f32) -> i32 = "hemax_ptx_add_param"
+    fn finish(slot: i32) -> u64 = "hemax_ptx_finish"
+    fn selftest() -> i32 = "hemax_ptx_selftest"
+}
+
+@derive(Copy)
+pub struct PtxExpect {
+    pub dtype: i32 = -1
+    pub rank: i32 = -1
+    pub alias_arg: i32 = -1
+}
+
+pub struct PtxParamSpec {
+    pub kind: i32
+    pub index: u32 = 0
+    pub axis: u32 = 0
+    pub attr_name: str = ""
+    pub u64_val: u64 = 0
+    pub f32_val: f32 = 0.0
+}
+
+pub struct PtxLaunchSpec {
+    pub entry: str
+    pub source: str
+    pub block_x: u32 = 256
+    pub block_y: u32 = 1
+    pub block_z: u32 = 1
+    pub shared_bytes: u32 = 0
+    pub grid_kind: i32
+    pub grid_buf: u32 = 0
+    pub grid_axis: u32 = 0
+    pub grid_div: u32 = 1
+    pub args: Vec<PtxExpect> = []
+    pub rets: Vec<PtxExpect> = []
+    pub params: Vec<PtxParamSpec> = []
+}
+
+priv fn parse_grid_kind(name: str) -> Result<i32, str> {
+    match name {
+        "fixed" => .Ok(PTX_GRID_FIXED)
+        "cover_arg_elems" => .Ok(PTX_GRID_COVER_ARG_ELEMS)
+        "cover_ret_elems" => .Ok(PTX_GRID_COVER_RET_ELEMS)
+        "cover_arg_dim" => .Ok(PTX_GRID_COVER_ARG_DIM)
+        "cover_ret_dim" => .Ok(PTX_GRID_COVER_RET_DIM)
+        "arg_dim" => .Ok(PTX_GRID_ARG_DIM)
+        "ret_dim" => .Ok(PTX_GRID_RET_DIM)
+        _ => .Err("unknown PTX grid kind '$name'")
+    }
+}
+
+priv fn parse_param_kind(name: str) -> Result<i32, str> {
+    match name {
+        "arg_ptr" => .Ok(PTX_PARAM_ARG_PTR)
+        "ret_ptr" => .Ok(PTX_PARAM_RET_PTR)
+        "arg_dim_i64" => .Ok(PTX_PARAM_ARG_DIM_I64)
+        "arg_dim_u32" => .Ok(PTX_PARAM_ARG_DIM_U32)
+        "arg_elems_i64" => .Ok(PTX_PARAM_ARG_ELEMS_I64)
+        "arg_elems_u32" => .Ok(PTX_PARAM_ARG_ELEMS_U32)
+        "ret_dim_i64" => .Ok(PTX_PARAM_RET_DIM_I64)
+        "ret_dim_u32" => .Ok(PTX_PARAM_RET_DIM_U32)
+        "ret_elems_i64" => .Ok(PTX_PARAM_RET_ELEMS_I64)
+        "ret_elems_u32" => .Ok(PTX_PARAM_RET_ELEMS_U32)
+        "attr_f32" => .Ok(PTX_PARAM_ATTR_F32)
+        "attr_i64" => .Ok(PTX_PARAM_ATTR_I64)
+        "const_u64" => .Ok(PTX_PARAM_CONST_U64)
+        "const_u32" => .Ok(PTX_PARAM_CONST_U32)
+        "const_f32" => .Ok(PTX_PARAM_CONST_F32)
+        _ => .Err("unknown PTX param kind '$name'")
+    }
+}
+
+/// Build the launch specification for one of Hemax's built-in Blood-PTX kernels.
+pub fn builtin_ptx_spec(name: str, target: ptx.Target) -> Result<PtxLaunchSpec, str> {
+    match name {
+        "embedding_vjp" => {
+            let entry = match try ptx.embedding_vjp_f32("hemax_embedding_vjp") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_embedding_vjp"
+                source: ptx.program(target, [entry])
+                block_x: 256
+                grid_kind: PTX_GRID_COVER_RET_ELEMS
+                grid_buf: 0
+                grid_div: 256
+                args: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_S32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 3 },
+                ]
+                rets: [PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 }]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_ELEMS_I64, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 1, axis: 2 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_ELEMS_I64, index: 0 },
+                ]
+            })
+        }
+        "embedding_bf16_vjp" => {
+            let entry = match try ptx.embedding_vjp_bf16("hemax_embedding_bf16_vjp") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_embedding_bf16_vjp"
+                source: ptx.program(target, [entry])
+                block_x: 256
+                grid_kind: PTX_GRID_COVER_RET_ELEMS
+                grid_buf: 0
+                grid_div: 256
+                args: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_S32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_BF16, rank: 3 },
+                ]
+                rets: [PtxExpect { dtype: XLA_FFI_DTYPE_BF16, rank: 2 }]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_ELEMS_I64, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 1, axis: 2 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_ELEMS_I64, index: 0 },
+                ]
+            })
+        }
+        "gate" => {
+            let entry = match try ptx.gate_f32("hemax_gate") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_gate"
+                source: ptx.program(target, [entry])
+                block_x: 32
+                grid_kind: PTX_GRID_COVER_ARG_DIM
+                grid_buf: 0
+                grid_axis: 1
+                grid_div: 32
+                args: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 1 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_S32, rank: 1 },
+                ]
+                rets: [PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2, alias_arg: 0 }]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 2 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 0, axis: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 0, axis: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_ATTR_F32, attr_name: "scale" },
+                    PtxParamSpec { kind: PTX_PARAM_ATTR_I64, attr_name: "enabled" },
+                ]
+            })
+        }
+        "gate_vjp" => {
+            let entry = match try ptx.gate_vjp_f32("hemax_gate_vjp") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_gate_vjp"
+                source: ptx.program(target, [entry])
+                block_x: 32
+                grid_kind: PTX_GRID_COVER_ARG_DIM
+                grid_buf: 0
+                grid_axis: 1
+                grid_div: 32
+                args: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 1 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_S32, rank: 1 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 },
+                ]
+                rets: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 1 },
+                ]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 2 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 3 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 0, axis: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_DIM_I64, index: 0, axis: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_ATTR_F32, attr_name: "scale" },
+                    PtxParamSpec { kind: PTX_PARAM_ATTR_I64, attr_name: "enabled" },
+                ]
+            })
+        }
+        "norm2" => {
+            let entry = match try ptx.norm2_f32("hemax_norm2") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_norm2"
+                source: ptx.program(target, [entry])
+                block_x: 1
+                grid_kind: PTX_GRID_FIXED
+                grid_div: 1
+                args: [PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 }]
+                rets: [PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 0 }]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_ELEMS_I64, index: 0 },
+                ]
+            })
+        }
+        "norm2_vjp" => {
+            let entry = match try ptx.norm2_vjp_f32("hemax_norm2_vjp") {
+                .Ok(text) => move text
+                .Err(e) => return .Err(e.reason)
+            }
+            .Ok(PtxLaunchSpec {
+                entry: "hemax_norm2_vjp"
+                source: ptx.program(target, [entry])
+                block_x: 32
+                grid_kind: PTX_GRID_COVER_ARG_ELEMS
+                grid_buf: 0
+                grid_div: 32
+                args: [
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 },
+                    PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 0 },
+                ]
+                rets: [PtxExpect { dtype: XLA_FFI_DTYPE_F32, rank: 2 }]
+                params: [
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_PTR, index: 1 },
+                    PtxParamSpec { kind: PTX_PARAM_RET_PTR, index: 0 },
+                    PtxParamSpec { kind: PTX_PARAM_ARG_ELEMS_I64, index: 0 },
+                ]
+            })
+        }
+        _ => .Err("unknown built-in PTX kernel '$name'")
+    }
+}
+
+priv fn spec_from_binding(b: PtxBinding, text: str) -> Result<PtxLaunchSpec, str> {
+    if !b.builtin.is_empty() {
+        return builtin_ptx_spec(b.builtin, .Sm80)
+    }
+    let .Some(grid) = b.grid else { return .Err("missing PTX grid specification") }
+    let grid_kind = parse_grid_kind(grid.kind)?
+    let params: Vec<PtxParamSpec> = []
+    for item in b.params {
+        let kind = parse_param_kind(item.kind)?
+        params.push(PtxParamSpec {
+            kind,
+            index: item.index.to_u32(),
+            axis: item.axis.to_u32(),
+            attr_name: item.attr.clone(),
+            u64_val: item.u64_value,
+            f32_val: item.f32_value,
+        })
+    }
+    .Ok(PtxLaunchSpec {
+        entry: b.entry.clone(),
+        source: text.clone(),
+        block_x: b.block.to_u32(),
+        shared_bytes: b.shared_bytes.to_u32(),
+        grid_kind,
+        grid_buf: grid.buffer.to_u32(),
+        grid_axis: grid.axis.to_u32(),
+        grid_div: grid.divisor.to_u32(),
+        params,
+    })
+}
+
+priv fn ptx_spec_digest(spec: PtxLaunchSpec) -> u64 {
+    let buf: Vec<u8> = []
+    buf.push_str(spec.entry)
+    buf.push(0)
+    buf.push_str(spec.source)
+    buf.push(0)
+    buf.push_u64_le(spec.block_x.to_u64())
+    buf.push_u64_le(spec.block_y.to_u64())
+    buf.push_u64_le(spec.block_z.to_u64())
+    buf.push_u64_le(spec.shared_bytes.to_u64())
+    buf.push_u64_le(spec.grid_kind.to_u64())
+    buf.push_u64_le(spec.grid_buf.to_u64())
+    buf.push_u64_le(spec.grid_axis.to_u64())
+    buf.push_u64_le(spec.grid_div.to_u64())
+    for a in spec.args {
+        buf.push_u64_le(a.dtype.to_u64())
+        buf.push_u64_le(a.rank.to_u64())
+    }
+    for r in spec.rets {
+        buf.push_u64_le(r.dtype.to_u64())
+        buf.push_u64_le(r.rank.to_u64())
+        buf.push_u64_le(r.alias_arg.to_u64())
+    }
+    for p in spec.params {
+        buf.push_u64_le(p.kind.to_u64())
+        buf.push_u64_le(p.index.to_u64())
+        buf.push_u64_le(p.axis.to_u64())
+        buf.push_str(p.attr_name)
+        buf.push(0)
+        buf.push_u64_le(p.u64_val)
+        buf.push_u64_le(p.f32_val.to_bits().to_u64())
+    }
+    std.hash.fnv1a_from(std.hash.FNV_BASIS, buf)
+}
+
+priv fn install_ptx_trampoline(target: str, spec: PtxLaunchSpec) -> u64 needs { PtxFfiLib, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let slot = PtxFfiLib.begin(
+        std.ffi.CStr.from_str(target)?,
+        std.ffi.CStr.from_str(spec.entry)?,
+        std.ffi.CStr.from_str(spec.source)?,
+        spec.block_x, spec.block_y, spec.block_z, spec.shared_bytes,
+        spec.grid_kind, spec.grid_buf, spec.grid_axis, spec.grid_div,
+    )
+    if slot < 0 {
+        std.sys.Stdio.eprintln("failed to allocate PTX FFI trampoline for @$target (code $slot)")
+        fail PjrtError.InvalidTrial
+    }
+    for i in 0..spec.args.len() {
+        let a = spec.args[i]
+        if PtxFfiLib.expect_arg(slot, i.to_u32(), a.dtype, a.rank) != 0 {
+            std.sys.Stdio.eprintln("failed to configure PTX FFI input $i for @$target")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    for i in 0..spec.rets.len() {
+        let r = spec.rets[i]
+        if PtxFfiLib.expect_ret(slot, i.to_u32(), r.dtype, r.rank, r.alias_arg) != 0 {
+            std.sys.Stdio.eprintln("failed to configure PTX FFI output $i for @$target")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    for p in spec.params {
+        let c_attr = std.ffi.CStr.from_str(p.attr_name)?
+        if PtxFfiLib.add_param(slot, p.kind, p.index, p.axis, c_attr, p.u64_val, p.f32_val) != 0 {
+            std.sys.Stdio.eprintln("failed to configure PTX FFI param for @$target")
+            fail PjrtError.InvalidTrial
+        }
+    }
+    let fp = PtxFfiLib.finish(slot)
+    if fp == 0 {
+        std.sys.Stdio.eprintln("failed to seal PTX FFI trampoline for @$target")
+        fail PjrtError.InvalidTrial
+    }
+    fp
+}
+
+/// Register a Blood-generated PTX kernel directly with the active CUDA PJRT
+/// client without an external shared library or `nvcc`.
+pub fn Pjrt.register_ptx(p: Pjrt, target: str, spec: PtxLaunchSpec) needs { PjrtLib, PtxFfiLib, std.sys.Stdio, std.Unsafe, std.mem.Arena } fails { PjrtError, std.Malformed } {
+    if p.api.api_ffi_register_handler == 0 || target.is_empty() || spec.entry.is_empty() || spec.source.is_empty() {
+        std.sys.Stdio.eprintln("expected PJRT FFI extension, target, PTX entry and PTX source")
+        fail PjrtError.Loader
+    }
+    if p.platform != "cuda" && p.platform != "gpu" {
+        std.sys.Stdio.eprintln("PTX FFI handler @$target requires cuda, got ${p.platform}")
+        fail PjrtError.InvalidTrial
+    }
+    let key = "ptx:${ptx_spec_digest(spec)}"
+    if (p.pool.with { mut state => state.handlers.lookup(target) }) is .Some(previous) {
+        if previous == key { return }
+        std.sys.Stdio.eprintln("conflicting handler registration for @$target")
+        fail PjrtError.InvalidTrial
+    }
+    let handler = install_ptx_trampoline(target, spec)?
+    let a = RawFfiRegisterHandler {
+        target_name: std.ffi.CStr.from_str(target)?.as_ptr(), target_name_size: target.len(),
+        handler, platform_name: c"CUDA".as_ptr(), platform_name_size: 4
+    }
+    check_api_error(p.api, PjrtLib.api_ffi_register_handler(p.api.api_ffi_register_handler, mut a))?
+    p.pool.with { mut state => state.handlers.insert(target.clone(), key.clone()) }
+}
+
+/// Run the C11 XLA FFI call-frame & metadata self-test on CPU.
+pub fn ptx_ffi_selftest() -> i32 needs { PtxFfiLib } {
+    PtxFfiLib.selftest()
+}

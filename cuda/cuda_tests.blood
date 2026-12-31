@@ -1,0 +1,47 @@
+namespace cuda
+
+test "cover rounds partial blocks without u32 overflow" {
+    assert cover(1, 256)?.grid == 1
+    assert cover(256, 256)?.grid == 1
+    assert cover(257, 256)?.grid == 2
+    assert cover(std.u32.MAX, 256)?.grid == 16777216
+}
+
+test "invalid launch dimensions are rejected" {
+    for bad in [
+        Launch { grid: 0, block: 256 },
+        Launch { grid: 1, block: 0 },
+        Launch { grid: 1, block: 33, block_y: 32 },
+        Launch { grid: 1, block: 1, block_z: 65 },
+        Launch { grid: 1, block: 1, grid_y: 65536 },
+    ] {
+        let ok = try { validate(bad)?; true } catch { CudaError { .. } => false }
+        assert !ok
+    }
+}
+
+test "arg bit encoding preserves scalar patterns and widths" {
+    assert arg_bits(.F32(-2.0)) == 0xc0000000
+    assert arg_bits(.U32(0x80000000)) == 0x80000000
+    assert arg_bits(.I32(-1)) == 0xffffffff
+    assert arg_bits(.I64(-1)) == std.u64.MAX
+    assert arg_bits(.U64(std.u64.MAX)) == std.u64.MAX
+    assert arg_width(.U64(0)) == 8
+    assert arg_width(.I64(0)) == 8
+    assert arg_width(.U32(0)) == 4
+    assert arg_width(.I32(0)) == 4
+    assert arg_width(.F32(0.0)) == 4
+}
+
+test "checked launches reject wrong argument counts and widths before driver call" {
+    let k = Kernel {
+        handle: 0
+        params: [ParamSlot { offset: 0, size: 8 }, ParamSlot { offset: 8, size: 4 }]
+        bytes: 12
+    }
+    validate_args(k, [.U64(1), .F32(0.5)])?
+    validate_args(k, [.I64(-3), .I32(7)])?
+    let wrong_count = try { validate_args(k, [.U64(1)])?; true } catch { CudaError { .. } => false }
+    let wrong_width = try { validate_args(k, [.U32(1), .F32(0.5)])?; true } catch { CudaError { .. } => false }
+    assert !wrong_count && !wrong_width
+}

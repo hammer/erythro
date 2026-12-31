@@ -44,7 +44,7 @@ pub fn Pjrt.prepare_at(p: Pjrt, a: Artifact, first: u64) -> PjrtProgram needs { 
     let input_axes = pjrt_axes(a.inputs, a.mesh)?
     let output_axes = pjrt_axes(a.outputs, a.mesh)?
     let partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
-    let custom = p.pool.with { mut state => !state.handlers.is_empty() }
+    let custom = p.pool.with { mut state => state.external_ffi }
     if first >= p.devices.len() || partitions == 0 || partitions > p.devices.len() - first { fail PjrtError.InvalidFeed }
     let devices = p.devices.slice(first, first + partitions)
     let executable = compile_pjrt(p.api, p.client, devices, p.platform, p.plugin, a, custom)?

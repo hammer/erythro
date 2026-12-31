@@ -4,6 +4,8 @@ Package {
     entry: "hemax.main"
     deps: [
         Dep { name: "hemax_core" },
+        Dep { name: "hemax_ptx" },
+        Dep { name: "hemax_cuda", allow_ffi: true },
         Dep { name: "hemax_pjrt", allow_ffi: true },
         Dep { name: "hemax_model" },
         Dep { name: "hemax_tokenizer" },

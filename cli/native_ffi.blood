@@ -13,7 +13,7 @@ priv fn check_flat_peak(p: Pjrt, platform: str, baseline: Option<u64>, step: u64
 // The gate uses a typed handler, aliased column-major inputs and a two-output
 // pullback. The all-ones fixture has exact binary fractions on CPU and CUDA.
 // Repeat executions to assert zero leaked PJRT buffer handles and flat GPU peak memory.
-priv fn native_ffi(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn native_ffi(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, PtxFfiLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for name in ["hemax_gate", "hemax_gate_vjp", "hemax_norm2", "hemax_norm2_vjp"] {
         p.register_ffi(library, name, name)?
     }
@@ -43,7 +43,7 @@ priv fn native_ffi(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std
 
 // Nonuniform columns and mixed masks detect accidental row-major execution.
 // The caller still needs the original x for the backward pass after aliasing.
-priv fn linked_gate(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+priv fn linked_gate(p: Pjrt, library: str, platform: str) needs { std.Unsafe, std.mem.Arena, PjrtLib, PtxFfiLib, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     let caller = provide { Trace.Local } {
         let x = input("x", [3, 2], .F32)
         let w = input("weight", [2], .F32)

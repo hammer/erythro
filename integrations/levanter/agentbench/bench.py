@@ -110,7 +110,7 @@ def fixture(path, task, seed, count):
 def harness_hash(folder, edit):
     """Detect accidental edits to the compiler, runner or verification script."""
     digest = hashlib.sha256()
-    for path in sorted([*folder.rglob("*.py"), *folder.rglob("*.blood")]):
+    for path in sorted([*folder.rglob("*.py"), *folder.rglob("*.blood"), *folder.rglob("*.c")]):
         if path != folder / edit:
             digest.update(path.relative_to(folder).as_posix().encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
@@ -123,10 +123,11 @@ def prepare(folder, engine, task):
     if engine == "blood":
         subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
         shutil.copyfile(ROOT / "workspace.blood", folder / "workspace.blood")
-        for package in ["core", "pjrt", "model", "tokenizer", "corpus", "train"]:
+        for package in ["core", "ptx", "cuda", "pjrt", "model", "tokenizer", "corpus", "train"]:
             (folder / package).mkdir(parents=True, exist_ok=True)
-            for path in (ROOT / package).glob("*.blood"):
-                shutil.copyfile(path, folder / path.relative_to(ROOT))
+            for pattern in ("*.blood", "*.c"):
+                for path in (ROOT / package).glob(pattern):
+                    shutil.copyfile(path, folder / path.relative_to(ROOT))
         (folder / "cli").mkdir()
         shutil.copyfile(ROOT / "cli/package.blood", folder / "cli/package.blood")
         (folder / INTEGRATION).mkdir(parents=True)

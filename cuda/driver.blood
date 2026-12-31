@@ -1,0 +1,232 @@
+namespace cuda
+
+// CUDA Driver API constants (cuda.h).
+priv const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75
+priv const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76
+priv const CU_JIT_ERROR_LOG_BUFFER: u32 = 5
+priv const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6
+priv const JIT_LOG_CAPACITY: u64 = 4096
+
+/// Lazy dynamic loader for `libcuda.so.1` so CPU-only builds need no CUDA
+/// libraries installed at compile or link time.
+pub extern service DriverLib {
+    fn load(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn error() -> Option<std.ffi.CStr> = "dlerror"
+    fn unload(lib: u64) -> i32 = "dlclose"
+    fn alloc_zero(count: u64, size: u64) -> u64 = "calloc"
+    fn free_host(ptr: u64) = "free"
+    fn copy_u64(dst: u64, @ptr src: [u64], bytes: u64) -> u64 = "memcpy"
+    @indirect fn cu_init(fp: u64, flags: u32) -> i32
+    @indirect fn cu_driver_version(fp: u64, mut version: i32) -> i32
+    @indirect fn cu_device_count(fp: u64, mut count: i32) -> i32
+    @indirect fn cu_device_get(fp: u64, mut dev: i32, ordinal: i32) -> i32
+    @indirect fn cu_device_attr(fp: u64, mut value: i32, attrib: i32, dev: i32) -> i32
+    @indirect fn cu_primary_retain(fp: u64, mut ctx: u64, dev: i32) -> i32
+    @indirect fn cu_primary_release(fp: u64, dev: i32) -> i32
+    @indirect fn cu_ctx_push(fp: u64, ctx: u64) -> i32
+    @indirect fn cu_ctx_pop(fp: u64, mut ctx: u64) -> i32
+    @indirect fn cu_ctx_sync(fp: u64) -> i32
+    @indirect fn cu_module_load_ex(fp: u64, mut module: u64, image: std.ffi.CStr,
+                                   num_opts: u32, @ptr opts: [u32], @ptr vals: [u64]) -> i32
+    @indirect fn cu_module_unload(fp: u64, module: u64) -> i32
+    @indirect fn cu_module_get_fn(fp: u64, mut handle: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn cu_func_param_info(fp: u64, handle: u64, index: u64, mut offset: u64, mut size: u64) -> i32
+    @indirect fn cu_mem_alloc(fp: u64, mut address: u64, bytes: u64) -> i32
+    @indirect fn cu_mem_free(fp: u64, address: u64) -> i32
+    @indirect fn cu_memset_d8(fp: u64, address: u64, value: u8, bytes: u64) -> i32
+    @indirect fn cu_htod_u8(fp: u64, address: u64, @ptr data: [u8], bytes: u64) -> i32
+    @indirect fn cu_dtoh_u8(fp: u64, @ptr mut data: [u8], address: u64, bytes: u64) -> i32
+    @indirect fn cu_htod_u16(fp: u64, address: u64, @ptr data: [u16], bytes: u64) -> i32
+    @indirect fn cu_dtoh_u16(fp: u64, @ptr mut data: [u16], address: u64, bytes: u64) -> i32
+    @indirect fn cu_htod_i32(fp: u64, address: u64, @ptr data: [i32], bytes: u64) -> i32
+    @indirect fn cu_dtoh_i32(fp: u64, @ptr mut data: [i32], address: u64, bytes: u64) -> i32
+    @indirect fn cu_htod_f32(fp: u64, address: u64, @ptr data: [f32], bytes: u64) -> i32
+    @indirect fn cu_dtoh_f32(fp: u64, @ptr mut data: [f32], address: u64, bytes: u64) -> i32
+    @indirect fn cu_launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
+                           bx: u32, by: u32, bz: u32, shared_bytes: u32,
+                           stream: u64, params: u64, @ptr extra: [u64]) -> i32
+}
+
+/// Positive codes come from CUDA (`CUresult`). Negative codes report local
+/// validation or dynamic-loader failures.
+pub struct CudaError {
+    pub call: str
+    pub code: i32
+    pub detail: str = ""
+}
+
+pub fn check(code: i32, call: str) fails { CudaError } {
+    if code != 0 { fail CudaError { call: call.clone(), code } }
+}
+
+priv struct DriverApi {
+    cu_init: u64
+    cu_driver_version: u64
+    cu_device_count: u64
+    cu_device_get: u64
+    cu_device_attr: u64
+    cu_primary_retain: u64
+    cu_primary_release: u64
+    cu_ctx_push: u64
+    cu_ctx_pop: u64
+    cu_ctx_sync: u64
+    cu_module_load_ex: u64
+    cu_module_unload: u64
+    cu_module_get_fn: u64
+    cu_func_param_info: u64
+    cu_mem_alloc: u64
+    cu_mem_free: u64
+    cu_memset_d8: u64
+    cu_htod: u64
+    cu_dtoh: u64
+    cu_launch: u64
+}
+
+priv fn resolve_sym(lib: u64, name: std.ffi.CStr, label: str) -> u64 needs { DriverLib } fails { CudaError } {
+    let fp = DriverLib.symbol(lib, name)
+    if fp == 0 {
+        fail CudaError { call: label.clone(), code: -1, detail: "missing symbol in libcuda.so.1" }
+    }
+    fp
+}
+
+priv fn load_api(lib: u64) -> DriverApi needs { DriverLib } fails { CudaError } {
+    let htod = resolve_sym(lib, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2")?
+    let dtoh = resolve_sym(lib, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH_v2")?
+    DriverApi {
+        cu_init: resolve_sym(lib, c"cuInit", "cuInit")?,
+        cu_driver_version: resolve_sym(lib, c"cuDriverGetVersion", "cuDriverGetVersion")?,
+        cu_device_count: resolve_sym(lib, c"cuDeviceGetCount", "cuDeviceGetCount")?,
+        cu_device_get: resolve_sym(lib, c"cuDeviceGet", "cuDeviceGet")?,
+        cu_device_attr: resolve_sym(lib, c"cuDeviceGetAttribute", "cuDeviceGetAttribute")?,
+        cu_primary_retain: resolve_sym(lib, c"cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRetain")?,
+        cu_primary_release: resolve_sym(lib, c"cuDevicePrimaryCtxRelease_v2", "cuDevicePrimaryCtxRelease_v2")?,
+        cu_ctx_push: resolve_sym(lib, c"cuCtxPushCurrent_v2", "cuCtxPushCurrent_v2")?,
+        cu_ctx_pop: resolve_sym(lib, c"cuCtxPopCurrent_v2", "cuCtxPopCurrent_v2")?,
+        cu_ctx_sync: resolve_sym(lib, c"cuCtxSynchronize", "cuCtxSynchronize")?,
+        cu_module_load_ex: resolve_sym(lib, c"cuModuleLoadDataEx", "cuModuleLoadDataEx")?,
+        cu_module_unload: resolve_sym(lib, c"cuModuleUnload", "cuModuleUnload")?,
+        cu_module_get_fn: resolve_sym(lib, c"cuModuleGetFunction", "cuModuleGetFunction")?,
+        cu_func_param_info: resolve_sym(lib, c"cuFuncGetParamInfo", "cuFuncGetParamInfo")?,
+        cu_mem_alloc: resolve_sym(lib, c"cuMemAlloc_v2", "cuMemAlloc_v2")?,
+        cu_mem_free: resolve_sym(lib, c"cuMemFree_v2", "cuMemFree_v2")?,
+        cu_memset_d8: resolve_sym(lib, c"cuMemsetD8_v2", "cuMemsetD8_v2")?,
+        cu_htod: htod,
+        cu_dtoh: dtoh,
+        cu_launch: resolve_sym(lib, c"cuLaunchKernel", "cuLaunchKernel")?,
+    }
+}
+
+/// Linear owner of a retained CUDA primary context and its dynamically loaded driver.
+pub linear struct Context {
+    priv lib: u64
+    priv api: DriverApi
+    priv dev: i32
+    priv handle: u64
+    pub cc_major: i32
+    pub cc_minor: i32
+    pub driver_version: i32
+}
+
+/// Open `libcuda.so.1` and retain/push the primary context for device `ordinal`.
+/// Pair with `close(move ctx)` on the same thread.
+pub fn open(ordinal: i32) -> Context needs { DriverLib, std.Unsafe } fails { CudaError } {
+    let lib = DriverLib.load(c"libcuda.so.1", 1)
+    if lib == 0 {
+        fail CudaError { call: "dlopen(libcuda.so.1)", code: -1, detail: "NVIDIA CUDA driver library not available" }
+    }
+    errdefer { let _ = DriverLib.unload(lib) }
+    let api = load_api(lib)?
+    check(DriverLib.cu_init(api.cu_init, 0), "cuInit")?
+    let driver_version: i32 = 0
+    check(DriverLib.cu_driver_version(api.cu_driver_version, mut driver_version), "cuDriverGetVersion")?
+    let count: i32 = 0
+    check(DriverLib.cu_device_count(api.cu_device_count, mut count), "cuDeviceGetCount")?
+    if ordinal < 0 || ordinal >= count {
+        fail CudaError { call: "cuDeviceGet", code: -1, detail: "device ordinal $ordinal out of range (found $count)" }
+    }
+    let dev: i32 = 0
+    check(DriverLib.cu_device_get(api.cu_device_get, mut dev, ordinal), "cuDeviceGet")?
+    let cc_major: i32 = 0
+    let cc_minor: i32 = 0
+    check(DriverLib.cu_device_attr(api.cu_device_attr, mut cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "cuDeviceGetAttribute(major)")?
+    check(DriverLib.cu_device_attr(api.cu_device_attr, mut cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev), "cuDeviceGetAttribute(minor)")?
+    let handle: u64 = 0
+    check(DriverLib.cu_primary_retain(api.cu_primary_retain, mut handle, dev), "cuDevicePrimaryCtxRetain")?
+    errdefer { let _ = DriverLib.cu_primary_release(api.cu_primary_release, dev) }
+    check(DriverLib.cu_ctx_push(api.cu_ctx_push, handle), "cuCtxPushCurrent_v2")?
+    Context { lib, api, dev, handle, cc_major, cc_minor, driver_version }
+}
+
+pub fn Context.target(ctx: Context) -> ptx.Target {
+    ptx.target_for_cc(ctx.cc_major, ctx.cc_minor)
+}
+
+pub fn Context.sync(ctx: Context) needs { DriverLib, std.Unsafe } fails { CudaError } {
+    check(DriverLib.cu_ctx_sync(ctx.api.cu_ctx_sync), "cuCtxSynchronize")?
+}
+
+pub fn close(move ctx: Context) -> i32 needs { DriverLib, std.Unsafe } {
+    let Context { lib, api, dev, handle, .. } = move ctx
+    let current: u64 = 0
+    let rc = DriverLib.cu_ctx_pop(api.cu_ctx_pop, mut current)
+    if rc != 0 {
+        let _ = DriverLib.unload(lib)
+        return rc
+    }
+    if current != handle {
+        let _ = DriverLib.cu_ctx_push(api.cu_ctx_push, current)
+        let _ = DriverLib.unload(lib)
+        return -1
+    }
+    let rel = DriverLib.cu_primary_release(api.cu_primary_release, dev)
+    let _ = DriverLib.unload(lib)
+    rel
+}
+
+/// Linear owner of a driver-JIT-compiled PTX `CUmodule`.
+pub linear struct Module {
+    priv handle: u64
+    priv unload_fp: u64
+}
+
+priv fn read_c_log(ptr: u64, limit: u64) -> str needs { std.Unsafe } {
+    let bytes: Vec<u8> = []
+    let p = std.ffi.Ptr.from_raw<u8>(ptr)
+    for i in 0..limit {
+        let b = p.read_at(i)
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// JIT-compile a PTX source string into a `CUmodule` on `ctx`, surfacing driver
+/// error diagnostics when PTX fails to assemble.
+pub fn Context.load_ptx(ctx: Context, source: str) -> Module needs { DriverLib, std.Unsafe } fails { CudaError } {
+    let log_buf = DriverLib.alloc_zero(1, JIT_LOG_CAPACITY)
+    if log_buf == 0 {
+        fail CudaError { call: "calloc", code: -1, detail: "failed to allocate JIT error log" }
+    }
+    defer DriverLib.free_host(log_buf)
+    let opts: Vec<u32> = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES]
+    let vals: Vec<u64> = [log_buf, JIT_LOG_CAPACITY]
+    let handle: u64 = 0
+    provide { std.mem.Arena } {
+        let c_src = std.ffi.CStr.from_str(source) catch {
+            std.Malformed { .. } => fail CudaError { call: "cuModuleLoadDataEx", code: -1, detail: "NUL byte in PTX source" }
+        }
+        let rc = DriverLib.cu_module_load_ex(ctx.api.cu_module_load_ex, mut handle, c_src, 2, opts, vals)
+        if rc != 0 {
+            let detail = read_c_log(log_buf, JIT_LOG_CAPACITY)
+            fail CudaError { call: "cuModuleLoadDataEx", code: rc, detail }
+        }
+    }
+    Module { handle, unload_fp: ctx.api.cu_module_unload }
+}
+
+pub fn unload(move module: Module) -> i32 needs { DriverLib, std.Unsafe } {
+    let Module { handle, unload_fp } = move module
+    DriverLib.cu_module_unload(unload_fp, handle)
+}

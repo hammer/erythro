@@ -1,0 +1,124 @@
+namespace ptx
+
+/// Target CUDA compute architecture for emitted PTX modules.
+/// Each variant selects the lowest PTX ISA version that supports its arch
+/// so driver JIT works across CUDA 12.x and 13.x runtimes.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Sm80
+    Sm89
+    Sm90
+    Sm90a
+    Sm100a
+    Sm120a
+    Sm121a
+}
+
+pub fn Target.arch_name(target: Target) -> str {
+    match target {
+        .Sm80 => "sm_80"
+        .Sm89 => "sm_89"
+        .Sm90 => "sm_90"
+        .Sm90a => "sm_90a"
+        .Sm100a => "sm_100a"
+        .Sm120a => "sm_120a"
+        .Sm121a => "sm_121a"
+    }
+}
+
+pub fn Target.ptx_version(target: Target) -> str {
+    match target {
+        .Sm80 | .Sm89 | .Sm90 | .Sm90a => "8.0"
+        .Sm100a => "8.6"
+        .Sm120a => "8.7"
+        .Sm121a => "8.8"
+    }
+}
+
+pub fn parse_target(arch: str) -> Result<Target, Invalid> {
+    match arch {
+        "sm_80" => .Ok(.Sm80)
+        "sm_89" => .Ok(.Sm89)
+        "sm_90" => .Ok(.Sm90)
+        "sm_90a" => .Ok(.Sm90a)
+        "sm_100a" => .Ok(.Sm100a)
+        "sm_120a" => .Ok(.Sm120a)
+        "sm_121a" => .Ok(.Sm121a)
+        _ => .Err(Invalid { reason: "unknown PTX target '$arch' (expected sm_80, sm_89, sm_90, sm_90a, sm_100a, sm_120a, or sm_121a)" })
+    }
+}
+
+/// Choose a portable PTX target matching the GPU's compute capability.
+pub fn target_for_cc(major: i32, minor: i32) -> Target {
+    if major == 8 && minor == 9 { return .Sm89 }
+    if major == 8 { return .Sm80 }
+    if major == 9 { return .Sm90 }
+    if major == 10 { return .Sm100a }
+    if major == 12 && minor == 1 { return .Sm121a }
+    if major == 12 { return .Sm120a }
+    .Sm80
+}
+
+pub struct Invalid { pub reason: str }
+
+pub fn header(target: Target) -> str {
+    ".version ${target.ptx_version()}\n.target ${target.arch_name()}\n.address_size 64\n\n"
+}
+
+/// Assemble trusted PTX entry fragments into a complete module.
+pub fn program(target: Target, entries: [str]) -> str {
+    let s = header(target)
+    for entry in entries {
+        s.push(entry)
+        s.push("\n")
+    }
+    s
+}
+
+pub fn validate_symbol(name: str) fails { Invalid } {
+    if name.is_empty() { fail Invalid { reason: "empty PTX symbol" } }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = i != 0 && c >= 48 && c <= 57
+        if alpha || digit { continue }
+        if c == 95 && name.len() > 1 { continue }
+        fail Invalid { reason: "invalid PTX symbol '$name': expected an ASCII identifier" }
+    }
+}
+
+/// Emit a full-warp butterfly sum reduction. Every lane must participate.
+/// Operands are distinct f32 register names including the leading `%`.
+pub fn warp_sum(mut s: str, acc: str, scratch: str, flush: bool) {
+    let op = if flush { "add.rn.ftz.f32" } else { "add.rn.f32" }
+    for step in [16u64, 8, 4, 2, 1] {
+        s.push("    shfl.sync.bfly.b32 $scratch, $acc, $step, 31, 0xffffffff;\n")
+        s.push("    $op $acc, $acc, $scratch;\n")
+    }
+}
+
+/// Emit a full-warp butterfly max reduction over f32 registers.
+pub fn warp_max(mut s: str, acc: str, scratch: str) {
+    for step in [16u64, 8, 4, 2, 1] {
+        s.push("    shfl.sync.bfly.b32 $scratch, $acc, $step, 31, 0xffffffff;\n")
+        s.push("    max.f32 $acc, $acc, $scratch;\n")
+    }
+}
+
+/// Emit a 4-register vectorized load instruction.
+pub fn load4(mut s: str, op: str, prefix: str, start: u64, ptr: str, offset: u64) {
+    s.push("    $op {%${prefix}$start, %${prefix}${start + 1}, %${prefix}${start + 2}, %${prefix}${start + 3}}, [$ptr+$offset];\n")
+}
+
+/// Emit portable BF16 (stored in `.b16` reg `src_b16`) -> F32 (`dst_f32`)
+/// using a 16-bit left shift into IEEE-754 float32 (valid on all sm_80+).
+pub fn bf16_to_f32(mut s: str, dst_f32: str, tmp_u32: str, src_b16: str) {
+    s.push("    cvt.u32.u16 $tmp_u32, $src_b16;\n")
+    s.push("    shl.b32 $tmp_u32, $tmp_u32, 16;\n")
+    s.push("    mov.b32 $dst_f32, $tmp_u32;\n")
+}
+
+/// Emit round-to-nearest-even F32 -> BF16 (`sm_80+`).
+pub fn f32_to_bf16(mut s: str, dst_b16: str, src_f32: str) {
+    s.push("    cvt.rn.bf16.f32 $dst_b16, $src_f32;\n")
+}

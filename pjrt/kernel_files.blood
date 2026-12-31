@@ -1,6 +1,7 @@
 namespace hemax
 
-/// Recipes cannot opt themselves into loading native code from a shared library.
+/// Recipes cannot opt themselves into loading native code from a shared library
+/// or executing unreviewed custom PTX text. Built-in Hemax PTX emitters are allowed.
 pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { std.sys.Stdio } fails { PjrtError } {
     if allowed { return }
     for b in bindings {
@@ -8,14 +9,22 @@ pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { s
             std.sys.Stdio.eprintln("review the trusted kernel library ${f.library} and use hemax with --allow-ffi")
             fail PjrtError.InvalidTrial
         }
+        if b.ptx is .Some(p) {
+            if p.builtin.is_empty() {
+                std.sys.Stdio.eprintln("review the custom PTX kernel for @${b.symbol} and use hemax with --allow-ffi")
+                fail PjrtError.InvalidTrial
+            }
+        }
     }
 }
 
 priv struct KernelHandler { symbol: str, binding: FfiBinding, target: str }
+priv struct PtxKernelHandler { symbol: str, spec: PtxLaunchSpec, target: str }
 
 pub struct LinkedProgram {
     graph: Artifact
     priv handlers: Vec<KernelHandler> = []
+    priv ptx_handlers: Vec<PtxKernelHandler> = []
     priv files: Map<str, u64> = Map.new()
 }
 
@@ -71,6 +80,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
     }
     let kernels: Vec<Kernel> = []
     let handlers: Vec<KernelHandler> = []
+    let ptx_handlers: Vec<PtxKernelHandler> = []
     let files: Map<str, u64> = Map.new()
     for b in bindings {
         if b.ffi is .Some(f) {
@@ -78,6 +88,29 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
             let target = "hemax_${f.handler}_$id"
             kernels.push(.Ffi(b.symbol.clone(), target.clone(), f.options.clone() ?? FfiOptions {}))
             handlers.push(KernelHandler { symbol: b.symbol.clone(), binding: f.clone(), target })
+        } else if b.ptx is .Some(p) {
+            let text = if !p.file.is_empty() {
+                let _ = intern_file(mut files, p.file)?
+                std.sys.Fs.read_text(p.file) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("cannot read PTX file ${p.file} for @${b.symbol}")
+                        fail err
+                    }
+                }
+            } else {
+                p.source.clone()
+            }
+            let spec = match spec_from_binding(p, text) {
+                .Ok(s) => move s
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(msg)
+                    fail PjrtError.InvalidTrial
+                }
+            }
+            let id = ptx_spec_digest(spec)
+            let target = "hemax_ptx_${spec.entry}_$id"
+            kernels.push(.Ffi(b.symbol.clone(), target.clone(), p.options.clone() ?? FfiOptions {}))
+            ptx_handlers.push(PtxKernelHandler { symbol: b.symbol.clone(), spec, target })
         } else {
             let text = std.sys.Fs.read_text(b.stablehlo) catch {
                 err => {
@@ -89,7 +122,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
         }
     }
     match link_artifact(a, kernels) {
-        .Ok(graph) => LinkedProgram { graph, handlers, files }
+        .Ok(graph) => LinkedProgram { graph, handlers, ptx_handlers, files }
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)
             fail PjrtError.InvalidTrial
@@ -115,11 +148,11 @@ priv fn check_versions(p: Pjrt, files: Map<str, u64>) needs { std.sys.Stdio, std
     }
 }
 
-pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     p.prepare_linked_at(program, 0)?
 }
 
-pub fn Pjrt.prepare_linked_at(p: Pjrt, program: LinkedProgram, first: u64) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+pub fn Pjrt.prepare_linked_at(p: Pjrt, program: LinkedProgram, first: u64) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for h in program.handlers {
         if h.symbol != "embedding_vjp" && !expert_kernel(h.symbol) {
             for axis in program.graph.mesh {
@@ -135,9 +168,26 @@ pub fn Pjrt.prepare_linked_at(p: Pjrt, program: LinkedProgram, first: u64) -> Pj
             fail PjrtError.InvalidTrial
         }
     }
+    for h in program.ptx_handlers {
+        if h.symbol != "embedding_vjp" && !expert_kernel(h.symbol) {
+            for axis in program.graph.mesh {
+                if axis.size > 1 {
+                    std.sys.Stdio.eprintln("multi-device PTX requires embedding_vjp or an expert projection")
+                    fail PjrtError.InvalidTrial
+                }
+            }
+        }
+        if p.platform != "cuda" && p.platform != "gpu" {
+            std.sys.Stdio.eprintln("PTX handler ${h.spec.entry} requires cuda, got ${p.platform}")
+            fail PjrtError.InvalidTrial
+        }
+    }
     check_versions(p, program.files)?
     for h in program.handlers {
         p.register_ffi(h.binding.library, h.binding.handler, h.target)?
+    }
+    for h in program.ptx_handlers {
+        p.register_ptx(h.target, h.spec)?
     }
     p.prepare_at(program.graph, first)?
 }
