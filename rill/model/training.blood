@@ -38,7 +38,7 @@ priv fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
         if c.microbatches > 1 { return ["", c.batch_axis.clone(), ""] }
         return [c.batch_axis.clone(), ""]
     }
-    if name.ends_with(".routes") || name.ends_with(".gates") { return [c.batch_axis.clone(), "", ""] }
+    if name.ends_with(".routes") || name.ends_with(".gates") || name.ends_with(".raw_gates") { return [c.batch_axis.clone(), "", ""] }
     if name is "hidden" | "dx" { return [c.batch_axis.clone(), "", ""] }
     if name.contains(".mlp.experts.") {
         let dims: Vec<str> = Vec.filled(rank, "")

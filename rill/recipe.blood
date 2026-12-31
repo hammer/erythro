@@ -77,7 +77,7 @@ pub fn inspect(t: erythro.Training, steps: u64, a: erythro.Artifact) -> Plan {
         partitions: t.local_partitions(),
         parameters, expert_parameters, resident_state_bytes,
         train_tokens: tokens * steps
-        scored_targets_per_batch: tokens - m.batch
+        scored_targets_per_batch: if m.deepseek is .Some(_) { tokens } else { tokens - m.batch }
         route_bytes_per_update: routes * tokens * m.variants.moe_top_k * 8
         graph: std.hash.fnv1a(a.mlir)
     }

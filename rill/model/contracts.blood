@@ -5,6 +5,9 @@ namespace erythro
 pub fn Training.validation_error(c: Training) -> Option<str> {
     if c.model.validation_error() is .Some(reason) { return .Some(reason.clone()) }
     if !(c.compute is "bf16" | "fp32") { return .Some("compute must be bf16 or fp32") }
+    if c.model.deepseek is .Some(d) {
+        if deepseek_error(d, c) is .Some(reason) { return .Some(reason.clone()) }
+    }
     if c.cudnn_attention {
         if c.linked_attention { return .Some("choose one of linked_attention and cudnn_attention") }
         if c.compute != "bf16" { return .Some("cudnn_attention requires bf16") }

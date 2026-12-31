@@ -1,0 +1,123 @@
+namespace erythro
+
+/// Extra widths of the ATE-Bench DeepSeek-V2-Lite decoder. The expert width
+/// stays in Llama.hidden and the KV down-projection rank in Variants.mla_latent.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DeepSeek {
+    dense_hidden: u64 = 10944
+    qk_nope: u64 = 128
+    qk_rope: u64 = 64
+    value: u64 = 128
+}
+
+priv fn deepseek_error(d: DeepSeek, c: Training) -> Option<str> {
+    let m = c.model
+    let v = m.variants
+    if d.dense_hidden == 0 || d.qk_nope == 0 || d.qk_rope < 2 || d.qk_rope % 2 != 0 || d.value == 0 {
+        return .Some("deepseek requires positive widths and even qk_rope")
+    }
+    if v.mla_latent == 0 || v.moe_shared_hidden == 0 || v.moe_dense_layers == 0 {
+        return .Some("deepseek requires mla_latent, moe_shared_hidden and moe_dense_layers")
+    }
+    let expected = Variants {
+        mla_latent: v.mla_latent, qk_norm: false,
+        moe_experts: v.moe_experts, moe_top_k: v.moe_top_k,
+        moe_dense_layers: v.moe_dense_layers, moe_shared_hidden: v.moe_shared_hidden
+    }
+    if v != expected {
+        return .Some("deepseek requires qk_norm off and no additional decoder edits")
+    }
+    if c.cudnn_attention || c.linked_attention || c.runtime_scale || c.qk_mult != 1.0 {
+        return .Some("deepseek uses native latent attention with its own query scale")
+    }
+    if c.linked_loss || c.z_loss != 0.0 {
+        return .Some("deepseek uses next-token labels with one extra token per row and requires z_loss = 0")
+    }
+    if c.fsdp { return .Some("deepseek requires explicit layout support before enabling fsdp") }
+    if m.batch > 2147483647 / v.moe_experts {
+        return .Some("deepseek per-sequence expert slots must fit i32")
+    }
+    .None
+}
+
+/// YaRN as configured by DeepSeek-V2-Lite. The equal mscale coefficients
+/// cancel. PithTrain scales attention by 1 / sqrt(nope + rope).
+priv fn yarn_angles(positions: Tensor, width: u64) -> Tensor needs { Trace } {
+    let half = width / 2
+    let range = half.to_f32() / std.f32.ln(10000.0)
+    let low = std.f32.floor(range * std.f32.ln(4096.0 / (32.0 * 6.283185307179586)))
+    let high = std.f32.ceil(range * std.f32.ln(4096.0 / 6.283185307179586))
+    let channel = iota([half], 0).cast(.F32)
+    let ramp = channel.shift(-low).scale(1.0 / (high - low))
+    let zero = channel.fill(0.0)
+    let one = channel.fill(1.0)
+    ramp = ramp.lt(zero).choose(zero, ramp)
+    ramp = one.lt(ramp).choose(one, ramp)
+    let denominator = channel.fill(10000.0).pow(channel.scale(1.0 / half.to_f32()))
+    let freq = one.sub(ramp).div(denominator).add(ramp.div(denominator.scale(40.0)))
+    let dims = positions.shape()
+    dims.push(half)
+    positions.cast(.F32).expand(dims, [0, 1]).mul(freq.expand(dims, [2]))
+}
+
+// The checkpoint stores adjacent even/odd pairs, while the attention kernel
+// consumes all real components followed by all imaginary components.
+priv fn yarn_rotate(x: Tensor, angle: Tensor) -> Tensor needs { Trace } {
+    let dim = x.shape()[3]
+    let real = x.slice(3, 0, dim, 2)
+    let imag = x.slice(3, 1, dim, 2)
+    let cos = angle.cos().cast(x.dtype()).along(real, 2)
+    let sin = angle.sin().cast(x.dtype()).along(real, 2)
+    real.mul(cos).sub(imag.mul(sin)).concat(imag.mul(cos).add(real.mul(sin)), 3)
+}
+
+priv struct LatentAttention {
+    query: Tensor
+    compress: Tensor
+    norm: Tensor
+    expand: Tensor
+    output: Tensor
+}
+
+priv fn latent_attention(d: DeepSeek, m: Llama, a: LatentAttention, x: Tensor, positions: Tensor, allowed: Tensor) -> Tensor needs { Trace } {
+    let rank = m.variants.mla_latent
+    let qdim = d.qk_nope + d.qk_rope
+    let kdim = d.qk_nope + d.value
+    let q = linear(x, a.query).reshape([m.batch, m.length, m.heads, qdim])
+    let source = linear(x, a.compress)
+    let latent = rms_norm(source.slice(2, 0, rank, 1), a.norm, 1.0e-6)
+    let kv = linear(latent, a.expand).reshape([m.batch, m.length, m.heads, kdim])
+    let shared = source.slice(2, rank, rank + d.qk_rope, 1).reshape([m.batch, m.length, 1, d.qk_rope])
+    let angle = yarn_angles(positions, d.qk_rope)
+    let rq = yarn_rotate(q.slice(3, d.qk_nope, qdim, 1), angle)
+    let rk = yarn_rotate(shared, angle).expand(rq.shape(), [0, 1, 2, 3])
+    let query = q.slice(3, 0, d.qk_nope, 1).concat(rq, 3)
+    let key = kv.slice(3, 0, d.qk_nope, 1).concat(rk, 3)
+    let value = kv.slice(3, d.qk_nope, kdim, 1)
+    let ctx = attention(query, key, value, allowed, .F32)
+    linear(ctx.reshape([m.batch, m.length, m.heads * d.value]), a.output)
+}
+
+/// One contiguous counter range per sequence. Flatten only after adding
+/// offsets, so skew in different sequences cannot cancel in the loss.
+priv fn sequence_balance(scores: Tensor, ids: Tensor, batch: u64) -> Tensor needs { Trace } {
+    let tokens = scores.shape()[0]
+    let experts = scores.shape()[1]
+    let k = ids.shape()[1]
+    let length = tokens / batch
+    let selections = ids.reshape([batch, length * k])
+    let offset = iota(selections.shape(), 0).scale(experts.to_f32())
+    let counts = assignment_counts(selections.add(offset), batch * experts).reshape([batch, experts])
+    let totals = scores.reshape([batch, length, experts]).sum(1)
+    let denominator = tokens.to_f32() * length.to_f32() * k.to_f32()
+    counts.cast(.F32).stop().mul(totals).total().scale(experts.to_f32() / denominator)
+}
+
+priv fn deepseek_routes(scores: Tensor, k: u64) -> (Tensor, Tensor) needs { Trace } {
+    let n = scores.shape()[1]
+    let zero = scalar(0.0).expand([n], [])
+    let (ids, _, _) = select_routes(scores, zero, k)
+    let raw = scores.expand([scores.shape()[0], k, n], [0, 2]).pick(ids)
+    (ids, raw)
+}

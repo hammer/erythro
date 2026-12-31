@@ -1,0 +1,59 @@
+namespace erythro
+
+priv fn tiny_deepseek() -> Training {
+    Training {
+        model: Llama {
+            heads: 2, kv_heads: 2, layers: 2, batch: 2, length: 4, vocab: 64,
+            variants: Variants {
+                mla_latent: 6, qk_norm: false, moe_experts: 8, moe_top_k: 6,
+                moe_dense_layers: 1, moe_shared_hidden: 48
+            }
+            deepseek: .Some(DeepSeek { dense_hidden: 32, qk_nope: 8, qk_rope: 8, value: 8 })
+        }
+        z_loss: 0.0, compute: "fp32", balance: 0.01, audit: true
+    }
+}
+
+test "DeepSeek separates dense and routed widths, shared rotary K and the value head" {
+    let c = tiny_deepseek()
+    let a = provide { Trace.Local } { c.compile() }
+    let ports: Map<str, Vec<u64>> = Map.new()
+    for port in a.inputs { ports.insert(port.name.clone(), port.shape.clone()) }
+    assert ports.lookup("tokens") == .Some([2, 5])
+    assert ports.lookup("weights") == .Some([2, 4])
+    assert ports.lookup("model.embed_norm.weight") is .None
+    assert ports.lookup("model.layers.0.self_attn.kv_a_proj_with_mqa.weight") == .Some([14, 16])
+    assert ports.lookup("model.layers.0.self_attn.kv_b_proj.weight") == .Some([32, 6])
+    assert ports.lookup("model.layers.0.self_attn.q_proj.weight") == .Some([32, 16])
+    assert ports.lookup("model.layers.0.self_attn.o_proj.weight") == .Some([16, 16])
+    assert ports.lookup("model.layers.0.mlp.up_proj.weight") == .Some([32, 16])
+    assert ports.lookup("model.layers.1.mlp.experts.up_proj.weight") == .Some([8, 24, 16])
+    assert ports.lookup("model.layers.1.mlp.shared_experts.up_proj.weight") == .Some([48, 16])
+    c.linked_loss = true
+    expect_error(c, "next-token")
+}
+
+// PithTrain writes the document offsets as a second NPY array. Extra
+// bytes must never turn an absent look-ahead token into a valid label.
+test "DCLM provides next-token labels across row and update boundaries" {
+    provide { std.sys.MemFs } {
+        let data: Vec<u8> = [147]
+        data.push_str("NUMPY")
+        data.push_u16_le(1)
+        let header = "{'descr': '<u4', 'fortran_order': False, 'shape': (17,), }\n"
+        data.push_u16_le(header.len.to_u16())
+        data.push_str(header)
+        for i in 0..17 { data.push_u32_le(i.to_u32()) }
+        data.push_u32_le(0)
+        std.sys.Fs.write("tokens.bin", data)?
+        let m = tiny_deepseek().model
+        let t = dclm_tokens("tokens.bin", 16, m.vocab)?
+        assert dclm_batch(t, 0, m) == [0, 1, 2, 3, 4, 4, 5, 6, 7, 8]
+        assert dclm_batch(t, 8, m) == [8, 9, 10, 11, 12, 12, 13, 14, 15, 16]
+        assert native_weights(m) == Vec.filled<f32>(8, 1.0)
+        let short: Option<Vec<i32>> = try dclm_tokens("tokens.bin", 17, m.vocab)
+        assert short is .None
+        let invalid: Option<Vec<i32>> = try dclm_tokens("tokens.bin", 16, 16)
+        assert invalid is .None
+    }
+}

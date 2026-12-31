@@ -13,6 +13,7 @@ pub struct Llama {
     heads: u64 = 4
     kv_heads: u64 = 2
     variants: Variants = Variants {}
+    deepseek: Option<DeepSeek> = .None
 }
 
 /// Master weights and loss stay in FP32. Upcast rotates before widening Q and K.
@@ -145,30 +146,71 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
         return dense_swiglu(mut bank, path, h, c.hidden)
     }
     let k = c.variants.moe_top_k
-    let router = bank.weight("$path.router", [n, c.width])
+    let deepseek = c.deepseek is .Some(_)
+    let router_path = if deepseek { "$path.gate" } else { "$path.router" }
+    let router = bank.weight(router_path, [n, c.width])
     let gate = bank.weight("$path.experts.gate_proj", [n, c.hidden, c.width])
     let up = bank.weight("$path.experts.up_proj", [n, c.hidden, c.width])
     let down = bank.weight("$path.experts.down_proj", [n, c.width, c.hidden])
     let x = h.reshape([c.batch * c.length, c.width])
-    let logits = linear(x, router).cast(.F32)
-    let (ids, scale) = decoder_routes(logits, k)
+    let logits = if deepseek { linear(x.cast(.F32), router.cast(.F32)) } else { linear(x, router).cast(.F32) }
+    let (ids, scale) = if deepseek { deepseek_routes(logits.softmax(), k) } else { decoder_routes(logits, k) }
     bank.routes.push(ids)
     if bank.recipe is .Vanilla(config) {
         if config.trace_routes {
             let shape: Vec<u64> = [c.batch, c.length, k]
             bank.trace_outputs.push(ids.reshape(shape).named("$path.routes"))
-            bank.trace_outputs.push(scale.reshape(shape).named("$path.gates"))
+            let exported = if deepseek { scale.div(scale.sum(1).along(scale, 1)) } else { scale }
+            bank.trace_outputs.push(exported.reshape(shape).named("$path.gates"))
+            if deepseek && config.audit {
+                bank.trace_outputs.push(scale.reshape(shape).named("$path.raw_gates"))
+            }
         }
         if config.balance > 0.0 {
-            bank.balance_terms.push(balance_objective(logits.softmax(), ids).scale(config.balance))
+            let objective = if deepseek {
+                sequence_balance(logits.softmax(), ids, c.batch)
+            } else {
+                balance_objective(logits.softmax(), ids)
+            }
+            bank.balance_terms.push(objective.scale(config.balance))
+            if deepseek && config.trace_routes && config.audit {
+                bank.trace_outputs.push(objective.named("$path.balance"))
+            }
         }
     }
     let routed = sparse_swiglu(x, ids, scale, gate, up, down).reshape(h.shape())
     if c.variants.moe_shared_hidden == 0 { return routed }
-    routed.add(dense_swiglu(mut bank, "$path.shared", h, c.variants.moe_shared_hidden))
+    let shared = if deepseek { "$path.shared_experts" } else { "$path.shared" }
+    routed.add(dense_swiglu(mut bank, shared, h, c.variants.moe_shared_hidden))
+}
+
+priv fn deepseek_block(d: DeepSeek, m: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor) -> Tensor needs { Trace } {
+    let path = "model.layers.$index"
+    let before = bank.weight("$path.input_layernorm", [m.width])
+    let z = rms_norm(x, before, 1.0e-6)
+    let attn = "$path.self_attn"
+    let rank = m.variants.mla_latent
+    let qdim = d.qk_nope + d.qk_rope
+    let kdim = d.qk_nope + d.value
+    let wq = bank.weight("$attn.q_proj", [m.heads * qdim, m.width])
+    let wa = bank.weight("$attn.kv_a_proj_with_mqa", [rank + d.qk_rope, m.width])
+    let gain = bank.weight("$attn.kv_a_layernorm", [rank])
+    let wb = bank.weight("$attn.kv_b_proj", [m.heads * kdim, rank])
+    let wo = bank.weight("$attn.o_proj", [m.width, m.heads * d.value])
+    let a = LatentAttention { query: wq, compress: wa, norm: gain, expand: wb, output: wo }
+    let residual = x.add(latent_attention(d, m, a, z, pos, allowed))
+    let mid = bank.weight("$path.post_attention_layernorm", [m.width])
+    let h = rms_norm(residual, mid, 1.0e-6)
+    let mlp = if index < m.variants.moe_dense_layers {
+        dense_swiglu(mut bank, "$path.mlp", h, d.dense_hidden)
+    } else {
+        feed_forward(m, mut bank, index, "$path.mlp", h)
+    }
+    residual.add(mlp)
 }
 
 priv fn block(c: Llama, mut bank: Parameters, index: u64, x: Tensor, allowed: Tensor, pos: Tensor, segments: Tensor) -> Tensor needs { Trace } {
+    if c.deepseek is .Some(d) { return deepseek_block(d, c, mut bank, index, x, allowed, pos) }
     let path = if bank.depth > 0 { "model.layers" } else { "model.layers.$index" }
     let dim = c.width / c.heads
     let kv_width = dim * c.kv_heads
@@ -258,7 +300,8 @@ priv struct Forward {
 priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32) -> Forward needs { Trace } {
     if recipe is .Llama { assert c.variants == Variants {} }
     let shape: Vec<u64> = [c.batch, c.length]
-    let tokens = input("tokens", shape, .I32)
+    let data = input("tokens", [c.batch, c.input_length()], .I32)
+    let tokens = data.slice(1, 0, c.length, 1)
     // A causal-only graph has no segment input. Passing a packed batch to it
     // fails the port check instead of silently allowing cross-document reads.
     let cudnn = match recipe { .Vanilla(config) => config.cudnn, .Llama => false }
@@ -282,8 +325,12 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
         } else {
             embeddings.rows_accumulating(tokens, .F32)
         }
-        let gain = bank.weight("model.embed_norm", [c.width])
-        bank.norm(hidden, gain)
+        if c.deepseek is .Some(_) {
+            hidden
+        } else {
+            let gain = bank.weight("model.embed_norm", [c.width])
+            bank.norm(hidden, gain)
+        }
     }
     if c.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
     if c.variants.attn_res_blocks > 0 { x = bank.start_history(c, x) }
@@ -307,7 +354,7 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
     }
     let final_gain = bank.weight("model.norm", [c.width])
     let head = bank.weight("lm_head", [c.vocab, c.width])
-    let final = bank.norm(x, final_gain)
+    let final = if c.deepseek is .Some(_) { rms_norm(x, final_gain, 1.0e-6) } else { bank.norm(x, final_gain) }
     if c.variants.final_gated_norm { final = gated_norm(mut bank, "model.final_gated_norm", final) }
     let left = Dimensions { batch: [], reduce: [2] }
     let right = Dimensions { batch: [], reduce: [1] }
@@ -323,9 +370,13 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
     } else {
         let scores = contract_to(final, head, left, right, .F32, backward)
         logits = .Some(scores.cast(compute))
-        cross_entropy(scores, next_position(tokens), weights, z_loss)
+        let labels = if c.deepseek is .Some(_) { data.slice(1, 1, c.length + 1, 1) } else { next_position(tokens) }
+        cross_entropy(scores, labels, weights, z_loss)
     }
-    for term in bank.balance_terms { loss = loss.add(term) }
+    for term in bank.balance_terms {
+        // PithTrain injects the balance gradient but logs cross-entropy alone.
+        loss = loss.add(if c.deepseek is .Some(_) { term.sub(term.stop()) } else { term })
+    }
     Forward { bank, loop_plan: forward, logits, loss, weights }
 }
 
@@ -354,6 +405,10 @@ priv fn score_program(c: Training) -> Program needs { Trace } {
     let forward = forward_pass(c.model, compute, .Vanilla(v), 0.0)
     let outputs: Vec<Output> = [forward.loss.named("loss")]
     if c.audit {
+        if c.model.deepseek is .Some(_) {
+            let logits = forward.logits ?? forward.loss
+            outputs.push(logits.named("logits"))
+        }
         for i in 0..forward.bank.routes.len() {
             let path = "model.layers.${i + c.model.variants.moe_dense_layers}.mlp"
             let ids = forward.bank.routes[i]

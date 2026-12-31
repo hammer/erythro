@@ -2,13 +2,13 @@ namespace erythro
 
 test "native expert banks preserve named streams across scanned and unrolled layers" {
     let name = "model.layers.mlp.experts.up_proj.weight"
-    let stacked = native_parameter(Port { name, dtype: "f32", shape: [2, 2, 3, 4] }, 17, true)
+    let stacked = native_parameter(Port { name, dtype: "f32", shape: [2, 2, 3, 4] }, 17, true, 0)
     // FP32 bits from an independent implementation of FNV-1a, SplitMix64 and Marsaglia polar.
     assert stacked[0].to_bits() == 3197782882
     assert stacked[1].to_bits() == 3162667937
     for i in 0..2 {
         let p = Port { name: "model.layers.$i.mlp.experts.up_proj.weight", dtype: "f32", shape: [2, 3, 4] }
-        let unrolled = native_parameter(p, 17, false)
+        let unrolled = native_parameter(p, 17, false, 0)
         assert unrolled.len() == 24
         for j in 0..24 { assert stacked[i * 24 + j].to_bits() == unrolled[j].to_bits() }
     }
@@ -17,15 +17,15 @@ test "native expert banks preserve named streams across scanned and unrolled lay
 
 test "native optimizer state and identity edits start neutral" {
     let p = Port { name: "model.layers.self_attn.sconv_k.weight", dtype: "f32", shape: [2, 2, 2] }
-    assert native_parameter(p, 4, true) == [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    assert native_parameter(p, 4, true, 0) == [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
     p.shape = [2, 2]
     p.name = "model.layers.input_layernorm.weight"
-    assert native_parameter(p, 4, true) == [1.0, 1.0, 1.0, 1.0]
+    assert native_parameter(p, 4, true, 0) == [1.0, 1.0, 1.0, 1.0]
     p.name = "mu/model.layers.input_layernorm.weight"
-    assert native_parameter(p, 4, true) == [0.0, 0.0, 0.0, 0.0]
+    assert native_parameter(p, 4, true, 0) == [0.0, 0.0, 0.0, 0.0]
     p.name = "step"
     p.shape = []
-    assert native_parameter(p, 4, true) == [0.0]
+    assert native_parameter(p, 4, true, 0) == [0.0]
 }
 
 test "native synthetic batches wrap the vocabulary and mask row boundaries" {

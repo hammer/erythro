@@ -127,7 +127,7 @@ pub fn Engine.advance(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, toke
 // but no donated state can be inspected until the completion event is ready.
 priv fn Engine.advance_staged(e: Engine, p: erythro.Pjrt, mut state: Map<str, u64>, tokens: Vec<i32>, step: u64, routes: str, mut staged: Map<str, u64>, following: [i32]) -> Step needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, StorageError, std.sys.IoError } {
     let m = e.training.model
-    if tokens.len() != m.batch * m.length || e.training.trace_routes != !routes.is_empty() {
+    if tokens.len() != m.batch * m.input_length() || e.training.trace_routes != !routes.is_empty() {
         fail erythro.PjrtError.InvalidFeed
     }
     for token in tokens {

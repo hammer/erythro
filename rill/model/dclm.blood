@@ -1,0 +1,67 @@
+namespace erythro
+
+// PithTrain's writer stores two NPY arrays in one .bin file. Only the
+// first array contains the token stream. Enforce its declared number of
+// entries before reading, even when the split table would fill a short read.
+priv fn dclm_count(header: str) -> u64 fails { PjrtError } {
+    let prefix = "{'descr': '<u4', 'fortran_order': False, 'shape': ("
+    if !header.starts_with(prefix) { fail PjrtError.InvalidTrial }
+    let .Ok(end) = try header.find(",), }") else { fail PjrtError.InvalidTrial }
+    if end <= prefix.len || end - prefix.len > 18 { fail PjrtError.InvalidTrial }
+    let count = 0u64
+    for i in prefix.len..end {
+        let n = header.byte(i)
+        if n < 48 || n > 57 { fail PjrtError.InvalidTrial }
+        count = count * 10 + (n - 48).to_u64()
+    }
+    count
+}
+
+/// Read a contiguous sequence of little-endian uint32 token IDs and one
+/// look-ahead label. The caller decides how to group rows into batches.
+pub fn dclm_tokens(path: str, count: u64, vocab: u64) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError, PjrtError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, 10)?
+    if prefix[0] != 147 || !std.bytes.eq(prefix.slice(1, 6), "NUMPY") || std.bytes.load_u16_le(prefix, 6) != 1 {
+        fail PjrtError.InvalidTrial
+    }
+    let length = std.bytes.load_u16_le(prefix, 8).to_u64()
+    let header = std.sys.Fs.read_exact_at(fd, 10, length)?
+    let .Ok(text) = try std.bytes.to_str(header) else { fail PjrtError.InvalidTrial }
+    let available = dclm_count(text)?
+    if available <= count || std.sys.Fs.size(fd)? < 10 + length + available * 4 {
+        fail PjrtError.InvalidTrial
+    }
+    let bytes = std.sys.Fs.read_exact_at(fd, 10 + length, (count + 1) * 4)?
+    let result = Vec.with_capacity<i32>(count + 1)
+    for i in 0..=count {
+        let id = std.bytes.load_u32_le(bytes, i * 4)
+        if id.to_u64() >= vocab { fail PjrtError.InvalidTrial }
+        result.push(id.to_i32())
+    }
+    result
+}
+
+/// The last label of one row is also the first input of the next.
+priv fn dclm_batch(tokens: [i32], start: u64, m: Llama) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(m.batch * (m.length + 1))
+    for i in 0..m.batch {
+        let base = start + i * m.length
+        for j in 0..=m.length { out.push(tokens[base + j]) }
+    }
+    out
+}
+
+priv fn dclm_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
+    let size = m.batch * m.length
+    let train = dclm_tokens(t.files[0], t.steps * size, m.vocab)?
+    let held = dclm_tokens(t.files[1], size, m.vocab)?
+    if !native_disjoint(train.slice(0, t.steps * size), held.slice(0, size), m.length) {
+        std.sys.Stdio.eprintln("training and held-out files share a sequence")
+        fail PjrtError.InvalidTrial
+    }
+    let batches: Vec<Vec<i32>> = [dclm_batch(held, 0, m)]
+    for i in 0..t.steps { batches.push(dclm_batch(train, i * size, m)) }
+    batches
+}

@@ -12,8 +12,8 @@ pub struct Comparison {
 pub fn Comparison.validation_error(c: Comparison) -> Option<str> {
     let a = c.baseline.model
     let b = c.candidate.model
-    if a.batch != b.batch || a.length != b.length || a.vocab != b.vocab {
-        return .Some("comparisons require identical batch, length and vocabulary")
+    if a.batch != b.batch || a.length != b.length || a.input_length() != b.input_length() || a.vocab != b.vocab {
+        return .Some("comparisons require identical batch, input format, length and vocabulary")
     }
     if c.baseline.local_partitions() != c.candidate.local_partitions() {
         return .Some("paired training requires the same number of local devices")
