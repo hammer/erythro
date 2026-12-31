@@ -71,7 +71,7 @@ def trial(root, edit, iteration, engine, depth, rebuild):
 
 def benchmark(root, repeats):
     shutil.copyfile(ROOT / "workspace.blood", root / "workspace.blood")
-    for package in ["core", "pjrt", "model", "cli", "rill"]:
+    for package in ["core", "pjrt", "model", "tokenizer", "corpus", "cli", "rill"]:
         (root / package).mkdir(parents=True, exist_ok=True)
         for source in (ROOT / package).glob("*.blood"):
             shutil.copyfile(source, root / package / source.name)

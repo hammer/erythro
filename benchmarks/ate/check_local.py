@@ -116,7 +116,7 @@ def diagnose(plugin, work, seed, case, timing):
 def benchmark(plugin, work, seeds):
     subprocess.run(["git", "init", "-q", work], check=True)
     shutil.copy(ROOT / "workspace.blood", work / "workspace.blood")
-    for folder in ["core", "pjrt", "model", "cli", "rill"]:
+    for folder in ["core", "pjrt", "model", "tokenizer", "corpus", "cli", "rill"]:
         (work / folder).mkdir(parents=True, exist_ok=True)
         for path in (ROOT / folder).glob("*.blood"):
             shutil.copy(path, work / folder)
