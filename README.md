@@ -1,52 +1,64 @@
 # Erythro and Rill
 
-**Test a language model idea on a small budget.** [Erythro](core/) turns tensor operations written in [Blood](https://blood-lang.org/) into a differentiable program. [Rill](rill/README.md) trains it, compares two designs on the same examples and lets you inspect what changed.
+**[Erythro](core/)** is a differentiable array compiler written in [Blood](https://blood-lang.org/). **[Rill](rill/README.md)** is a language model trainer built on Erythro. Together they let you train and inspect dense and mixture-of-experts models on XLA.
 
-Both run directly through the [OpenXLA PJRT API](PJRT.md) on CPU and NVIDIA GPUs. **No Python, JAX or separate C++ adapter is required to train.** You can also inspect a model before installing a device plugin.
+Our goal is to reduce the time and compute it takes to find out whether a change to a language model helps. We want researchers and coding agents to be able to understand the training code, implement an idea and check the math before committing GPUs to a long run.
+
+## Why build a compiler and a trainer together?
+
+A model can produce the expected loss even when the next weight update is wrong. The problem might be in a generated gradient, the way work is split across devices or the optimizer state loaded from a checkpoint.
+
+With Erythro and Rill, you can follow one update from the model definition to the program XLA executes. You can find the first tensor where two implementations disagree, test a fix on small inputs and check that it holds across GPUs. Rill then lets you compare designs on the same examples and random seeds.
+
+## What’s in the repository
+
+Erythro traces tensor operations in Blood, differentiates the graph and lowers it to [StableHLO](https://openxla.org/stablehlo/spec). Rill uses Erythro to compile the training update and the held-out scorer. Both call XLA through the [PJRT C API](PJRT.md) directly from Blood. **The native training path runs on CPUs and NVIDIA GPUs without Python or JAX.**
+
+| Component | What you’ll find |
+| --- | --- |
+| [Erythro core](core/) | [Array operations and gradients](ARRAYS.md), graph transformations, sharding and the PJRT runtime. You can [use it without Rill](VALIDATION.md#use-erythro-without-the-decoder). |
+| [Erythro CLI](main.blood) | Commands to inspect graphs, check numerical results and probe devices. |
+| [Rill models](rill/model/) | [Dense and mixture-of-experts decoders](MOE.md), attention, routing, objectives and optimizers. [Follow one update through the source](rill/README.md#follow-an-update). |
+| [Rill trainer](rill/README.md) | Run planning, [paired comparisons](rill/README.md#compare-two-training-recipes), [routing traces](rill/README.md#observe-expert-routing) and [checkpoint recovery](rill/README.md#a-reproducible-edit). |
+| [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions or [typed native handlers](FFI.md). |
+| [Validation tools](VALIDATION.md) | Tools to [locate the first differing tensor](rill/README.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](rill/README.md#compare-two-builds-across-four-updates). |
+| [Benchmarks](benchmarks/) | Experiments on [expert load balancing](benchmarks/balance/README.md) and [coding agent effort](benchmarks/ate/SUITE.md). |
+| [Marin comparisons](integrations/levanter/README.md) | Optional Python comparisons with NumPy, JAX, Levanter and Grug, including [Belay architecture experiments](integrations/levanter/BELAY.md). |
+
+Rill supports two ways to train across devices on one host. [Data parallelism](rill/README.md#local-data-parallelism) splits the batch and keeps a full copy of the model on each device. For models that exceed one GPU’s memory, the [DeepSeek pipeline](rill/PIPELINE.md) splits layers across stages. Two GPUs in a stage can divide its routed experts between them. The last pair can also [split the output vocabulary](rill/PIPELINE.md#split-the-output-vocabulary).
+
+## What we’re investigating
+
+**Lower-precision training.** In [a Marin experiment](https://github.com/marin-community/marin/issues/13695#issuecomment-7892293451), the forward pass used four-bit activations and weights. The backward pass rounded the original values to eight bits. Erythro’s [NVFP4 and MXFP8 replay](integrations/levanter/NVFP4.md) checks which values produced each gradient and follows it through the first nonzero weight update. On a B200, all 90 matrix products in the [reduced optimizer test](integrations/levanter/NVFP4.md#measurements) matched the Blood reference. A separate test found a rounding difference of one FP32 unit in the last place. The optimizer ran on CPU. [The proposed GB200 experiment](https://github.com/marin-community/marin/issues/13695#issuecomment-8261833682) asks whether this check can catch an incorrect input to the backward pass with less GPU time than Marin’s trainer needs.
+
+**Training across GPUs.** Rill ran [seven updates on eight H100s](https://github.com/hammer/erythro/issues/17#issuecomment-8261147170) starting from the released 15.7B-parameter [DeepSeek-V2-Lite](rill/DEEPSEEK.md) weights. Each update used 1,024 sequences of 2,048 tokens from DCLM. In a [separate four-update run](https://github.com/hammer/erythro/issues/17#issuecomment-8260385200), recording expert routes left the final weights, Adam state and step counters unchanged.
+
+**Coding agent productivity.** The [ATE-Bench study](benchmarks/ate/SUITE.md) asks whether agents can complete correct experiments faster with Rill or [PithTrain](https://arxiv.org/abs/2605.31463). [Nine Rill edits](https://github.com/hammer/erythro/issues/17#issuecomment-8261176869) passed independent CPU replay. The [full comparison](https://github.com/hammer/erythro/issues/17#issuecomment-8261286562) remains open.
 
 ## Try it on CPU
 
-Does a penalty for uneven expert use help a mixture-of-experts model predict the next token? Try it on two source files from this repository. The experiment trains with and without the penalty for four paired seeds.
-
-On Linux x86-64, install [Blood 0.0.28 and the build tools](PJRT.md#build-and-run-on-linux-x86-64). The installer below downloads and verifies a CPU plugin containing XLA.
+On Linux x86-64, install [Blood 0.0.28, Clang 18 and the build tools](PJRT.md#build-and-run-on-linux-x86-64). You can inspect the full DeepSeek recipe without downloading weights or installing a device plugin.
 
 ```sh
 git clone https://github.com/hammer/erythro.git
 cd erythro
 blood build rill.main --release -o rill/run
+./rill/run plan rill/examples/deepseek-v2-lite.json
+```
+
+The plan reports 15,706,484,224 parameters. The FP32 weights and Adam state alone need 175.5 GiB per replica.
+
+To try training, run the same small model with and without a penalty for uneven expert use. The first command downloads and verifies the CPU plugin. The second uses two source files from this repository as training and validation data.
+
+```sh
 ./build_native.sh .pjrt
 ./rill/run compare .pjrt benchmarks/balance/code.json
 ```
 
-Read two fields in each pair of the JSON report.
+The [walkthrough](benchmarks/balance/README.md) explains how to read the expert counts and held-out loss.
 
-- **Did work spread out?** In `expert_counts`, divide the busiest expert’s count by the average count in that layer. A ratio near 1 means the experts shared the work evenly.
-- **Did predictions improve?** A negative `loss_delta` means the model with the penalty predicted the held-out text better.
+[Standalone tensor program](check_core.sh) · [Train on your own files](PJRT.md#train-a-mixture-of-experts-on-two-files) · [Run on NVIDIA GPUs](PLUGINS.md#nvidia)
 
-In the [original experiment](https://github.com/hammer/erythro/issues/11#issuecomment-8242630809), the average ratio fell from **1.61 to 1.41**. Predictions improved on **two of four seeds**. With only 252 scored tokens per seed, that leaves the effect on prediction uncertain. Try changing `candidate.balance` in [the recipe](benchmarks/balance/code.json) from `0.01` to `0.02` and repeat the comparison.
+## Origins
 
-## Why two libraries?
-
-When a trial lasts seconds, building the graph and checking an edit can take much of the research budget. Erythro lets you trace a new graph, compute its derivatives and inspect the resulting [StableHLO](https://openxla.org/stablehlo/spec) before committing GPU time. You can use [just the compiler and runtime](VALIDATION.md#use-erythro-without-the-decoder) for your own tensor program.
-
-Rill handles the experimental controls. It initializes parameters, shares examples between candidates, alternates run order and reports a result for each seed. You can [trace a token’s route](rill/README.md#observe-expert-routing), check a gradient, or [resume from the same optimizer state](rill/README.md#a-reproducible-edit).
-
-## Pick a starting point
-
-| Goal | Guide |
-| --- | --- |
-| Train on local data | [Rill](rill/README.md) · [Dense versus sparse](MOE.md) |
-| Split a model across GPUs | [DeepSeek-V2-Lite](rill/DEEPSEEK.md) · [Pipeline stages and expert ownership](rill/PIPELINE.md) |
-| Change a layer or optimizer | [Follow an update](rill/README.md#follow-an-update) · [Validate an edit](VALIDATION.md) |
-| Write a tensor program | [Arrays and gradients](ARRAYS.md) · [Run a graph](PJRT.md#use-pjrt-in-a-blood-workload) |
-| Replace a training kernel | [StableHLO and typed handlers](examples/kernels/README.md) · [Custom calls](FFI.md) · [H100 measurements](https://github.com/hammer/erythro/issues/16#issuecomment-8258507978) |
-| Run on GPUs | [Install a plugin](PLUGINS.md) · [Local data parallelism](rill/README.md#local-data-parallelism) · [cuDNN attention](rill/README.md#measure-gpu-performance) |
-| Measure iteration cost | [Reuse compiled programs](PJRT.md#reuse-compiled-programs) · [Compare coding agents](benchmarks/ate/SUITE.md) |
-
-Rill has two ways to use eight GPUs on one host. The [data-parallel example](https://github.com/hammer/erythro/issues/15#issuecomment-8244574473) gives every GPU a copy of the model and optimizer. For [DeepSeek-V2-Lite](https://github.com/hammer/erythro/issues/17#issuecomment-8258654162), each pair of GPUs trains a different group of layers and splits that group’s experts. This let Rill update the released 15.7-billion-parameter model on eight H100s. Try the [CPU comparison](rill/PIPELINE.md) first to check that your change survives a stage boundary and a restart.
-
-## Origins and independent comparisons
-
-[blax](https://github.com/esshka/blax) inspired Erythro’s from-scratch implementation. [PithTrain](https://arxiv.org/abs/2605.31463) inspired Rill’s focus on the effort an agent spends understanding and changing a trainer. The project grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230).
-
-[Optional Levanter and Belay research](integrations/levanter/README.md) includes the Python reference hosts, JAX checks, Grug comparisons, historical results and reproduction instructions. Start there to investigate whether a result transfers to Marin’s trainer. [Architecture rankings can differ](integrations/levanter/SEARCH.md#how-stable-are-the-rankings).
+The project grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired Erythro’s design. PithTrain inspired Rill’s focus on the effort it takes to change a trainer.

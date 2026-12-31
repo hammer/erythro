@@ -92,6 +92,6 @@ For a split input, pass the global shape, contiguous data and zero-based split d
 
 ## Runtime boundaries
 
-- The Erythro native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. Training replicates the state. We validated data parallelism on logical CPU devices and up to eight H100s on a single host.
+- The Erythro native trainer uses CPU. [Rill](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](rill/README.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](rill/PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
 - The [optional reference suite](integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

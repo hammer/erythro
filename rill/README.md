@@ -1,6 +1,6 @@
 # Rill
 
-Rill is a Blood training library for small dense and mixture-of-experts language models. Use it to test a model edit, inspect the actual expert choices for a training batch, and resume with the same optimizer state. It runs [Erythro](../README.md) graphs directly through PJRT.
+Rill is a Blood training library for dense and mixture-of-experts language models. Use it to test a model edit, inspect the actual expert choices for a training batch, and resume with the same optimizer state. It runs [Erythro](../README.md) graphs directly through PJRT.
 
 ## First run
 
@@ -199,4 +199,6 @@ The step report includes `gradient_norm` before clipping and `clip_scale`, the f
 
 Timing fields are monotonic nanoseconds. The update timer covers batch transfer, dispatch, optional prefetch, completion and reading step metrics. It excludes token validation, state replacement, writing traces, checkpointing and validation. The overall timer includes those activities and compilation but excludes process startup, plugin loading and report serialization.
 
-To use Rill in a separate workspace, copy `core/` and `rill/` and list `core`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). Both libraries expose the `erythro` namespace. [Rill’s manifest](package.blood) declares both dependencies. The native trainer also needs a [PJRT installation](../PJRT.md). The trainer supports local data parallelism. Model state sharding, expert parallelism and cross-host training remain outside Rill.
+To use Rill in a separate workspace, copy `core/` and `rill/` and list `core`, `rill/model` and `rill` as members in [workspace.blood](../workspace.blood). The core and model packages expose the `erythro` namespace. The trainer uses `rill`. [Rill’s manifest](package.blood) declares both dependencies. The native trainer also needs a [PJRT installation](../PJRT.md).
+
+Rill runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.
