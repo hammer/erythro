@@ -1,6 +1,6 @@
 # Train a mixture of experts without Grug
 
-The [Blood decoder](llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with the [CPU setup](README.md#try-it-on-cpu) and activate the environment.
+The [Blood decoder](llama.blood) can train a router and a bank of SwiGLU experts in every feed-forward block. Use this path to test routing, shared experts and mixed layer layouts. It needs no Marin checkout. Start with [direct PJRT](PJRT.md) for a JAX-free sweep or activate the [core CPU environment](README.md#try-it-on-cpu) for the commands below.
 
 ## Compare a dense and a sparse decoder
 
@@ -10,7 +10,7 @@ moe='{"compute":"fp32","model":{"hidden":8,"variants":{"moe_experts":4,"moe_top_
 python verify.py --through sweep --control "$dense" --config "$moe"
 ```
 
-Each sparse layer runs two 8-channel experts plus one always-on 8-channel branch. The dense layer runs 24 hidden channels. This matches the active SwiGLU width. The sparse model also pays for routing and holds four expert matrices per projection. Compare total parameters with `python query.py --config "$moe"` and report elapsed time alongside loss. The [sweep](VALIDATION.md) uses short synthetic sequences.
+Each sparse layer runs two 8-channel experts plus one always-on 8-channel branch. The dense layer runs 24 hidden channels. This matches the active SwiGLU width. The sparse model also pays for routing and holds four expert matrices per projection. Compare total parameters with `python query.py --config "$moe"` and report elapsed time alongside loss. The `moe` summary separates the full routed bank from the subset selected per token across all routed layers. Both counts exclude shared weights and router weights. The [sweep](VALIDATION.md) uses short synthetic sequences.
 
 To train on local bytes, use a vocabulary of at least 256 and pass separate training and validation files. The example consumes the first 3,072 bytes of one file and the first 128 of the other.
 

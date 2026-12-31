@@ -22,6 +22,19 @@ class QueryTests(unittest.TestCase):
             edited["parameters"], graph(changes | dict(scan_layers=True))["parameters"]
         )
 
+    def test_expert_footprint_counts_each_layer_once(self):
+        edits = dict(moe_experts=4, moe_top_k=2, moe_shared_hidden=8)
+        recipe = dict(model=dict(variants=edits, hidden=8))
+        flat = graph(recipe)["moe"]
+        self.assertEqual(flat, graph(recipe | dict(scan_layers=True))["moe"])
+        self.assertEqual(flat["active_ffn_width"], 24)
+        # Two routed layers, four experts, three SwiGLU projections of 16 by 8.
+        self.assertEqual(flat["bank_parameters"], 2 * 4 * 3 * 16 * 8)
+        edits["moe_dense_layers"] = 1
+        mixed = graph(recipe)["moe"]
+        self.assertEqual(mixed["routed_layers"], 1)
+        self.assertEqual(mixed["selected_bank_parameters_per_token"], 2 * 3 * 16 * 8)
+
     def test_report_invalid_graph_before_any_device_run(self):
         process = subprocess.run(
             [

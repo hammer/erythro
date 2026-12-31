@@ -58,13 +58,13 @@ def graph(recipe):
     config = read(BINARY, "config", spec)
     program = read(BINARY, "train", spec)
     model = config["model"].copy()
-    model.pop("variants")
+    variants = model.pop("variants")
     weights = [
         p
         for p in program["inputs"]
         if p["name"].endswith(".weight") and not p["name"].startswith(("mu/", "nu/"))
     ]
-    return dict(
+    summary = dict(
         model=model,
         compute=config["compute"],
         edits=edits,
@@ -74,6 +74,22 @@ def graph(recipe):
         loops=program["mlir"].count("stablehlo.while"),
         linked=[k for k, v in config.items() if k.startswith("linked_") and v],
     )
+
+    experts = variants["moe_experts"]
+    if experts:
+        bank = sum(
+            math.prod(p["shape"]) for p in weights if ".mlp.experts." in p["name"]
+        )
+        k = variants["moe_top_k"]
+        summary["moe"] = dict(
+            routed_layers=model["layers"] - variants["moe_dense_layers"],
+            experts=experts,
+            top_k=k,
+            bank_parameters=bank,
+            selected_bank_parameters_per_token=bank // experts * k,
+            active_ffn_width=k * model["hidden"] + variants["moe_shared_hidden"],
+        )
+    return summary
 
 
 if __name__ == "__main__":

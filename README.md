@@ -2,13 +2,24 @@
 
 **Can a faster graph compiler shorten the time between a model edit and its first useful result?**
 
-Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It builds a model, differentiates it, and sends a [StableHLO](https://openxla.org/stablehlo/spec) program to XLA. On CPU you can define a dense model in Blood, train it and score held-out examples without installing Marin or Grug. The two-layer decoder comes from [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter). On eight H100s it runs the dense [Marin Belay vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69) training step. [blax](https://github.com/esshka/blax) inspired the project. Erythro was written from scratch.
+Erythro is an experimental array compiler written in [Blood](https://blood-lang.org/). It builds a model, differentiates it, and sends a [StableHLO](https://openxla.org/stablehlo/spec) program to XLA. You can define a dense or mixture-of-experts (MoE) decoder in Blood, train it and score held-out examples on CPU without installing JAX, Marin or Grug. The two-layer decoder comes from [Levanter](https://github.com/marin-community/marin/tree/a9e370a0e9b5387d62db5ef94c296e5eff354b26/lib/levanter). On eight H100s it runs the dense [Marin Belay vanilla-d512](https://github.com/marin-community/marin/blob/1cc084d40a63918dadf813c4db8e530d4309bbd5/experiments/grug/fast_track/belay_tracks.py#L33-L69) training step. [blax](https://github.com/esshka/blax) inspired the project. Erythro was written from scratch.
 
-[Run a first example](#try-it-on-cpu) · [Validate an edit](VALIDATION.md) · [Measure agent effort](AGENTBENCH.md) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
+[Run without JAX](PJRT.md) · [Try an MoE](MOE.md) · [Use JAX on CPU](#try-it-on-cpu) · [Validate an edit](VALIDATION.md) · [Measure agent effort](AGENTBENCH.md) · [Reproduce Belay](BELAY.md) · [Compare architectures](SEARCH.md) · [Read the experiment log](https://github.com/hammer/erythro/issues/9) · [Follow the Marin port](https://github.com/marin-community/marin-logbooks/issues/230)
+
+## Choose the smallest experiment that answers your question
+
+| Goal | Entry point | Required runtime |
+| --- | --- | --- |
+| Inspect a proposed edit and count expert parameters | [Query the graph](VALIDATION.md) | Blood and Python |
+| Train and score a single-device dense or sparse decoder | [Direct PJRT](PJRT.md) · [MoE recipes](MOE.md) | Blood, NumPy, ml-dtypes and a PJRT plugin |
+| Change how devices exchange tokens, measure drops or substitute a kernel | [Expert dispatch](EXPERTS.md) · [Reference kernels](reference_kernels.py) | Core JAX environment |
+| Confirm a candidate against Marin or reproduce the H100 comparison | [Paired search](SEARCH.md) · [Belay](BELAY.md) | JAX and the pinned Grug checkout |
+
+The standalone decoder gathers selected expert weights. The sharded block sends activations to expert owners. They are separate experiments. The [implementation log](https://github.com/hammer/erythro/issues/10) tracks how much time each path saves.
 
 ## Can it pick the right architecture sooner?
 
-**Keep Grug as the deciding trainer.** Grug is Marin’s JAX implementation. Erythro can screen dense variants, compare individual updates and test kernel changes. Both paths use JAX’s device runtime and XLA. Several of the fastest Erythro configurations also import Grug’s kernels.
+**Keep Grug as the deciding trainer.** Grug is Marin’s JAX implementation. Use standalone Erythro to screen variants and compare individual updates. The paired experiments below use JAX’s device runtime and XLA. Several of the fastest GPU configurations also import Grug’s kernels.
 
 The [architecture experiment](SEARCH.md) trains six small models on Levanter source code. It scores each on held-out test files. In the [first sweep](https://github.com/hammer/erythro/issues/9#issuecomment-8239667783) Erythro and Grug agreed on all 15 pairwise choices. With [a different seed](https://github.com/hammer/erythro/issues/9#issuecomment-8239881206) they agreed on nine. Grug preferred the attention output gate. Erythro narrowly preferred the base model. The two sweeps each took about 56 seconds per trainer on eight H100s. Repeating Grug changed two rankings even at fixed seed. Carry several finalists into confirmation runs.
 
@@ -48,7 +59,7 @@ For a smaller footprint, a follow-up with the layer loop and a 4,096-column tile
 
 ## Try it on CPU
 
-Use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, Python 3.12 and uv. The core example needs no Marin checkout, pretrained weights, GPU or cloud account.
+For the JAX-free setup, follow [the direct PJRT guide](PJRT.md). For the core JAX environment, use Linux x86-64, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18, Python 3.12 and uv. The core example needs no Marin checkout, pretrained weights, GPU or cloud account.
 
 ```sh
 git clone https://github.com/hammer/erythro.git
@@ -92,9 +103,10 @@ Look for two `stablehlo.while` operations. The first walks the layers forward, s
 flowchart TD
   A["Blood model and optimizer"] --> B["Typed equations and derivatives"]
   B --> C["StableHLO with mesh layouts"]
-  C -->|Built-in attention| D["XLA compilation"]
+  C -->|Built-in kernels| H["PJRT C API or JAX runtime"]
+  H --> D["XLA compilation"]
   C -->|Linked kernels| E["MLIR linker"]
-  F["Grug attention, loss and embedding derivative via JAX"] --> E
+  F["Independent or Grug kernels via JAX"] --> E
   E --> D
   D --> G["Reusable executable on CPU or GPU"]
 ```
@@ -104,7 +116,7 @@ flowchart TD
 | [Tracing](trace.blood) and [differentiation](autodiff.blood) | Tensor handles refer to equations in a scoped tape. Reverse mode sums contributions where values are reused. Forward mode transposes the pullback again. |
 | [Batching](program.blood), [layer scan](layer_scan.blood) and [update loop](scan.blood) | Map the same leading axis over operands, differentiate a uniform layer stack, or repeat an already differentiated optimizer step over batches. |
 | [Decoder](llama.blood) and [training](training.blood) | Packed examples, rotary positions, grouped queries, weighted cross-entropy, gradient accumulation, clipping and scheduled AdamW. |
-| [Lowering](stablehlo.blood), [sharding](sharding.blood) and [runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to jaxlib. Donated state buffers must be replaced with returned buffers. |
+| [Lowering](stablehlo.blood), [sharding](sharding.blood), [direct PJRT](direct.py) and [JAX runtime](host.py) | Build the module, describe layouts, check buffers and hand the program to the selected runtime. Donated state buffers must be replaced with returned buffers. |
 | [Kernel calls](packed.blood), [linker](linker.py), [Grug adapters](packed.py) and [independent check](check_attention.py) | Link the selected Grug forward and backward functions, then check outputs and all three gradients against NumPy. |
 
 For smaller workloads, see [Snowball expert routing](snowball.blood), [Mochi policy loss and Muon](workloads.blood), and the [original Levanter CPU results](RESULTS.md) with their [own pinned checkout](REPRODUCE.md).
@@ -113,4 +125,4 @@ For smaller workloads, see [Snowball expert routing](snowball.blood), [Mochi pol
 
 The examples use static shapes and trusted inputs. The paired Belay trainer runs in one process. The [distributed runtime](ARRAYS.md) has exercised a donated update, embedding gradients and a small decoder across two hosts. Use valid token IDs and contiguous documents with distinct segment IDs for linked FA4. The first-order layer loop is specific to a uniform decoder stack. General Python tracing, arbitrary loop differentiation, multi-host Belay training, distributed checkpoints and a full MoE Belay run remain open.
 
-Blood is pre-alpha. The runtime and linker use version-sensitive JAX and MLIR interfaces. Use [the pinned setup](BELAY.md) for comparisons. [Issue #1](https://github.com/hammer/erythro/issues/1) tracks training and validation on the actual Belay data.
+Blood is pre-alpha. The direct adapter pins the OpenXLA C API. The JAX runtime and kernel linker use version-sensitive JAX and MLIR interfaces. Use [the pinned setup](BELAY.md) for comparisons. [Issue #1](https://github.com/hammer/erythro/issues/1) tracks training and validation on the actual Belay data.
