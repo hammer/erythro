@@ -58,6 +58,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         }
         return
     }
+    if name is "expert-bench" | "expert-bench-cuda" {
+        let .Some(dir) = std.sys.Env.arg(1) else { fail Usage.InvalidTraining }
+        let q = std.json.decode<ExpertRequest>(std.sys.Env.arg(2) ?? "{}")?
+        let gpu = name == "expert-bench-cuda"
+        provide { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Clock.Live } {
+            let p = if gpu { open_cuda_pjrt(dir)? } else { open_pjrt(dir)? }
+            defer close_pjrt(move p)
+            expert_bench(p, q, gpu)?
+        }
+        return
+    }
     if name == "fmha-check-cuda" {
         let dir = std.sys.Env.arg(1) ?? ""
         if dir.is_empty() || std.sys.Env.arg(2) is .Some(_) {

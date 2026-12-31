@@ -43,3 +43,22 @@ For small projections the decoder gathers the selected weights. Once `tokens × 
 The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./erythro expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
 
 The `balance` setting adds a training penalty for uneven routing. This decoder uses no capacity drop or carried balancing bias. The [expert-parallel block](integrations/levanter/EXPERTS.md) covers inter-device dispatch and capacity experiments separately. Sharding weights over the batch mesh in the decoder does not provide that dispatch.
+
+### Time the local expert bank
+
+Build both commands as above and install NumPy. The [comparison](benchmarks/experts/compare.py) runs 2,048 tokens with 64 experts and six selections per token. It checks the output and five gradients against an independent FP32 calculation for normal, skewed and heavily concentrated loads. In the third case 58 idle experts must have exactly zero gradients. The native check separately exercises groups of 1, 31, 32, 33 and 97 rows.
+
+```sh
+OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py --bf16 --gather
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py --bf16 --cuda --gather --torch
+```
+
+Use `--pjrt-dir DIR` for an alternative plugin directory. The optional `--torch` comparison requires PyTorch with `torch._grouped_mm` and its gradient. The CPU control works with 2.9.1. For the CUDA control use a matching CUDA build on Hopper or newer with BF16 and widths divisible by 16. Omit `--gather` before increasing the dimensions. That implementation can exceed device memory.
+
+Times include stable sorting, local dispatch, all three projections, restoration of the original slot order, the weighted sum and backward pass. Routes and scaling factors are inputs. Measurements exclude router selection, inter-device exchange, compilation and host transfers. Both paths synchronize after every sample and return FP32 gradients. PyTorch runs eagerly and retains activations. Blood traces the block with rematerialization. The two GPU memory counters report allocator-specific peaks.
+
+To include routing, attention, the loss and AdamW, time a full BF16 update in Rill. Review the first update separately and check that the final validation counts sum to 1,024 for each of the two layers. On GPU use `train-cuda`.
+
+```sh
+./rill/run train .pjrt '{"training":{"model":{"batch":4,"length":128,"width":128,"heads":4,"kv_heads":2,"layers":2,"hidden":64,"vocab":256,"variants":{"moe_experts":8,"moe_top_k":2,"moe_shared_hidden":128}},"compute":"bf16","donate":true,"audit":true},"trial":{"steps":5,"seeds":[17]}}'
+```

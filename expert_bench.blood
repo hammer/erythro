@@ -1,0 +1,105 @@
+namespace erythro
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExpertRequest {
+    probe: ExpertProbe
+    warmup: u64 = 3
+    samples: u64 = 10
+}
+
+@derive(std.Json)
+priv struct ExpertStats {
+    trace_ns: u64
+    compile_ns: u64
+    first_ns: u64
+    samples_ns: Vec<u64>
+    peak_bytes: Vec<u64>
+}
+
+// The comparison driver streams one batch in expert-bank artifact order.
+// Keep the inputs on-device. Synchronize, then release every set of
+// outputs before launching the next sample. Copy only the final result.
+priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio, std.sys.Clock } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    let c = q.probe
+    if c.tokens == 0 || c.width == 0 || c.hidden == 0 || c.k == 0 || c.k > c.experts || c.experts > 2147483647 || c.tokens > 2147483616 / c.k || q.samples == 0 {
+        fail PjrtError.InvalidTrial
+    }
+    let trace = std.sys.Clock.now()
+    let graph = provide { Trace.Local } { c.program().lower() }
+    let compile = std.sys.Clock.now()
+    let program = p.prepare(graph)?
+    let compile_ns = std.sys.Clock.now() - compile
+    let feed: Map<str, u64> = Map.new()
+    for port in program.inputs {
+        let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
+        if port.name == "ids" {
+            let r = std.bytes.Reader.new(data)
+            for _ in 0..volume(port.shape) {
+                let .Some(id) = r.i32_le() else { fail PjrtError.InvalidFeed }
+                if id < 0 || id >= c.experts.to_i32() { fail PjrtError.InvalidFeed }
+            }
+        }
+        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, -1, port.dtype)?)
+    }
+    let first = std.sys.Clock.now()
+    let results = p.execute(program, feed)?
+    let first_ns = std.sys.Clock.now() - first
+    let samples_ns: Vec<u64> = []
+    for i in 0..(q.warmup + q.samples) {
+        p.keep(feed)?
+        let start = std.sys.Clock.now()
+        results = p.execute(program, feed)?
+        let duration = std.sys.Clock.now() - start
+        if i >= q.warmup { samples_ns.push(duration) }
+    }
+    let stats = ExpertStats {
+        trace_ns: compile - trace, compile_ns, first_ns, samples_ns,
+        peak_bytes: if gpu { p.peak_bytes(1)? } else { [] }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
+    for port in program.outputs {
+        let id = get_buffer(results, port.name)?
+        std.sys.Stdio.write_out(p.read_bytes(id, port.shape, port.dtype)?)?
+    }
+    p.keep(Map.new())?
+}
+
+// The first top-k slot contributes 97 rows to one expert. Permuting the
+// second slots yields groups of 1, 31, 32, 33 and leaves one expert idle.
+priv fn check_expert_tiles(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    let c = ExpertProbe { tokens: 97, width: 5, hidden: 7, k: 2, experts: 6 }
+    let grouped = provide { Trace.Local } { c.program().lower() }
+    c.gather = true
+    let gathered = provide { Trace.Local } { c.program().lower() }
+    let step = p.prepare(grouped)?
+    let oracle = p.prepare(gathered)?
+    let ids: Vec<i32> = []
+    for i in 0..c.tokens {
+        ids.push(4)
+        let j = (i * 43) % c.tokens
+        ids.push(if j == 0 { 0 } else if j < 32 { 1 } else if j < 64 { 2 } else { 3 })
+    }
+    let rng = std.rand.seeded(2509)
+    let feed: Map<str, u64> = Map.new()
+    for port in step.inputs {
+        if port.name == "ids" {
+            feed.insert("ids", p.put_i32(port.shape, ids)?)
+        } else {
+            let values = Vec.with_capacity<f32>(volume(port.shape))
+            for _ in 0..volume(port.shape) { values.push(rng.normal_f32() * 0.5) }
+            feed.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+        }
+    }
+    let actual = p.execute(step, feed)?
+    let reference = p.execute(oracle, feed)?
+    for port in step.outputs {
+        let a = p.read_f32(get_buffer(actual, port.name)?, port.shape)?
+        let b = p.read_f32(get_buffer(reference, port.name)?, port.shape)?
+        for i in 0..a.len() {
+            let d = a[i] - b[i]
+            assert d * d <= 4e-10 * (1.0 + b[i] * b[i])
+        }
+    }
+    p.keep(Map.new())?
+}
