@@ -84,6 +84,7 @@ jobs:
           blood build rill.main --release -o rill/run
           g++ -std=c++17 -shared -fPIC -isystem "$include" examples/kernels/embedding.cc -o "$RUNNER_TEMP/embedding.so"
           ./check_kernels.sh "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/embedding.so"
+          ./check_linker.sh "$RUNNER_TEMP/pjrt" "$include"
           env -i PATH=/nonexistent ./erythro native-ffi "$RUNNER_TEMP/pjrt" "$RUNNER_TEMP/libgate.so"
       - name: Compare a decoder edit and run the reference suite
         if: matrix.suite == 'JAX comparisons'

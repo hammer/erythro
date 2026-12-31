@@ -8,6 +8,9 @@ pub struct FfiBinding {
     handler: str
     @std.Json(omit_empty)
     options: Option<FfiOptions> = .None
+    // Files that can affect the implementation without changing the handler.
+    @std.Json(omit_empty)
+    dependencies: Vec<str> = []
 }
 
 /// Choose a file containing a StableHLO function or a shared library and export.
@@ -36,6 +39,12 @@ pub fn kernel_binding_error(bindings: Vec<KernelBinding>) -> Option<str> {
             if !f.library.contains("/") || !valid_symbol(f.handler) {
                 return .Some("provide an explicit library path and handler for @${b.symbol}")
             }
+            let paths: Set<str> = Set.new()
+            for path in f.dependencies {
+                if path.is_empty() || path == f.library || !paths.insert(path.clone()) {
+                    return .Some("provide distinct, nonempty dependency paths for @${b.symbol}")
+                }
+            }
         }
     }
     .None
@@ -57,6 +66,38 @@ priv struct KernelHandler { symbol: str, binding: FfiBinding, target: str }
 pub struct LinkedProgram {
     graph: Artifact
     priv handlers: Vec<KernelHandler> = []
+    priv files: Map<str, u64> = Map.new()
+}
+
+// Fingerprint declared files without loading code or invoking the dynamic loader.
+priv fn file_digest(path: str) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read FFI library or dependency $path")
+            fail err
+        }
+    }
+    std.hash.fnv1a_from(std.hash.FNV_BASIS, bytes)
+}
+
+priv fn intern_file(mut files: Map<str, u64>, path: str) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if files.lookup(path) is .Some(id) { return id }
+    let id = file_digest(path)?
+    files.insert(path.clone(), id)
+    id
+}
+
+priv fn handler_id(mut files: Map<str, u64>, binding: FfiBinding) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let id = intern_file(mut files, binding.library)?
+    for path in binding.dependencies {
+        let version = intern_file(mut files, path)?
+        let member: Vec<u8> = []
+        member.push_u64_le(path.len())
+        member.push_str(path)
+        member.push_u64_le(version)
+        id = std.hash.fnv1a_from(id, member)
+    }
+    id
 }
 
 /// Resolve files at planning time. Only execution loads the trusted shared library.
@@ -80,24 +121,10 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
     }
     let kernels: Vec<Kernel> = []
     let handlers: Vec<KernelHandler> = []
-    let libraries: Map<str, u64> = Map.new()
+    let files: Map<str, u64> = Map.new()
     for b in bindings {
         if b.ffi is .Some(f) {
-            // Include the handler and library bytes in the compiled target name
-            // so a rebuilt handler changes the graph and checkpoint identity.
-            let id = if libraries.lookup(f.library) is .Some(saved) {
-                saved
-            } else {
-                let bytes = std.sys.Fs.read(f.library) catch {
-                    err => {
-                        std.sys.Stdio.eprintln("cannot read FFI library ${f.library} for @${b.symbol}")
-                        fail err
-                    }
-                }
-                let digest = std.hash.fnv1a_from(std.hash.FNV_BASIS, bytes)
-                libraries.insert(f.library.clone(), digest)
-                digest
-            }
+            let id = handler_id(mut files, f)?
             let target = "erythro_${f.handler}_$id"
             kernels.push(.Ffi(b.symbol.clone(), target.clone(), f.options.clone() ?? FfiOptions {}))
             handlers.push(KernelHandler { symbol: b.symbol.clone(), binding: f.clone(), target })
@@ -112,7 +139,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
         }
     }
     match link_artifact(a, kernels) {
-        .Ok(graph) => LinkedProgram { graph, handlers }
+        .Ok(graph) => LinkedProgram { graph, handlers, files }
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)
             fail PjrtError.InvalidTrial
@@ -120,7 +147,25 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
     }
 }
 
-pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+// Keep one version per path for a client's lifetime. dlopen can return a
+// previously loaded object after a rebuild at the same path.
+priv fn remember_file(mut files: Map<str, u64>, path: str, version: u64) -> bool {
+    if files.lookup(path) is .Some(registered) { return registered == version }
+    files.insert(path.clone(), version)
+    true
+}
+
+priv fn check_versions(p: Pjrt, files: Map<str, u64>) needs { std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.sys.IoError } {
+    for path in files.keys_view() {
+        let current = file_digest(path)?
+        if files.lookup(path) != .Some(current) || !(p.pool.with { mut state => remember_file(mut state.linked_files, path, current) }) {
+            std.sys.Stdio.eprintln("FFI library or dependency changed at $path, restart the process")
+            fail PjrtError.InvalidTrial
+        }
+    }
+}
+
+pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for h in program.handlers {
         if h.symbol != "embedding_vjp" {
             for axis in program.graph.mesh {
@@ -136,6 +181,7 @@ pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs
             fail PjrtError.InvalidTrial
         }
     }
+    check_versions(p, program.files)?
     for h in program.handlers {
         p.register_ffi(h.binding.library, h.binding.handler, h.target)?
     }

@@ -64,7 +64,31 @@ Use one device and a matching platform. Handlers must validate shapes and dtypes
 
 List minor-to-major permutations for each input and then each result. Attributes use F32 and I64. An alias requires one result of the same shape, dtype and layout as the specified input. Declare the backward handler separately. For this gate the pullback uses the same attributes, layouts `[[0,1],[0],[0],[0,1],[0,1],[0]]` and no alias. It takes the three original inputs and a matrix cotangent, then returns the matrix and weight gradients. Run [the FFI checks](../../FFI.md#register-a-kernel-through-pjrt) to exercise the gate through both call paths.
 
-Changes to library bytes affect the graph fingerprint. Keep libraries immutable during a run and start a fresh process after rebuilding. The fingerprint covers the file itself and excludes its transitive dependencies. Registering a handler disables executable caching for that client.
+## Reuse after a rebuild
+
+For a dynamically linked handler, list each dependency that can change the calculation. Use the actual file paths the loader resolves on this host. For example, this binding fingerprints a wrapper and its embedding implementation.
+
+```json
+{
+  "symbol": "embedding_vjp",
+  "ffi": {
+    "platform": "cpu",
+    "library": "./wrapper.so",
+    "handler": "dispatch",
+    "dependencies": ["./libtable.so"]
+  }
+}
+```
+
+`plan` reads the handler and listed files without loading them. Changing their bytes changes the graph identity and invalidates earlier checkpoints. Before registration the client rechecks those files and rejects a different fingerprint at an already used path. The fingerprint detects changes in trusted inputs. It cannot verify provenance or discover dependencies. List transitive dependencies as well. An unlisted library can silently change an update without changing the graph. Keep files immutable during execution, pin the loader environment and restart the process after each rebuild. XLA retains registered handlers until process exit.
+
+To measure restart costs on CPU, build Rill, then run the following with the same XLA headers used for the example handler.
+
+```sh
+./check_linker.sh .pjrt "$include"
+```
+
+This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Rill’s combined trace and compile time in milliseconds. Linked StableHLO can reuse the executable cache. Registering an FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
 
 ## Use the linker from Blood
 

@@ -17,6 +17,7 @@ priv struct Pool {
     pending: Map<u64, PendingStep> = Map.new()
     next: u64 = 1
     handlers: Map<str, str> = Map.new()
+    linked_files: Map<str, u64> = Map.new()
 }
 
 pub linear struct Pjrt {

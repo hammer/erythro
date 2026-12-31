@@ -123,3 +123,30 @@ test "FFI wrapper rejects malformed layouts, incompatible aliases and repeated a
     sig.outputs.push("tensor<5xf32>")
     assert ffi_wrapper(sig, "gate_vjp", FfiOptions { alias: .Some(0) }).is_err()
 }
+
+test "declared FFI dependency bytes invalidate both resolved graphs and an active client path" {
+    let f = FfiBinding {
+        platform: "cpu", library: "./kernel.so", handler: "gate"
+        dependencies: ["./first.so", "./second.so"]
+    }
+    let a = provide { Trace.Local } { partitioned_pullbacks() }
+    let bindings: Vec<KernelBinding> = [
+        KernelBinding { symbol: "pull", ffi: .Some(f.clone()) },
+        KernelBinding { symbol: "pull_extra", ffi: .Some(f.clone()) }
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write(f.library, [10, 20])?
+        std.sys.Fs.write(f.dependencies[0], [3, 4])?
+        std.sys.Fs.write(f.dependencies[1], [5, 6])?
+        let original = link_files(a.clone(), bindings)?
+        let loaded: Map<str, u64> = Map.new()
+        for path in original.files.keys_view() {
+            assert remember_file(mut loaded, path, file_digest(path)?)
+        }
+        std.sys.Fs.write(f.dependencies[1], [7, 6])?
+        let rebuilt = link_files(move a, bindings)?
+        assert rebuilt.graph.mlir != original.graph.mlir
+        assert remember_file(mut loaded, f.library, file_digest(f.library)?)
+        assert !remember_file(mut loaded, f.dependencies[1], file_digest(f.dependencies[1])?)
+    }
+}
