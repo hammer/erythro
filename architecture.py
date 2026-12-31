@@ -66,15 +66,6 @@ def batches(options, mesh, source):
     return [belay.batch_on_mesh(belay.example(row, 0), mesh) for row in [*rows, test]]
 
 
-def named_adam(state, scan):
-    """Project the trainable subset of dense Grug AdamW state to Blood ports."""
-    adam = state.opt_state.inner_state[1]
-    result = belay.named(state.params, scan)
-    for name, block in (("mu", adam.mu), ("nu", adam.nu)):
-        result.update({f"{name}/{k}": v for k, v in belay.named(block, scan).items()})
-    return result | dict(step=state.step.astype(jnp.float32))
-
-
 def state_projection(params, scan):
     """Invert the dense parameter permutation by transposing its linear map."""
 
@@ -115,10 +106,10 @@ def run_candidate(engine, options, mesh, data):
             "the independent runner requires a static candidate and its own data"
         )
     start = perf_counter()
-    m, config, peak = belay.dense_recipe(options, mesh)
+    m, config, optimizer_config = belay.dense_recipe(options, mesh)
     dtype = jnp.bfloat16 if options.compute == "bf16" else jnp.float32
     mp = jmp.Policy(jnp.float32, dtype, dtype)
-    opt = belay.AdamConfig(learning_rate=peak).build(belay.STEPS)
+    opt = optimizer_config.build(belay.STEPS)
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
     state = jax.jit(
         lambda k: belay.train.initial_state(m, optimizer=opt, mp=mp, key=k)
@@ -147,7 +138,7 @@ def run_candidate(engine, options, mesh, data):
         scan = options.scan_layers
         params = state.params
         names, restore = state_projection(params, scan)
-        weights = jax.jit(lambda s: named_adam(s, scan))(state)
+        weights = jax.jit(lambda s: belay.named_state(s, scan))(state)
         slots = {p.name: i for i, p in enumerate(step.inputs)}
         updates = [
             (slots[p.name], i) for i, p in enumerate(step.outputs) if p.name in weights

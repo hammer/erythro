@@ -1,0 +1,153 @@
+namespace erythro
+
+/// Grug's three optimizer groups for dense Belay candidates.
+@derive(std.Json)
+pub struct Hyperball {
+    adam_lr: f32
+    momentum: f32 = 0.95
+    muon_eps: f32 = 1.0e-8
+    gate_decay: f32 = 0.02
+    schedule: str = "linear"
+    power: f32 = 0.0
+}
+
+@derive(Copy)
+priv enum HyperballGroup { MuonH, AdamH, Adam, Gate }
+
+priv fn optimizer_group(name: str) -> HyperballGroup {
+    if name is "lm_head.weight" { return .AdamH }
+    if name.ends_with(".attn_gate.weight") { return .Gate }
+    if name is "model.embed_tokens.weight" || name.ends_with("norm.weight") || name.contains(".sconv_") {
+        return .Adam
+    }
+    assert name.contains("_gated_norm.") || name.ends_with("_proj.weight")
+    .MuonH
+}
+
+priv fn hyperball_rate(index: Tensor, peak: f32, a: Adam, h: Hyperball, power: f32) -> Tensor needs { Trace } {
+    assert a.steps > a.warmup && peak > 0.0 && a.min_ratio >= 0.0 && a.min_ratio <= 1.0
+    let elapsed = index.sub(scalar(a.warmup.to_f32()))
+    let frac = elapsed.div(scalar((a.steps - a.warmup).to_f32()))
+    let one = scalar(1.0)
+    let t = frac.lt(one).choose(frac, one)
+    let t = t.lt(scalar(0.0)).choose(scalar(0.0), t)
+    let factor = if power > 0.0 {
+        one.sub(t.pow(scalar(power)))
+    } else if h.schedule is "cosine" {
+        t.scale(3.141592653589793).cos().shift(1.0).scale(0.5)
+    } else { one.sub(t) }
+    let rate = factor.scale(peak * (1.0 - a.min_ratio)).shift(peak * a.min_ratio)
+    if a.warmup == 0 { return rate }
+    elapsed.lt(scalar(0.0)).choose(index.scale(peak / a.warmup.to_f32()), rate)
+}
+
+priv fn norm_slice(x: Tensor) -> Tensor needs { Trace } {
+    assert x.rank() >= 2 && x.dtype() is .F32
+    let rows: u64 = if x.rank() == 2 { 0 } else { 1 }
+    let keep = axes(rows)
+    let size = x.mul(x).sum_axes(without(axes(x.rank()), keep)).sqrt()
+    size.expand(x.shape(), keep)
+}
+
+priv fn safe_norm(x: Tensor) -> Tensor needs { Trace } {
+    let d = norm_slice(x)
+    let eps = d.fill(1.0e-10)
+    d.lt(eps).choose(eps, d)
+}
+
+/// Preserve one Frobenius norm per layer. Match the order of scaling and
+/// projection used by each Grug transform before Optax applies the delta.
+priv fn project(w: Tensor, direction: Tensor, rate: Tensor, kind: HyperballGroup) -> Tensor needs { Trace } {
+    let length = norm_slice(w)
+    let size = safe_norm(direction)
+    let lr = rate.expand(w.shape(), [])
+    let delta = if kind is .MuonH {
+        lr.mul(direction).mul(length).div(size)
+    } else {
+        direction.mul(lr.mul(length).div(size))
+    }
+    let moved = w.sub(delta)
+    let result = moved.div(safe_norm(moved)).mul(length)
+    w.add(result.sub(w))
+}
+
+/// Erythro stores the transpose of each Grug weight. Transpose back before
+/// Newton-Schulz so even square matrices use the same Gram orientation.
+priv fn muon_direction(g: Tensor, buffer: Tensor, h: Hyperball) -> Tensor needs { Trace } {
+    let stack = buffer.scale(h.momentum).add(g).t()
+    let s = stack.shape()
+    let ratio = s[s.len() - 1].to_f32() / s[s.len() - 2].to_f32()
+    let scale = if ratio > 1.0 { std.f32.sqrt(ratio) } else { 1.0 }
+    orthogonalize(stack, h.muon_eps).t().scale(scale)
+}
+
+priv fn hyperball_step(names: Vec<str>, params: Vec<Tensor>, grads: Vec<Tensor>, a: Adam, h: Hyperball) -> Vec<Output> needs { Trace } {
+    assert a.clip == 0.0 && a.decay == 0.0 && a.eps > 0.0
+    assert a.b1 >= 0.0 && a.b1 < 1.0 && a.b2 >= 0.0 && a.b2 < 1.0
+    assert a.warmup < a.steps
+    assert h.schedule is "linear" | "cosine"
+    assert h.muon_eps > 0.0 && h.gate_decay >= 0.0
+    assert h.momentum >= 0.0 && h.momentum < 1.0 && h.power >= 0.0
+    let index = input("step", [], .F32)
+    let count = index.shift(1.0)
+    let matrix_lr = hyperball_rate(index, a.lr, a, h, h.power)
+    let adam_lr = hyperball_rate(index, h.adam_lr, a, h, 0.0)
+    let out: Vec<Output> = [count.named("step"), matrix_lr.named("lr"), adam_lr.named("adam_lr")]
+    let first_bias = scalar(1.0).sub(scalar(a.b1.to_f32()).pow(count))
+    let second_bias = scalar(1.0).sub(scalar(a.b2.to_f32()).pow(count))
+    let total = scalar(0.0)
+    for i in 0..names.len() {
+        let name = names[i]
+        let w = params[i]
+        let g = grads[i]
+        total = total.add(g.mul(g).total())
+        let size = w.shape()
+        let kind = optimizer_group(name)
+        if kind is .MuonH {
+            let previous = input("mu/$name", size, .F32)
+            let momentum = previous.scale(h.momentum).add(g)
+            let direction = muon_direction(g, momentum, h)
+            out.push(momentum.named("mu/$name"))
+            out.push(project(w, direction, matrix_lr, kind).named(name))
+            continue
+        }
+        let d = adam_direction(a, name, g, first_bias, second_bias)
+        let direction = d.update
+        out.push(d.first.named("mu/$name"))
+        out.push(d.second.named("nu/$name"))
+        if kind is .AdamH {
+            out.push(project(w, direction, matrix_lr, kind).named(name))
+        } else {
+            if kind is .Gate {
+                let anneal = scalar(1.0).sub(index.div(scalar(a.steps.to_f32())))
+                let decay = anneal.lt(scalar(0.0)).choose(scalar(0.0), anneal).scale(h.gate_decay)
+                direction = direction.add(w.mul(decay.expand(size, [])))
+            }
+            out.push(w.sub(direction.mul(adam_lr.expand(size, []))).named(name))
+        }
+    }
+    out.push(total.sqrt().named("grad_norm"))
+    out
+}
+
+/// Evaluate an optimizer independently of the model producing its gradients.
+@derive(std.Json)
+pub struct HyperballInput { name: str, shape: Vec<u64> }
+
+@derive(std.Json)
+pub struct HyperballProbe { params: Vec<HyperballInput>, optimizer: Adam }
+
+pub fn HyperballProbe.compile(spec: HyperballProbe) -> Artifact needs { Trace } {
+    let names: Vec<str> = []
+    let params: Vec<Tensor> = []
+    let grads: Vec<Tensor> = []
+    for port in spec.params {
+        names.push(port.name.clone())
+        params.push(input(port.name, port.shape, .F32))
+        grads.push(input("grad/${port.name}", port.shape, .F32))
+    }
+    if spec.optimizer.hyperball is .Some(h) {
+        return freeze(hyperball_step(names, params, grads, spec.optimizer, h)).lower()
+    }
+    assert false
+}

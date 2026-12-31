@@ -244,8 +244,9 @@ pub fn Llama.loss_and_grad(c: Llama, precision: Precision) -> Program needs { Tr
 
 /// AdamW uses the incoming update index for the schedule and the incremented
 /// index for bias correction. The defaults are for Belay vanilla-d512.
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct Adam {
+    hyperball: Option<Hyperball> = .None
     lr: f32 = 0.002287682214301563
     b1: f64 = 0.9
     b2: f64 = 0.95
@@ -271,9 +272,24 @@ priv fn Adam.rate(a: Adam, index: Tensor) -> Tensor needs { Trace } {
     elapsed.lt(scalar(0.0)).choose(warm, decay)
 }
 
+@derive(Copy)
+priv struct AdamDirection { first: Tensor, second: Tensor, update: Tensor }
+
+priv fn adam_direction(a: Adam, name: str, g: Tensor, bc1: Tensor, bc2: Tensor) -> AdamDirection needs { Trace } {
+    let shape = g.shape()
+    let first = g.scale((1.0 - a.b1).to_f32()).add(input("mu/$name", shape, .F32).scale(a.b1.to_f32()))
+    let second = g.mul(g).scale((1.0 - a.b2).to_f32()).add(input("nu/$name", shape, .F32).scale(a.b2.to_f32()))
+    let numerator = first.div(bc1.expand(shape, []))
+    let denominator = second.div(bc2.expand(shape, [])).sqrt().shift(a.eps)
+    AdamDirection { first, second, update: numerator.div(denominator) }
+}
+
 priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     assert a.b1 >= 0.0 && a.b1 < 1.0 && a.b2 >= 0.0 && a.b2 < 1.0
     assert a.eps > 0.0 && a.decay >= 0.0 && a.clip >= 0.0
+    if a.hyperball is .Some(h) {
+        return hyperball_step(run.bank.names, run.bank.values, run.grads, a, h)
+    }
     let index = input("step", [], .F32)
     let step = index.shift(1.0)
     let rate = a.rate(index)
@@ -304,15 +320,12 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
             let clipped = g.div(norm.expand(shape, [])).scale(a.clip)
             g = keep.expand(shape, []).choose(g, clipped)
         }
-        let first = g.scale((1.0 - a.b1).to_f32()).add(input("mu/$name", shape, .F32).scale(a.b1.to_f32()))
-        let second = g.mul(g).scale((1.0 - a.b2).to_f32()).add(input("nu/$name", shape, .F32).scale(a.b2.to_f32()))
-        let numerator = first.div(bc1.expand(shape, []))
-        let denominator = second.div(bc2.expand(shape, [])).sqrt().shift(a.eps)
-        let update = numerator.div(denominator)
+        let d = adam_direction(a, name, g, bc1, bc2)
+        let update = d.update
         if !name.ends_with("norm.weight") || run.bank.recipe is .Llama { update = update.add(param.scale(a.decay)) }
         out.push(param.sub(update.mul(rate.expand(shape, []))).named(name))
-        out.push(first.named("mu/$name"))
-        out.push(second.named("nu/$name"))
+        out.push(d.first.named("mu/$name"))
+        out.push(d.second.named("nu/$name"))
     }
     out
 }

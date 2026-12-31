@@ -62,6 +62,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name == "router" {
             let config = std.json.decode<Router>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()
+        } else if name == "hyperball" {
+            let config = std.json.decode<HyperballProbe>(std.sys.Env.arg(1) ?? "{}")?
+            config.compile()
         } else if name == "custom" {
             let config = std.json.decode<Llama>(std.sys.Env.arg(1) ?? "{}")?
             config.loss_and_grad(.Full).lower()

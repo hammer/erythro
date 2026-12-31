@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import jmp
 import numpy as np
+import optax
 import wandb
 from experiments.grug.fast_track import launch, train
 from fray.device_flops import device_flops_for_jax_device
@@ -26,6 +27,7 @@ from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 
+import hyperball
 from audit import audit_step, restore_adam
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
@@ -102,46 +104,56 @@ def variant_fields(model):
 
 def named(model, scan_layers):
     """Convert input-first stacked dense Grug matrices to output-first weights."""
-    result = {
-        "model.embed_tokens.weight": model.token_embed,
-        "model.embed_norm.weight": model.embed_norm.weight,
-        "lm_head.weight": model.output_proj.T,
-        "model.norm.weight": model.final_norm.weight,
-    }
+    result = {}
+
+    def put(path, weight, layer=None, transpose=False):
+        if isinstance(weight, optax.MaskedNode):
+            return
+        value = weight if layer is None else weight[layer]
+        result[f"{path}.weight"] = value.swapaxes(-1, -2) if transpose else value
+
+    put("model.embed_tokens", model.token_embed)
+    put("model.embed_norm", model.embed_norm.weight)
+    put("lm_head", model.output_proj, transpose=True)
+    put("model.norm", model.final_norm.weight)
     for site in ("embed_gated_norm", "final_gated_norm"):
         norm = getattr(model, site)
         if norm is not None:
-            result[f"model.{site}.w_down.weight"] = norm.w_down.T
-            result[f"model.{site}.w_up.weight"] = norm.w_up.T
+            put(f"model.{site}.w_down", norm.w_down, transpose=True)
+            put(f"model.{site}.w_up", norm.w_up, transpose=True)
     layers = model.stacked_blocks.stacked
-    indices = [slice(None)] if scan_layers else range(layers.rms_attn.weight.shape[0])
+    indices = [slice(None)] if scan_layers else range(model.config.num_layers)
     for i in indices:
         path = "model.layers" if scan_layers else f"model.layers.{i}"
-        result[f"{path}.input_layernorm.weight"] = layers.rms_attn.weight[i]
-        result[f"{path}.post_attention_layernorm.weight"] = layers.rms_mlp.weight[i]
+        put(f"{path}.input_layernorm", layers.rms_attn.weight, i)
+        put(f"{path}.post_attention_layernorm", layers.rms_mlp.weight, i)
         for site in ("attn_gated_norm", "mlp_gated_norm"):
             norm = getattr(layers, site)
             if norm is not None:
-                result[f"{path}.{site}.w_down.weight"] = norm.w_down[i].swapaxes(-1, -2)
-                result[f"{path}.{site}.w_up.weight"] = norm.w_up[i].swapaxes(-1, -2)
+                put(f"{path}.{site}.w_down", norm.w_down, i, transpose=True)
+                put(f"{path}.{site}.w_up", norm.w_up, i, transpose=True)
         if layers.attn.sconv_k is not None:
-            result[f"{path}.self_attn.sconv_k.weight"] = layers.attn.sconv_k.weight[i]
+            put(f"{path}.self_attn.sconv_k", layers.attn.sconv_k.weight, i)
         for site in ("sconv_attn", "sconv_mlp"):
             conv = getattr(layers, site)
             if conv is not None:
-                result[f"{path}.{site}.weight"] = conv.weight[i]
+                put(f"{path}.{site}", conv.weight, i)
         if layers.attn.attn_gate is not None:
-            result[f"{path}.self_attn.attn_gate.weight"] = layers.attn.attn_gate[
-                i
-            ].swapaxes(-1, -2)
+            put(f"{path}.self_attn.attn_gate", layers.attn.attn_gate, i, transpose=True)
         for key in ("q", "k", "v", "o"):
-            result[f"{path}.self_attn.{key}_proj.weight"] = getattr(
-                layers.attn, "w_" + key
-            )[i].swapaxes(-1, -2)
+            put(
+                f"{path}.self_attn.{key}_proj",
+                getattr(layers.attn, "w_" + key),
+                i,
+                transpose=True,
+            )
         for key in ("gate", "up", "down"):
-            result[f"{path}.mlp.{key}_proj.weight"] = getattr(layers.mlp, "w_" + key)[
-                i
-            ].swapaxes(-1, -2)
+            put(
+                f"{path}.mlp.{key}_proj",
+                getattr(layers.mlp, "w_" + key),
+                i,
+                transpose=True,
+            )
     return result
 
 
@@ -162,12 +174,21 @@ def as_grug_model(template, state, scan_layers):
 
 def unpack(state, scan_layers):
     """Copy via host to give each donated implementation independent storage."""
-    state = jax.device_get(state)
-    opt = state.opt_state.inner_state[1]
+    return named_state(jax.device_get(state), scan_layers)
+
+
+def named_state(state, scan_layers):
+    """Project Grug parameters and optimizer state into dense Blood ports."""
+    opt = state.opt_state.inner_state
     result = named(state.params, scan_layers)
-    for name, bank in [("mu", opt.mu), ("nu", opt.nu)]:
+    moments = (
+        hyperball.moments(opt)
+        if isinstance(opt, optax.PartitionState)
+        else (("mu", opt[1].mu), ("nu", opt[1].nu))
+    )
+    for name, bank in moments:
         result.update({f"{name}/{k}": v for k, v in named(bank, scan_layers).items()})
-    result["step"] = np.asarray(state.step, np.float32)
+    result["step"] = state.step.astype(np.float32)
     return result
 
 
@@ -448,9 +469,24 @@ class Pair:
 def dense_recipe(options, mesh):
     """Build the matched Grug and Blood specifications for one dense candidate."""
     base = vanilla()
-    peak = launch.adamw_learning_rate(
-        train._compute_match_flops(model_config=base) * BATCH * STEPS
-    )
+    if options.optimizer == "muonh":
+        if not options.compile_only:
+            hyperball.check_mesh(mesh)
+        optimizer_config, settings = hyperball.recipe(
+            STEPS,
+            BATCH,
+            base.max_seq_len,
+            base.hidden_dim,
+            options.muonh_schedule,
+            options.muonh_decay_power,
+        )
+        peak = optimizer_config.learning_rate
+    else:
+        peak = launch.adamw_learning_rate(
+            train._compute_match_flops(model_config=base) * BATCH * STEPS
+        )
+        optimizer_config = AdamConfig(learning_rate=peak)
+        settings = dict(lr=peak)
     m = dataclasses.replace(
         base, gpu_attention=options.attention, qk_mult=options.qk_mult
     )
@@ -492,7 +528,7 @@ def dense_recipe(options, mesh):
         donate=True,
         head_backward=options.head_backward,
         microbatches=options.microbatches,
-        optimizer=dict(lr=peak),
+        optimizer=settings,
     )
     if options.audit:
         config["audit"] = True
@@ -515,11 +551,12 @@ def dense_recipe(options, mesh):
         config.update(
             axes=[dict(name=k, size=v) for k, v in mesh.shape.items()], fsdp=True
         )
-    return m, config, peak
+    return m, config, optimizer_config
 
 
 def benchmark(options, mesh, reuse: Pair | None = None):
-    m, config, peak = dense_recipe(options, mesh)
+    m, config, optimizer_config = dense_recipe(options, mesh)
+    peak = optimizer_config.learning_rate
     shape = config["model"]
     runtime = Runtime(backend=jax.default_backend())
     experiment = dict(
@@ -537,6 +574,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         compute=options.compute,
         attention=m.gpu_attention if runtime.backend == "gpu" else "reference",
         peak=peak,
+        optimizer=options.optimizer,
         qk_mult=options.qk_mult,
         runtime_scale=options.runtime_scale,
         reused=reuse is not None,
@@ -549,6 +587,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         vocab_tile=options.vocab_tile if options.link_loss else None,
     )
 
+    if options.optimizer == "muonh":
+        experiment["optimizer_config"] = config["optimizer"]
     report(**experiment)
     if options.compile_only:
         compile_erythro(config, runtime, mesh, options.attention)
@@ -560,7 +600,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     start = perf_counter()
     dtype = jnp.float32 if options.compute == "fp32" else jnp.bfloat16
     mp = jmp.Policy(jnp.float32, dtype, dtype)
-    optimizer = AdamConfig(learning_rate=peak).build(STEPS)
+    optimizer = optimizer_config.build(STEPS)
     key = jax.random.split(jax.random.PRNGKey(options.seed), 2)[1]
     if reuse is None:
         initialize = jax.jit(
@@ -742,6 +782,13 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 rtol=1e-5,
                 atol=1e-10,
             )
+            if options.optimizer == "muonh":
+                np.testing.assert_allclose(
+                    results[out["adam_lr"]],
+                    ref_state.opt_state.hyperparams["adam_lr"],
+                    rtol=1e-5,
+                    atol=1e-10,
+                )
             if not np.isfinite([loss_jax, loss_er]).all():
                 raise ArithmeticError((loss_jax, loss_er))
             samples[offset + i] = {
@@ -963,6 +1010,9 @@ def parse_args(argv=None):
         action="store_true",
         help="reduce embedding scatter gradients in Grug order",
     )
+    parser.add_argument("--optimizer", choices=("adamw", "muonh"), default="adamw")
+    parser.add_argument("--muonh-schedule", choices=("linear", "cosine"))
+    parser.add_argument("--muonh-decay-power", type=float)
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--length", type=int, default=8)
@@ -990,6 +1040,18 @@ def parse_args(argv=None):
         "--attention", choices=["reference", "gpu_fa4_cute"], default="reference"
     )
     options = parser.parse_args(argv)
+    if options.optimizer == "muonh":
+        if options.audit or options.replay not in (None, "current"):
+            parser.error(
+                "--optimizer muonh supports --replay current only and excludes --audit"
+            )
+        options.muonh_schedule = options.muonh_schedule or "linear"
+        if options.muonh_decay_power is not None and not (
+            np.isfinite(options.muonh_decay_power) and options.muonh_decay_power > 0
+        ):
+            parser.error("--muonh-decay-power must be finite and positive")
+    elif options.muonh_schedule is not None or options.muonh_decay_power is not None:
+        parser.error("MuonH schedules require --optimizer muonh")
     for size in (options.kv_heads, options.hidden):
         if size is not None and size < 1:
             parser.error("KV heads and intermediate width must be positive")

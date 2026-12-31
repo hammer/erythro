@@ -62,10 +62,21 @@ pub fn policy_probe() -> Program needs { Trace } {
 /// The five local quintic steps in the Grug Muon optimizer.
 /// The caller maps over the layer and expert axes independently.
 pub fn muon_matrix(rows: u64, cols: u64) -> Program needs { Trace } {
-    let m = input("x", [rows, cols], .F32).cast(.BF16)
-    let norm = m.mul(m).cast(.F32).total().cast(.BF16).sqrt().shift(1.0e-7)
-    let x = m.div(norm.expand(m.shape(), []))
-    if rows > cols { x = x.t() }
+    let m = input("x", [rows, cols], .F32)
+    freeze([orthogonalize(m, 1.0e-7).named("output")])
+}
+
+/// Quintic Newton-Schulz over the two trailing dimensions, one norm per matrix.
+pub fn orthogonalize(matrix: Tensor, eps: f32) -> Tensor needs { Trace } {
+    let n = matrix.rank()
+    assert n >= 2
+    let shape = matrix.shape()
+    let tall = shape[n - 2] > shape[n - 1]
+    let m = matrix.cast(.BF16)
+    if tall { m = m.t() }
+    let squared = m.mul(m).cast(.F32).sum_axes([n - 2, n - 1])
+    let norm = squared.cast(.BF16).sqrt().shift(eps)
+    let x = m.div(norm.expand(m.shape(), axes(n - 2)))
     let coeffs: Vec<(f32, f32, f32)> = [
         (4.0848, -6.8946, 2.9270),
         (3.9505, -6.3029, 2.6377),
@@ -78,8 +89,8 @@ pub fn muon_matrix(rows: u64, cols: u64) -> Program needs { Trace } {
         let poly = gram.scale(abc.1).add(gram.dot(gram).scale(abc.2))
         x = x.scale(abc.0).add(poly.dot(x))
     }
-    if rows > cols { x = x.t() }
-    freeze([x.cast(.F32).named("output")])
+    if tall { x = x.t() }
+    x.cast(.F32)
 }
 
 pub fn differential_probe() -> Program needs { Trace } {
