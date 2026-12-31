@@ -1,30 +1,43 @@
 namespace rill
 
-pub fn add_training_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, tokens: [i32]) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+pub fn add_training_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, batch: corpus.TokenBatch) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let axis = if c.axes.is_empty() { -1i64 } else if c.microbatches > 1 { 1i64 } else { 0i64 }
-    upload_batch(p, mut feed, c, tokens, c.microbatches, axis)?
+    upload_batch(p, mut feed, c, batch, c.microbatches, axis)?
 }
 
-/// Future native batches change only token IDs. Share the constant loss
-/// weights and segmentation buffers, which the update never donates.
-pub fn prefetch_native_batch(p: erythro.Pjrt, mut staged: Map<str, u64>, current: Map<str, u64>, c: erythro.Training, tokens: [i32]) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
-    staged.insert("weights", erythro.get_buffer(current, "weights")?)
-    if !c.cudnn_attention { staged.insert("segments", erythro.get_buffer(current, "segments")?) }
-    add_training_batch(p, mut staged, c, tokens)?
+/// Future native batches reuse the constant loss weights and segmentation
+/// buffers when the batch has no per-batch document packing overrides.
+pub fn prefetch_native_batch(p: erythro.Pjrt, mut staged: Map<str, u64>, current: Map<str, u64>, c: erythro.Training, batch: corpus.TokenBatch) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+    if batch.weights is .None {
+        staged.insert("weights", erythro.get_buffer(current, "weights")?)
+    }
+    if !c.cudnn_attention && batch.segments is .None {
+        staged.insert("segments", erythro.get_buffer(current, "segments")?)
+    }
+    add_training_batch(p, mut staged, c, batch)?
 }
 
-priv fn upload_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, tokens: [i32], micro: u64, axis: i64) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn upload_batch(p: erythro.Pjrt, mut feed: Map<str, u64>, c: erythro.Training, batch: corpus.TokenBatch, micro: u64, axis: i64) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let model = c.model
     let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
     let token_shape = shape.clone()
     token_shape[token_shape.len() - 1] = model.input_length()
-    feed.insert("tokens", p.put_i32_axis(token_shape, tokens, axis)?)
-    if feed.lookup("weights") is .Some(_) { return }
+    feed.insert("tokens", p.put_i32_axis(token_shape, batch.tokens, axis)?)
     if !c.cudnn_attention {
-        let segments: Vec<i32> = Vec.filled(model.batch * model.length, 0)
-        feed.insert("segments", p.put_i32_axis(shape, segments, axis)?)
+        if batch.segments is .Some(segs) {
+            if segs.len() != model.batch * model.length { fail erythro.PjrtError.InvalidFeed }
+            feed.insert("segments", p.put_i32_axis(shape, segs, axis)?)
+        } else if feed.lookup("segments") is .None {
+            let segments: Vec<i32> = Vec.filled(model.batch * model.length, 0)
+            feed.insert("segments", p.put_i32_axis(shape, segments, axis)?)
+        }
     }
-    feed.insert("weights", p.put_f32_axis(shape, erythro.native_weights(model), axis)?)
+    if batch.weights is .Some(wts) {
+        if wts.len() != model.batch * model.length { fail erythro.PjrtError.InvalidFeed }
+        feed.insert("weights", p.put_f32_axis(shape, wts, axis)?)
+    } else if feed.lookup("weights") is .None {
+        feed.insert("weights", p.put_f32_axis(shape, erythro.native_weights(model), axis)?)
+    }
 }
 
 pub fn checked_loss(p: erythro.Pjrt, results: Map<str, u64>) -> f32 needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
@@ -38,7 +51,7 @@ pub fn checked_loss(p: erythro.Pjrt, results: Map<str, u64>) -> f32 needs { std.
 
 // The score graph always names layers individually. Unstack only at the
 // validation boundary, leaving all optimizer steps resident on the device.
-priv fn evaluate_chunk(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+priv fn evaluate_chunk(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in score.inputs {
         if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
@@ -70,20 +83,37 @@ priv fn evaluate_chunk(p: erythro.Pjrt, train: erythro.PjrtProgram, score: eryth
     (loss, move counts)
 }
 
-/// Aggregate equal-size rows by their count. Each microbatch contributes
-/// exactly the same number of next-token labels, including the last position.
-pub fn evaluate_native(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: Vec<i32>) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
+/// Aggregate equal-size rows by their count, or by active target weight when packed.
+pub fn evaluate_native(p: erythro.Pjrt, train: erythro.PjrtProgram, score: erythro.PjrtProgram, sites: Vec<str>, c: erythro.Training, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, erythro.PjrtLib, std.sys.Stdio } fails { erythro.PjrtError } {
     let sample = c.validation_batch()
     let chunk = sample.model.batch * c.model.input_length()
+    let seg_chunk = sample.model.batch * c.model.length
     let parts = c.model.batch / sample.model.batch
-    if held.len() != chunk * parts { fail erythro.PjrtError.InvalidFeed }
+    if held.tokens.len() != chunk * parts { fail erythro.PjrtError.InvalidFeed }
     if parts == 1 { return evaluate_chunk(p, train, score, sites, sample, state, held)? }
     let total = 0.0f64
+    let weight_sum = 0.0f64
+    let weighted = held.weights is .Some(_)
     let counts: Map<str, Vec<i32>> = Map.new()
     for i in 0..parts {
-        let rows = held.slice(i * chunk, (i + 1) * chunk)
-        let (loss, local) = evaluate_chunk(p, train, score, sites, sample, state, rows)?
-        total += loss.to_f64()
+        let rows = held.tokens.slice(i * chunk, (i + 1) * chunk)
+        let segs: Option<Vec<i32>> = match held.segments {
+            .Some(s) => .Some(s.slice(i * seg_chunk, (i + 1) * seg_chunk))
+            .None => .None
+        }
+        let wts: Option<Vec<f32>> = match held.weights {
+            .Some(w) => .Some(w.slice(i * seg_chunk, (i + 1) * seg_chunk))
+            .None => .None
+        }
+        let chunk_weight = 1.0f64
+        if wts is .Some(w) {
+            chunk_weight = 0.0
+            for v in w { chunk_weight += v.to_f64() }
+        }
+        let sub = corpus.TokenBatch { tokens: move rows, segments: move segs, weights: move wts }
+        let (loss, local) = evaluate_chunk(p, train, score, sites, sample, state, sub)?
+        total += loss.to_f64() * chunk_weight
+        weight_sum += chunk_weight
         for name in local.keys_view() {
             let .Some(current) = local.lookup(name) else { fail erythro.PjrtError.InvalidFeed }
             let previous = counts.lookup(name) ?? Vec.filled<i32>(current.len(), 0)
@@ -91,7 +121,8 @@ pub fn evaluate_native(p: erythro.Pjrt, train: erythro.PjrtProgram, score: eryth
             counts.insert(name.clone(), move previous)
         }
     }
-    ((total / parts.to_f64()).to_f32(), move counts)
+    let denom = if weighted && weight_sum > 0.0 { weight_sum } else { parts.to_f64() }
+    ((total / denom).to_f32(), move counts)
 }
 
 /// Initialize all FP32 master parameters and optimizer slots from the training ports.

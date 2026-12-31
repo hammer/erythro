@@ -48,9 +48,9 @@ pub fn native_parameter(port: Port, seed: u64, scan: bool, deepseek_layers: u64)
     out
 }
 
-/// The last DeepSeek input is the label of the final model position.
+/// Look-ahead inputs carry one extra label token for the final model position.
 pub fn Llama.input_length(model: Llama) -> u64 {
-    if model.deepseek is .Some(_) { model.length + 1 } else { model.length }
+    if model.has_lookahead() { model.length + 1 } else { model.length }
 }
 
 /// Count upwards modulo the vocabulary. Reserve index zero for validation.
@@ -73,11 +73,11 @@ pub fn native_tokens(model: Llama, index: u64, data_seed: u64) -> Vec<i32> {
     tokens
 }
 
-/// Independent rows mask the last target. DCLM rows carry an extra label.
+/// Independent rows mask the last target. Look-ahead rows carry an extra label.
 pub fn native_weights(model: Llama) -> Vec<f32> {
     assert model.length >= 2 && model.batch > 0
     let weights = Vec.filled<f32>(model.batch * model.length, 1.0)
-    if model.deepseek is .Some(_) { return weights }
+    if model.has_lookahead() { return weights }
     for i in 1..=model.batch { weights[i * model.length - 1] = 0.0 }
     weights
 }

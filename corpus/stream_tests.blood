@@ -1,0 +1,110 @@
+namespace corpus
+
+test "feistel permutation is a deterministic bijection for varied pool sizes" {
+    for n in [1u64, 2, 3, 4, 7, 15, 16, 17, 63, 100, 257] {
+        let seen = Vec.filled<bool>(n, false)
+        let first: Vec<u64> = []
+        for i in 0..n {
+            let mapped = permute_index(i, n, 42)
+            assert mapped < n
+            assert !seen[mapped]
+            seen[mapped] = true
+            first.push(mapped)
+        }
+        for i in 0..n {
+            assert permute_index(i, n, 42) == first[i]
+        }
+        if n > 4 {
+            let same = true
+            for i in 0..n {
+                if permute_index(i, n, 99) != first[i] { same = false }
+            }
+            assert !same
+        }
+    }
+}
+
+test "npy shard round-trip, multi-shard streaming, and packed document segments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("erythro-corpus-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        // Train shard 0: docs of lengths 3 and 4 -> 7 tokens [1..7]
+        let s0 = "$dir/train_0.bin"
+        write_shard(s0, [1u32, 2, 3, 4, 5, 6, 7], [3u64, 7])?
+        // Train shard 1: docs of lengths 2 and 5 -> 7 tokens [8..14]
+        let s1 = "$dir/train_1.bin"
+        write_shard(s1, [8u32, 9, 10, 11, 12, 13, 14], [2u64, 7])?
+        // Validation shard: 9 tokens [20..28] (distinct from train), docs of lengths 4 and 5
+        let val = "$dir/val.bin"
+        write_shard(val, [20u32, 21, 22, 23, 24, 25, 26, 27, 28], [4u64, 9])?
+
+        // batch=1, length=6, lookahead=true -> input_len=7, total train=14 -> 2 rows available!
+        let cfg = StreamConfig { batch: 1, length: 6, vocab: 32, steps: 2, lookahead: true, pack_segments: true }
+        let stream = TokenStream.open([s0, s1], [val], cfg)?
+        let b1 = stream.train_batch(1)?
+        // Row 0 starts at offset 0: tokens [1, 2, 3 | 4, 5, 6, 7]
+        // Splits at 3 and 7 -> row_segs = [0, 0, 0, 1, 1, 1, 1]
+        // Weights: pos 2 crosses 0->1 so weight[2] = 0.0; all other 5 positions = 1.0!
+        assert b1.tokens == [1i32, 2, 3, 4, 5, 6, 7]
+        assert b1.segments == .Some([0i32, 0, 0, 1, 1, 1])
+        assert b1.weights == .Some([1.0f32, 1.0, 0.0, 1.0, 1.0, 1.0])
+
+        let b2 = stream.train_batch(2)?
+        // Row 1 starts at offset 6 (crosses shard 0 -> shard 1!): tokens [7 | 8, 9 | 10, 11, 12, 13]
+        // Global splits at 7, 9, 14 -> row_segs = [0, 1, 1, 2, 2, 2, 2]
+        // Weights: pos 0 crosses 0->1 (0.0), pos 2 crosses 1->2 (0.0)!
+        assert b2.tokens == [7i32, 8, 9, 10, 11, 12, 13]
+        assert b2.segments == .Some([0i32, 1, 1, 2, 2, 2])
+        assert b2.weights == .Some([0.0f32, 1.0, 0.0, 1.0, 1.0, 1.0])
+
+        let held = stream.held_batch()?
+        assert held.tokens == [20i32, 21, 22, 23, 24, 25, 26]
+        assert held.segments == .Some([0i32, 0, 0, 0, 1, 1])
+        assert held.weights == .Some([1.0f32, 1.0, 1.0, 0.0, 1.0, 1.0])
+
+        // Manifest open rejects vocab mismatch and succeeds on match.
+        let mpath = "$dir/manifest.json"
+        let m = Manifest {
+            vocab_size: 32,
+            train: SplitMeta {
+                tokens: 14, documents: 4,
+                shards: [
+                    ShardMeta { file: "train_0.bin", tokens: 7, documents: 2 },
+                    ShardMeta { file: "train_1.bin", tokens: 7, documents: 2 },
+                ]
+            },
+            validation: SplitMeta { tokens: 9, documents: 2, shards: [ShardMeta { file: "val.bin", tokens: 9, documents: 2 }] }
+        }
+        save_manifest(mpath, m)?
+        let bad_cfg = StreamConfig { batch: 1, length: 6, vocab: 64, steps: 2, lookahead: true, pack_segments: true }
+        let vocab_rejected = false
+        let _ = TokenStream.open_manifest(mpath, bad_cfg) catch {
+            CorpusError.VocabMismatch { .. } => {
+                vocab_rejected = true
+                stream.clone()
+            }
+            _ => ?
+        }
+        assert vocab_rejected
+        let ok_cfg = StreamConfig { batch: 1, length: 6, vocab: 32, steps: 2, lookahead: true, shuffle: true, data_seed: 7, pack_segments: true }
+        let ms = TokenStream.open_manifest(mpath, ok_cfg)?
+        assert !ms.fingerprint()?.is_empty()
+    }
+}
+
+test "stream rejects overlapping train and validation sequences" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("erythro-overlap-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let train = "$dir/train.bin"
+        let val = "$dir/val.bin"
+        write_shard(train, [1u32, 2, 3, 4, 5, 6, 7, 8, 9], [9u64])?
+        write_shard(val, [1u32, 2, 3, 4, 5, 6, 7, 8, 10], [9u64])?
+        let cfg = StreamConfig { batch: 1, length: 8, vocab: 32, steps: 1, lookahead: true }
+        let rejected: Option<TokenStream> = try TokenStream.open([train], [val], cfg)
+        assert rejected is .None
+    }
+}

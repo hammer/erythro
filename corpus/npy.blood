@@ -1,0 +1,212 @@
+namespace corpus
+
+/// Metadata parsed from a single NPY v1.0 token shard file.
+/// Array 1 holds `<u4` token IDs; optional array 2 holds `<u8` cumulative document ends.
+@derive(std.Json)
+pub struct ShardLayout {
+    pub path: str
+    pub data_offset: u64
+    pub token_count: u64
+    pub splits_offset: u64 = 0
+    pub doc_count: u64 = 0
+}
+
+priv fn parse_1d_count(header: str, descr: str) -> u64 fails { CorpusError } {
+    let prefix = "{'descr': '$descr', 'fortran_order': False, 'shape': ("
+    if !header.starts_with(prefix) {
+        fail .InvalidFormat { msg: "unexpected NPY header descr or layout" }
+    }
+    let .Ok(end) = try header.find(",), }") else {
+        fail .InvalidFormat { msg: "malformed NPY 1D shape tuple" }
+    }
+    if end <= prefix.len() || end - prefix.len() > 18 {
+        fail .InvalidFormat { msg: "invalid NPY 1D array length" }
+    }
+    let count = 0u64
+    for i in prefix.len()..end {
+        let ch = header.byte(i)
+        if ch < 48 || ch > 57 {
+            fail .InvalidFormat { msg: "non-digit in NPY shape" }
+        }
+        count = count * 10 + (ch - 48).to_u64()
+    }
+    count
+}
+
+priv fn read_npy_header(fd: std.os.Fd, at: u64, file_len: u64, descr: str, elem_bytes: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if at + 10 > file_len {
+        fail .InvalidFormat { msg: "truncated NPY preamble" }
+    }
+    let pre = std.sys.Fs.read_exact_at(fd, at, 10)?
+    if pre[0] != 147 || !std.bytes.eq(pre.slice(1, 6), "NUMPY") || std.bytes.load_u16_le(pre, 6) != 1 {
+        fail .InvalidFormat { msg: "expected NPY v1.0 header" }
+    }
+    let hlen = std.bytes.load_u16_le(pre, 8).to_u64()
+    let data_at = at + 10 + hlen
+    if data_at > file_len {
+        fail .InvalidFormat { msg: "truncated NPY header body" }
+    }
+    let raw = std.sys.Fs.read_exact_at(fd, at + 10, hlen)?
+    let .Ok(text) = try std.bytes.to_str(raw) else {
+        fail .InvalidFormat { msg: "non-UTF-8 NPY header" }
+    }
+    let count = parse_1d_count(text, descr)?
+    if count > (file_len - data_at) / elem_bytes {
+        fail .InvalidFormat { msg: "NPY payload shorter than declared shape" }
+    }
+    (data_at, count)
+}
+
+/// Inspect a `.bin` token shard without reading its token payload into memory.
+pub fn inspect_shard(path: str) -> ShardLayout needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let file_len = std.sys.Fs.size(fd)?
+    let (data_offset, token_count) = read_npy_header(fd, 0, file_len, "<u4", 4)?
+    let after_tokens = data_offset + token_count * 4
+    let splits_offset = 0u64
+    let doc_count = 0u64
+    if after_tokens < file_len {
+        let (s_off, s_cnt) = read_npy_header(fd, after_tokens, file_len, "<u8", 8)?
+        if s_off + s_cnt * 8 != file_len {
+            fail .InvalidFormat { msg: "unexpected trailing bytes after document split table in $path" }
+        }
+        splits_offset = s_off
+        doc_count = s_cnt
+    }
+    ShardLayout { path: path.clone(), data_offset, token_count, splits_offset, doc_count }
+}
+
+/// Build an aligned 64-byte NPY v1.0 header for a 1D little-endian array.
+pub fn npy_header_1d(descr: str, count: u64) -> Vec<u8> {
+    let dict = "{'descr': '$descr', 'fortran_order': False, 'shape': ($count,), }"
+    let raw_len = dict.len() + 1
+    let total = ((10 + raw_len + 63) / 64) * 64
+    let hlen = total - 10
+    let out = Vec.with_capacity<u8>(total)
+    out.push(147u8)
+    out.push_str("NUMPY")
+    out.push(1u8)
+    out.push(0u8)
+    out.push_u16_le(hlen.to_u16())
+    out.push_str(dict)
+    for _ in 0..(hlen - dict.len() - 1) { out.push(32u8) }
+    out.push(10u8)
+    out
+}
+
+/// Write a complete `.bin` token shard (tokens `<u4` + cumulative document ends `<u8`) atomically.
+pub fn write_shard(path: str, tokens: [u32], splits: [u64]) needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if !splits.is_empty() && splits[splits.len() - 1] != tokens.len() {
+        fail .InvalidData { msg: "last document split must equal token count" }
+    }
+    let tmp = "$path.partial"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    let ok = false
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+        if !ok { let _ = try std.sys.Fs.remove(tmp) }
+    }
+    std.sys.Fs.write_all(fd, npy_header_1d("<u4", tokens.len()))?
+    let chunk = Vec.with_capacity<u8>(1048576)
+    for id in tokens {
+        chunk.push_u32_le(id)
+        if chunk.len() >= 1048576 {
+            std.sys.Fs.write_all(fd, chunk)?
+            chunk.clear()
+        }
+    }
+    if !chunk.is_empty() {
+        std.sys.Fs.write_all(fd, chunk)?
+        chunk.clear()
+    }
+    std.sys.Fs.write_all(fd, npy_header_1d("<u8", splits.len()))?
+    for end in splits {
+        chunk.push_u64_le(end)
+        if chunk.len() >= 1048576 {
+            std.sys.Fs.write_all(fd, chunk)?
+            chunk.clear()
+        }
+    }
+    if !chunk.is_empty() {
+        std.sys.Fs.write_all(fd, chunk)?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(tmp, path)?
+    ok = true
+}
+
+/// Read `count` uint32 token IDs starting at `token_start` from a single shard.
+pub fn read_shard_tokens(layout: ShardLayout, token_start: u64, count: u64, vocab: u64, mut out: Vec<i32>) needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if token_start + count > layout.token_count {
+        fail .InvalidData { msg: "token range exceeds shard length in ${layout.path}" }
+    }
+    let fd = std.sys.Fs.open(layout.path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let bytes = std.sys.Fs.read_exact_at(fd, layout.data_offset + token_start * 4, count * 4)?
+    for i in 0..count {
+        let id = std.bytes.load_u32_le(bytes, i * 4).to_u64()
+        if id >= vocab {
+            fail .VocabMismatch { expected: vocab, found: id }
+        }
+        out.push(id.to_i32())
+    }
+}
+
+/// Read a single cumulative document split entry from disk.
+priv fn read_split_at(fd: std.os.Fd, splits_offset: u64, index: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_exact_at(fd, splits_offset + index * 8, 8)?
+    std.bytes.load_u64_le(raw, 0)
+}
+
+/// Return the cumulative document end offsets intersecting `[start, end)` in one shard.
+/// Uses binary search directly on disk so arbitrarily large split tables use O(1) RAM.
+pub fn read_shard_splits_in_range(layout: ShardLayout, start: u64, end: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    if layout.doc_count == 0 || start >= end { return [] }
+    let fd = std.sys.Fs.open(layout.path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let lo = 0u64
+    let hi = layout.doc_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let val = read_split_at(fd, layout.splits_offset, mid)?
+        if val <= start { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<u64> = []
+    let idx = lo
+    while idx < layout.doc_count {
+        let val = read_split_at(fd, layout.splits_offset, idx)?
+        if val > layout.token_count {
+            fail .InvalidFormat { msg: "split offset exceeds token count in ${layout.path}" }
+        }
+        out.push(val)
+        if val >= end { break }
+        idx += 1
+    }
+    out
+}
+
+/// Compute streaming FNV-1a (64-bit) hash of a file in 1 MiB chunks (O(1) RAM).
+pub fn file_fnv1a_streaming(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let total = std.sys.Fs.size(fd)?
+    let h = std.hash.FNV_BASIS
+    let pos = 0u64
+    let step = 1048576u64
+    while pos < total {
+        let n = std.num.min(step, total - pos)
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, n)?
+        h = std.hash.fnv1a_from(h, chunk)
+        pos += n
+    }
+    h
+}
+
+/// Compute hex-encoded SHA-256 of a small-to-medium file (or streaming chunk digest).
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let bytes: Vec<u8> = []
+    for i in 0..32 { bytes.push(digest[i]) }
+    std.enc.hex_str(bytes)
+}

@@ -53,6 +53,12 @@ pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
     for path in r.trial.files {
         if path == r.checkpoint || path == r.resume { return .Some("keep checkpoints separate from input files") }
     }
+    for path in r.trial.token_files {
+        if path == r.checkpoint || path == r.resume { return .Some("keep checkpoints separate from input files") }
+    }
+    if !r.trial.manifest.is_empty() && (r.trial.manifest == r.checkpoint || r.trial.manifest == r.resume) {
+        return .Some("keep checkpoints separate from input files")
+    }
     .None
 }
 
@@ -89,21 +95,15 @@ pub fn inspect(t: erythro.Training, steps: u64, a: erythro.Artifact) -> Plan {
         partitions: t.local_partitions(),
         parameters, expert_parameters, resident_state_bytes,
         train_tokens: tokens * steps
-        scored_targets_per_batch: if m.deepseek is .Some(_) { tokens } else { tokens - m.batch }
+        scored_targets_per_batch: if m.has_lookahead() { tokens } else { tokens - m.batch }
         route_bytes_per_update: routes * tokens * m.variants.moe_top_k * 8
         graph: std.hash.fnv1a(a.mlir)
     }
 }
 
-// Bind the checkpoint to the resolved graph and exact prepared examples.
+// Bind the checkpoint to the resolved graph and streaming data fingerprint.
 // Output paths, save frequency and the early-stop boundary may change.
-priv fn identity(r: Recipe, graph: u64, batches: Vec<Vec<i32>>, seed: u64) -> str {
-    let hash = std.hash.FNV_BASIS
-    for batch in batches {
-        let bytes: Vec<u8> = []
-        for token in batch { bytes.push_u32_le(token.to_u32()) }
-        hash = std.hash.fnv1a_from(hash, bytes)
-    }
+priv fn identity(r: Recipe, graph: u64, data_fp: str, seed: u64) -> str {
     let config = std.json.encode(r.training)
-    "rill-v1/$config/$graph/$seed/${r.trial.data_seed}/${r.trial.steps}/$hash"
+    "rill-v1/$config/$graph/$seed/${r.trial.data_seed}/${r.trial.steps}/$data_fp"
 }

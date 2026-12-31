@@ -6,6 +6,8 @@ Package {
         Dep { name: "erythro_core" },
         Dep { name: "erythro_pjrt", allow_ffi: true },
         Dep { name: "erythro_model" },
+        Dep { name: "erythro_tokenizer" },
+        Dep { name: "erythro_corpus" },
     ]
     ffi: Ffi { symbols: ["@indirect"] }
 }

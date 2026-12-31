@@ -1,0 +1,67 @@
+namespace corpus
+
+/// Metadata for one `.bin` shard file inside a corpus split.
+@derive(std.Json)
+pub struct ShardMeta {
+    pub file: str
+    pub tokens: u64
+    pub documents: u64
+    pub sha256: str = ""
+}
+
+/// Summary of one split (`train` or `validation`) inside a manifest.
+/// Supports both single-file manifests (`prepare_dclm.py` format) and sharded manifests.
+@derive(std.Json)
+pub struct SplitMeta {
+    pub tokens: u64
+    pub documents: u64
+    pub duplicate_docs_excluded: u64 = 0
+    pub sha256: str = ""
+    pub shards: Vec<ShardMeta> = []
+}
+
+/// Portable corpus manifest written alongside packed `.bin` shards.
+@derive(std.Json)
+pub struct Manifest {
+    pub format_version: u64 = 1
+    pub tokenizer_sha256: str = ""
+    pub vocab_size: u64 = 0
+    pub bos_id: Option<u64> = .None
+    pub eos_id: Option<u64> = .None
+    pub probe: Vec<u64> = []
+    pub source_files: Vec<str> = []
+    pub steps: u64 = 0
+    pub batch: u64 = 0
+    pub length: u64 = 0
+    pub shared_rows: u64 = 0
+    pub train: SplitMeta
+    pub validation: SplitMeta
+}
+
+pub fn load_manifest(path: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<Manifest>(text)?
+}
+
+pub fn save_manifest(path: str, m: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(m)
+    let bytes: Vec<u8> = []
+    bytes.push_str(encoded)
+    bytes.push(10u8)
+    let tmp = "$path.partial"
+    std.sys.Fs.write(tmp, bytes)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Resolve shard file paths relative to the manifest directory.
+pub fn resolve_split_paths(manifest_path: str, split: SplitMeta, default_name: str) -> Vec<str> {
+    let dir = std.path.parent(manifest_path) catch { NotFound => "." }
+    if split.shards.is_empty() {
+        return [std.path.join(dir, default_name)]
+    }
+    let out: Vec<str> = []
+    for s in split.shards {
+        out.push(std.path.join(dir, s.file))
+    }
+    out
+}

@@ -10,6 +10,10 @@ pub struct NativeTrial {
     seeds: Vec<u64> = [0]
     data_seed: u64 = 0
     files: Vec<str> = []
+    token_files: Vec<str> = []
+    manifest: str = ""
+    shuffle: bool = false
+    pack_segments: bool = false
     row_order: str = ""
     initial_weights: str = ""
 }
@@ -39,13 +43,36 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if c.model.length < 2 || c.model.vocab < 2 || c.model.vocab > 2147483648 {
         return .Some("expected length >= 2 and a vocabulary of 2..2147483648")
     }
-    if !t.row_order.is_empty() && (t.files.len() != 2 || c.model.deepseek is .None) {
-        return .Some("row_order requires two packed DeepSeek inputs")
+    let has_files = !t.files.is_empty()
+    let has_token_files = !t.token_files.is_empty()
+    let has_manifest = !t.manifest.is_empty()
+    let sources = (if has_files { 1u64 } else { 0 }) + (if has_token_files { 1 } else { 0 }) + (if has_manifest { 1 } else { 0 })
+    if sources > 1 {
+        return .Some("specify at most one of files, token_files, or manifest")
     }
-    if !t.files.is_empty() && c.model.deepseek is .Some(_) {
+    if has_token_files && t.token_files.len() != 2 {
+        return .Some("token_files requires [train, validation] tokenized files")
+    }
+    if has_files && c.model.deepseek is .Some(_) {
         if t.files.len() != 2 { return .Some("deepseek requires [train, validation] tokenized files") }
-    } else if !t.files.is_empty() && (t.files.len() != 2 || c.model.vocab < 256) {
+    } else if has_files && (t.files.len() != 2 || c.model.vocab < 256) {
         return .Some("byte inputs require [train, validation] files and model.vocab >= 256")
+    }
+    let has_tokens = has_token_files || has_manifest || (has_files && c.model.deepseek is .Some(_))
+    if !t.row_order.is_empty() && !has_tokens {
+        return .Some("row_order requires tokenized inputs (token_files, manifest, or DeepSeek files)")
+    }
+    if t.shuffle && !has_tokens {
+        return .Some("shuffle requires tokenized inputs (token_files, manifest, or DeepSeek files)")
+    }
+    if t.shuffle && !t.row_order.is_empty() {
+        return .Some("choose either shuffle or row_order, not both")
+    }
+    if t.pack_segments && !has_tokens {
+        return .Some("pack_segments requires tokenized inputs with document split tables")
+    }
+    if t.pack_segments && c.cudnn_attention {
+        return .Some("pack_segments cannot be combined with cudnn_attention")
     }
     if !t.initial_weights.is_empty() && (t.seeds.len() != 1 || c.model.deepseek is .None) {
         return .Some("initial_weights requires a DeepSeek recipe and one seed")

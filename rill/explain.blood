@@ -18,8 +18,14 @@ priv fn branches(r: Recipe) -> Map<str, str> {
     if !r.routes.is_empty() { active.insert("routes", "rill.dump_routes") }
     if r.check_finite { active.insert("numerics", "erythro.checked_program") }
     if r.prefetch { active.insert("prefetch", "rill.prefetch_native_batch") }
-    let source = if r.trial.files.is_empty() { "native_tokens" } else if r.training.model.deepseek is .Some(_) { "dclm_batches" } else { "native_read" }
-    active.insert("data", "erythro.$source")
+    let data_branch = if !r.trial.manifest.is_empty() || !r.trial.token_files.is_empty() || (!r.trial.files.is_empty() && r.training.model.deepseek is .Some(_)) {
+        "corpus.TokenStream"
+    } else if r.trial.files.is_empty() {
+        "erythro.native_tokens"
+    } else {
+        "erythro.native_read"
+    }
+    active.insert("data", data_branch)
     active
 }
 

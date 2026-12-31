@@ -33,6 +33,9 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
         return .Some("linked_loss sets its own backward precision. Remove head_backward")
     }
     if c.linked_loss && c.vocab_tile == 0 { return .Some("vocab_tile must be positive for linked_loss") }
+    if c.linked_loss && c.model.shifted_labels {
+        return .Some("linked_loss does not support model.shifted_labels")
+    }
     if !std.f32.is_finite(c.qk_mult) { return .Some("qk_mult must be finite") }
     if !std.f32.is_finite(c.z_loss) || c.z_loss < 0.0 { return .Some("z_loss must be finite and nonnegative") }
     if c.microbatches == 0 || c.model.batch % c.microbatches != 0 {
