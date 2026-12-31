@@ -53,7 +53,7 @@ Use a dedicated host with eight initially idle H100s. The local active-time esti
 
 ## Grade and interpret
 
-Choose the review method before grading. For automated assessment, run an independent checker outside the agent workspace and collect its evidence. Use one machine decision per finished attempt. Running the report without evidence exposes costs and leaves decisions pending. Passing the path and line checks alone does not establish correctness.
+Choose the review method before grading. For automated assessment, run an independent checker outside the agent workspace and collect its evidence. Supply a machine decision per finished attempt or use the paired Q&A procedure below. Running the report without evidence exposes costs and leaves decisions pending. Passing the path and line checks alone does not establish correctness.
 
 ~~~sh
 python benchmarks/ate/report.py "$root" --machine-only --reviews /private/checks.json
@@ -85,6 +85,27 @@ Use attempt IDs from the report as keys. Each value is a list of independent rev
 In human review mode, two reviewers must agree. Request a third for a split decision. The report retains individual attempts, total observed cost, missing counter counts, accepted-attempt medians and separate literal and adaptation-inclusive scores. It excludes both clocks from Q&A. Missing decisions or absent successful pairs withhold comparisons. Differences at zero baselines stay in raw units. For each agent and comparator, report each metric separately as one minus the ratio of task medians, then take the median across tasks within each category.
 
 The target is at least 20% savings in turns, and 20% in both clocks on executable categories. Check success per task and require no category regression in context per turn or output tokens. Investigate individual timing regressions over 10%. This driver treats a category within five percentage points of a threshold as close and asks for five rounds. Plan those rounds before starting the confirmation run. A subset, a single agent, a missing held-out check or an unreviewed result cannot support a general win.
+
+## Stage independent machine reviews of Q&A
+
+Use [review_qa.py](review_qa.py) when two independent automated reviewers are available. Neither command invokes a model. Set the two labels to the selected reviewer identifiers. Prepare from one completed run at a time.
+
+~~~sh
+review=$(mktemp -d /var/tmp/ate-review.XXXXXXXX)/pairs
+python benchmarks/ate/review_qa.py prepare "$root" --out "$review" \
+  --ate ../ate-bench --pith ../pith-train --reviewers checker-a checker-b
+~~~
+
+Each finished Q&A attempt produces two opaque packet directories. The driver reconstructs the source at the frozen revision and verifies the ATE question. It removes the agent-specific tool guide, strips absolute trial prefixes from source paths in the answer and excludes hidden files, agent instructions and this benchmark directory. The code necessarily identifies the framework. Reviewers may infer a version from its contents.
+
+The operator reads the randomized queue.json. Give each reviewer a fresh, isolated, read-only view of only its assigned `packets/<token>` directory. Never mount the control directory. It contains the assignment key, source digests and other reviewers’ results. In each session ask the reviewer to read prompt.txt, perform the source audit it describes and return exactly one JSON object. Preserve that object as `results/<token>.json` outside the packet. Keep the provider envelopes separately for auditing.
+
+~~~sh
+python benchmarks/ate/review_qa.py collect "$review"
+python benchmarks/ate/report.py "$root" --machine-only --reviews "$review/reviews.json"
+~~~
+
+Collection checks packet integrity, claim-level evidence, exact quoted lines and verdict consistency. Missing reviews, uncertainty or disagreement leave the decision pending. Record failed reviews and protocol changes. The checks verify that excerpts exist. Assessing whether a claim follows from those excerpts still depends on reviewer quality. Account for reviewer costs separately.
 
 ## Pilot one arm on separate infrastructure
 
