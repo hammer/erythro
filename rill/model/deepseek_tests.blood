@@ -48,8 +48,8 @@ test "DCLM provides next-token labels across row and update boundaries" {
         std.sys.Fs.write("tokens.bin", data)?
         let m = tiny_deepseek().model
         let t = dclm_tokens("tokens.bin", 16, m.vocab)?
-        assert dclm_batch(t, 0, m) == [0, 1, 2, 3, 4, 4, 5, 6, 7, 8]
-        assert dclm_batch(t, 8, m) == [8, 9, 10, 11, 12, 12, 13, 14, 15, 16]
+        assert dclm_batch(t, [0u64, 1], m) == [0, 1, 2, 3, 4, 4, 5, 6, 7, 8]
+        assert dclm_batch(t, [2u64, 3], m) == [8, 9, 10, 11, 12, 12, 13, 14, 15, 16]
         assert native_weights(m) == Vec.filled<f32>(8, 1.0)
         let short: Option<Vec<i32>> = try dclm_tokens("tokens.bin", 17, m.vocab)
         assert short is .None
@@ -72,4 +72,26 @@ test "native DeepSeek validation holds only one local microbatch and returns agg
     assert graph.outputs.len() == 2
     assert graph.outputs[0].name == "loss"
     assert graph.outputs[1].name == "model.layers.1.mlp.counts"
+}
+
+test "DCLM shuffled rows keep their original adjacent label and reject duplicate IDs" {
+    provide { std.sys.MemFs } {
+        let raw: Vec<u8> = []
+        for id in [3u32, 1, 0, 2] { raw.push_u32_le(id) }
+        std.sys.Fs.write("order", raw)?
+        let rows = dclm_order("order", 2)?
+        let values = [i.to_i32() for i in 0..17]
+        let batch = dclm_batch(values, rows[0..2], tiny_deepseek().model)
+        assert batch == [12, 13, 14, 15, 16, 4, 5, 6, 7, 8]
+        let invalid_order: Option<Vec<u64>> = try dclm_order("order", 5)
+        assert invalid_order is .None
+        raw[0] = 2
+        std.sys.Fs.write("duplicate", raw)?
+        let invalid_duplicate: Option<Vec<u64>> = try dclm_order("duplicate", 2)
+        assert invalid_duplicate is .None
+        raw[0] = 4
+        std.sys.Fs.write("outside", raw)?
+        let invalid_outside: Option<Vec<u64>> = try dclm_order("outside", 2)
+        assert invalid_outside is .None
+    }
 }

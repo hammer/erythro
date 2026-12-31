@@ -37,6 +37,19 @@ Choose a fresh output directory. The packer reads sorted paths in order, keeps c
 
 Set `trial.files` on a copy of the full recipe to the absolute paths of `train.bin` and `validation.bin`, in that order. The training prefix needs `steps × batch × length + 1` tokens, or 134,217,729 at full size. Validation needs `batch × length + 1`, or 2,097,153. The tiny vocabulary of 64 cannot accept DeepSeek token IDs.
 
+To replay another trainer’s exact sample order, set `trial.row_order` to a file of little-endian uint32 row IDs with no header. The list must be a permutation of 0 through N−1 with at least `steps × batch` entries, up to 16,777,216. Rill reads all N rows plus one extra token and consumes the requested prefix of the permutation. Each row still gets its last target from the original stream. Validation stays in file order. Omit this setting to read both streams sequentially.
+
+For a single packed training shard, convert PithTrain’s `indices.npy` with NumPy before launching Rill.
+
+```python
+import numpy as np
+
+rows = np.load("indices.npy", allow_pickle=False)
+assert rows.ndim == 1 and np.array_equal(np.sort(rows), np.arange(len(rows)))
+rows.astype("<u4").tofile("order.u32")
+```
+
+
 The packer uses subsequent documents for validation, excludes exact training documents and rejects duplicate aligned rows across splits. It saves output hashes in `manifest.json`. Screen for near-duplicates separately. A single contiguous validation batch can be unrepresentative. PithTrain can reorder documents during tokenization and shuffle sequences at runtime. Freeze the actual token batches, including the look-ahead labels, for comparisons that require identical examples.
 
 ## Start from weights or resume optimizer state

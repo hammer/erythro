@@ -43,11 +43,32 @@ pub fn dclm_tokens(path: str, count: u64, vocab: u64) -> Vec<i32> needs { std.sy
     result
 }
 
-/// The last label of one row is also the first input of the next.
-priv fn dclm_batch(tokens: [i32], start: u64, m: Llama) -> Vec<i32> {
+// An external permutation of a fixed training pool. Short and long trials
+// consume prefixes of the same permutation. Never concatenate reordered
+// token chunks before reading labels, as that would change the last target.
+priv fn dclm_order(path: str, required: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, PjrtError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let n = std.sys.Fs.size(fd)?
+    let pool = n / 4
+    if pool < required || n % 4 != 0 || pool > 16777216 { fail PjrtError.InvalidTrial }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, n)?
+    let seen = Vec.filled<bool>(pool, false)
+    let order = Vec.with_capacity<u64>(pool)
+    for row in 0..pool {
+        let id = std.bytes.load_u32_le(raw, row * 4).to_u64()
+        if id >= pool || seen[id] { fail PjrtError.InvalidTrial }
+        seen[id] = true
+        order.push(id)
+    }
+    order
+}
+
+priv fn dclm_batch(tokens: [i32], order: [u64], m: Llama) -> Vec<i32> {
+    assert order.len() == m.batch
     let out = Vec.with_capacity<i32>(m.batch * (m.length + 1))
-    for i in 0..m.batch {
-        let base = start + i * m.length
+    for id in order {
+        let base = id * m.length
         for j in 0..=m.length { out.push(tokens[base + j]) }
     }
     out
@@ -55,13 +76,18 @@ priv fn dclm_batch(tokens: [i32], start: u64, m: Llama) -> Vec<i32> {
 
 priv fn dclm_batches(m: Llama, t: NativeTrial) -> Vec<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
     let size = m.batch * m.length
-    let train = dclm_tokens(t.files[0], t.steps * size, m.vocab)?
+    let rows = t.steps * m.batch
+    let order = if t.row_order.is_empty() { [i for i in 0..rows] } else { dclm_order(t.row_order, rows)? }
+    let count = order.len() * m.length
+    let train = dclm_tokens(t.files[0], count, m.vocab)?
     let held = dclm_tokens(t.files[1], size, m.vocab)?
-    if !native_disjoint(train.slice(0, t.steps * size), held.slice(0, size), m.length) {
+    if !native_disjoint(train.slice(0, count), held.slice(0, size), m.length) {
         std.sys.Stdio.eprintln("training and held-out files share a sequence")
         fail PjrtError.InvalidTrial
     }
-    let batches: Vec<Vec<i32>> = [dclm_batch(held, 0, m)]
-    for i in 0..t.steps { batches.push(dclm_batch(train, i * size, m)) }
+    let batches: Vec<Vec<i32>> = [dclm_batch(held, [j for j in 0..m.batch], m)]
+    for i in 0..t.steps {
+        batches.push(dclm_batch(train, order[i * m.batch..(i + 1) * m.batch], m))
+    }
     batches
 }

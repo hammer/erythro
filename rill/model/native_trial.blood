@@ -7,6 +7,7 @@ pub struct NativeTrial {
     seeds: Vec<u64> = [0]
     data_seed: u64 = 0
     files: Vec<str> = []
+    row_order: str = ""
     initial_weights: str = ""
 }
 
@@ -54,6 +55,9 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if t.steps < 1 || t.steps > c.optimizer.steps { return .Some("expected 1..optimizer.steps updates") }
     if c.model.length < 2 || c.model.vocab < 2 || c.model.vocab > 2147483648 {
         return .Some("expected length >= 2 and a vocabulary of 2..2147483648")
+    }
+    if !t.row_order.is_empty() && (t.files.len() != 2 || c.model.deepseek is .None) {
+        return .Some("row_order requires two packed DeepSeek inputs")
     }
     if !t.files.is_empty() && c.model.deepseek is .Some(_) {
         if t.files.len() != 2 { return .Some("deepseek requires [train, validation] tokenized files") }
