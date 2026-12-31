@@ -26,7 +26,7 @@ Inspect each pair’s `loss_delta` and update times. A negative delta favors the
 
 `model.hidden` sets the width of each expert and of any leading dense layer. Router weights have shape `[experts, width]`. Expert weights have shape `[experts, out, in]`. Scanning stacks a leading layer dimension. AdamW updates the whole bank, so a weight can change through momentum or weight decay even when no token selects that expert. With Hyperball, the router uses Adam and each expert projection keeps its own Frobenius norm.
 
-[Routing](rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
+The [default router](rill/model/snowball.blood) chooses the largest logits with lower expert IDs winning ties. Top-1 uses the selected sigmoid directly so the router can learn. For larger K the selected sigmoid weights are divided by their sum plus 1e-9. Backpropagation treats the IDs as fixed and differentiates both the selected gates and the chosen experts. The combine sum and the scatter-add of repeated expert gradients use FP32.
 
 Enable `audit` in the recipe to expose `model.layers.N.mlp.routes` and `model.layers.N.mlp.counts` on the forward-only `score` graph. N is the zero-based layer number including any dense prefix. Routes have shape `[batch, length, k]`. Counts include every position that executed the block, even ones with zero loss weight. They sum to `batch × length × k` per routed layer. Rill reports the final validation histograms under `runs[].expert_counts` in train mode. To inspect each training batch, [save route archives](rill/README.md#observe-expert-routing). Inspect these histograms across batches to find unused experts.
 
@@ -42,7 +42,7 @@ For small projections the decoder gathers the selected weights. Once `tokens × 
 
 The tile cursor runs sequentially in a StableHLO loop. Measure it on your device before choosing a large workload. `grouped_swiglu` accepts sorted local expert IDs and output-first weights. The caller handles cross-device dispatch and the final mix. The optional `./erythro expert-bank '{}'` graph contains the complete block and gradients for input, scales and three banks. Pass `{"gather":true}` for the small reference calculation.
 
-The `balance` setting adds a training penalty for uneven routing. This decoder uses no capacity drop or carried balancing bias. The [expert-parallel block](integrations/levanter/EXPERTS.md) covers inter-device dispatch and capacity experiments separately. Sharding weights over the batch mesh in the decoder does not provide that dispatch.
+The `balance` setting adds a training penalty for uneven routing. No token is dropped to meet a capacity limit. The [optional expert-parallel comparison](integrations/levanter/EXPERTS.md) explores capacity limits and other transports.
 
 ### Time the local expert bank
 
@@ -55,10 +55,42 @@ CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.
 
 Use `--pjrt-dir DIR` for an alternative plugin directory. The optional `--torch` comparison requires PyTorch with `torch._grouped_mm` and its gradient. The CPU control works with 2.9.1. For the CUDA control use a matching CUDA build on Hopper or newer with BF16 and widths divisible by 16. Omit `--gather` before increasing the dimensions. That implementation can exceed device memory.
 
-Times include stable sorting, local dispatch, all three projections, restoration of the original slot order, the weighted sum and backward pass. Routes and scaling factors are inputs. Measurements exclude router selection, inter-device exchange, compilation and host transfers. Both paths synchronize after every sample and return FP32 gradients. PyTorch runs eagerly and retains activations. Blood traces the block with rematerialization. The two GPU memory counters report allocator-specific peaks.
+Times include stable sorting, local dispatch, all three projections, restoration of the original slot order, the weighted sum and backward pass. Routes and scaling factors are inputs. These one-device measurements exclude router selection, compilation and host transfers. Both paths synchronize after every sample and return FP32 gradients. PyTorch runs eagerly and retains activations. The portable grouped loop recomputes hidden activations in backward. The optional CUDA implementation retains them. The two GPU memory counters report allocator-specific peaks.
 
 To include routing, attention, the loss and AdamW, time a full BF16 update in Rill. Review the first update separately and check that the final validation counts sum to 1,024 for each of the two layers. On GPU use `train-cuda`.
 
 ```sh
-./rill/run train .pjrt '{"training":{"model":{"batch":4,"length":128,"width":128,"heads":4,"kv_heads":2,"layers":2,"hidden":64,"vocab":256,"variants":{"moe_experts":8,"moe_top_k":2,"moe_shared_hidden":128}},"compute":"bf16","donate":true,"audit":true},"trial":{"steps":5,"seeds":[17]}}'
+./rill/run train .pjrt benchmarks/experts/train.json
 ```
+
+### Use the CUDA projection kernels
+
+[experts.cu](examples/kernels/experts.cu) assigns each 32×32 output tile to one thread block. The BF16 path uses tensor cores with FP32 accumulation. The FP32 path uses full-precision multiply-adds. A block that spans multiple experts processes each segment separately. The weight gradient reduces all rows for one expert before rounding. No route counts move to the host.
+
+After the [CUDA setup](rill/README.md#measure-gpu-performance), set `include` to the [XLA header directory](FFI.md#register-a-kernel-through-pjrt). On H100 with CUDA 13, build the library, review it and authorize it explicitly.
+
+```sh
+nvcc -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_90 --shared -Xcompiler=-fPIC \
+  -I"$include" examples/kernels/experts.cu -o .pjrt/experts.so
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py \
+  --cuda --bf16 --library .pjrt/experts.so --torch
+python benchmarks/experts/bindings.py .pjrt/experts.so benchmarks/experts/train.json > .pjrt/linked.json
+CUDA_VISIBLE_DEVICES=0 ./rill/run train-cuda .pjrt .pjrt/linked.json --allow-ffi
+```
+
+The recipe helper sets `training.linked_experts` and binds `expert_expand` for the gate and up projections, `expert_contract` for the down projection and their two `_vjp` functions. The benchmark’s `--library` option loads that library to run native code. Use trusted files only. A single-device training run still uses the built-in validation graph. Pipeline stages use the linked projections in both forward and backward passes.
+
+### Split a bank between two owners
+
+The [stage mesh](rill/model/expert_mesh.blood) divides the leading axis of each expert bank equally. With 64 experts, rank zero holds experts 0–31 and rank one holds 32–63. Each owner sees the sorted assignments, rebases their IDs to its own bank and computes only its contiguous segment. For an even number of assignments, [all-gather and reduce-scatter](core/expert_exchange.blood) exchange the sorted activation rows and their gradients. An odd row count uses replicated activation rows and a sum. Bank gradients remain on their owners. Activations crossing a pipeline boundary are replicated within a pair.
+
+This scheme sends all assignment rows to both owners even under balanced load. Measure both elapsed time and peak memory. A heavily skewed router can leave one owner idle. Repeat the CUDA test with `--tokens 65 --k 3` to cover the odd-row path.
+
+```sh
+OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py --bf16 --expert-parallel 2
+CUDA_VISIBLE_DEVICES=0,1 OPENBLAS_NUM_THREADS=1 python benchmarks/experts/compare.py \
+  --bf16 --expert-parallel 2 --cuda --library .pjrt/experts.so
+python integrations/levanter/check_deepseek_stages.py --pjrt-dir .pjrt --compute bf16 --expert-parallel 2
+```
+
+The first two commands include sorting and exchange in the timing. The third uses CPU PJRT to compare the logits, routes and full backward pass of four small DeepSeek stages with one unpartitioned update. That check requires NumPy and `ml_dtypes`.

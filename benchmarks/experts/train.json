@@ -1,0 +1,19 @@
+{
+  "training": {
+    "model": {
+      "batch": 4,
+      "length": 128,
+      "width": 128,
+      "heads": 4,
+      "kv_heads": 2,
+      "layers": 2,
+      "hidden": 64,
+      "vocab": 256,
+      "variants": {"moe_experts": 8, "moe_top_k": 2, "moe_shared_hidden": 128}
+    },
+    "compute": "bf16",
+    "donate": true,
+    "audit": true
+  },
+  "trial": {"steps": 5, "seeds": [17]}
+}
