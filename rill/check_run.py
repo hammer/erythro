@@ -172,6 +172,39 @@ def check_scan(work, train, directory, cuda):
     return compare
 
 
+def check_pairs(work, train, directory, cuda):
+    experiment = json.loads((HERE / "examples" / "compare.json").read_text())
+    experiment["trial"].update(steps=5, seeds=[31, 17])
+    experiment["candidate"]["optimizer"] = {"clip": 0.0}
+    command = "compare-cuda" if cuda else "compare"
+    report = invoke(work, RILL, command, directory, json.dumps(experiment))
+    pairs = report["pairs"]
+    np.testing.assert_equal([row["candidate_first"] for row in pairs], [False, True])
+    for name in ("baseline", "candidate"):
+        standalone = train(dict(training=experiment[name], trial=experiment["trial"]))
+        np.testing.assert_equal(report[name], standalone["plan"])
+        for row, result in zip(pairs, standalone["runs"], strict=True):
+            np.testing.assert_equal(row["seed"], result["seed"])
+            for field in ("initial_loss", "loss", "expert_counts"):
+                np.testing.assert_equal(row[name][field], result[field])
+            if name == "candidate":
+                for item in result["steps"]:
+                    np.testing.assert_equal(
+                        [item["gradient_norm"], item["clip_scale"]], [None, None]
+                    )
+    deltas = [
+        np.float32(p["candidate"]["loss"]) - np.float32(p["baseline"]["loss"])
+        for p in pairs
+    ]
+    np.testing.assert_equal(
+        report["candidate_wins"], np.count_nonzero(np.array(deltas) < 0)
+    )
+    np.testing.assert_equal(report["ties"], np.count_nonzero(np.array(deltas) == 0))
+    np.testing.assert_allclose(
+        report["mean_loss_delta"], np.mean(deltas, dtype=np.float64), rtol=1e-7
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pjrt-dir", type=Path, required=True)
@@ -187,6 +220,7 @@ if __name__ == "__main__":
                 work, RILL, command, directory, json.dumps(recipe), reject=reject
             )
 
+        check_pairs(work, train, directory, args.cuda)
         final = check_resume(work, train)
         compared = check_scan(work, train, directory, args.cuda)
     print(json.dumps(dict(command=command, restart_loss=final, native_parity=compared)))

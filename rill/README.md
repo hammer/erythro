@@ -46,6 +46,16 @@ Keep the full trial horizon and schedule fixed. Use `stop_after` to interrupt it
 
 The default data counts upward from reserved starting tokens. To use files, set `training.model.vocab` to at least 256 and `trial.files` to a pair of paths in training, validation order. Supply at least `steps × batch × length` training bytes and `batch × length` held-out bytes. Rill prepares this prefix in memory, rejects exact overlapping rows and masks the last target of each row. Screen for near-duplicates separately. Use a larger held-out corpus to assess research quality.
 
+## Compare two training recipes
+
+```sh
+./rill/run compare .pjrt rill/examples/compare.json
+```
+
+Use `compare-cuda` on one NVIDIA GPU. In the [example](examples/compare.json), the candidate adds a load-balancing penalty. Give [compare](compare.blood) two training configurations and a single trial. It validates both configurations before reading the data once, compiles both programs, then alternates which runs first for each seed. Only one training state is live at a time. Keep the batch size, sequence length and vocabulary identical. Different architectures may initialize parameters differently with the same seed.
+
+`loss_delta` is candidate minus baseline held-out cross-entropy, so negative favors the candidate. Compare the initial losses too. A win counts a strictly lower final loss. These counts and the mean describe the submitted seeds, without a significance test. With different parameter counts or FLOPs this is a fixed-token comparison. Set `audit` to include per-layer counts for the final held-out batch in each outcome. The update times include transfer and step metrics. Total time includes both compilations. For a genuine data experiment, set `trial.files` as above. The tiny synthetic example checks the machinery.
+
 ## Observe expert routing
 
 ```sh

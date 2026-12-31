@@ -1,0 +1,16 @@
+{
+  "baseline": {
+    "compute": "fp32",
+    "donate": true,
+    "audit": true,
+    "model": {"hidden": 8, "variants": {"moe_experts": 4, "moe_top_k": 2}}
+  },
+  "candidate": {
+    "compute": "fp32",
+    "donate": true,
+    "audit": true,
+    "model": {"hidden": 8, "variants": {"moe_experts": 4, "moe_top_k": 2}},
+    "balance": 0.01
+  },
+  "trial": {"steps": 16, "seeds": [31, 17, 37, 41], "data_seed": 7}
+}

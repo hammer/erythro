@@ -1,14 +1,13 @@
 namespace rill
 
-priv fn read_recipe(path: str) -> Recipe needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
-    let text = if path.starts_with("{") { path.clone() } else { std.sys.Fs.read_text(path)? }
-    std.json.decode<Recipe>(text)?
+priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path.starts_with("{") { path.clone() } else { std.sys.Fs.read_text(path)? }
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, erythro.PjrtError, StorageError } {
     let command = std.sys.Env.arg(0) ?? ""
     if (command is "plan" | "resolve") && std.sys.Env.arg(2) is .None {
-        let r = read_recipe(std.sys.Env.arg(1) ?? "{}")?
+        let r = std.json.decode<Recipe>(read_input(std.sys.Env.arg(1) ?? "{}")?)?
         check_recipe(r)?
         if command == "resolve" {
             std.sys.Stdio.write_out(std.json.encode(r))?
@@ -20,9 +19,10 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
     }
     let dir = std.sys.Env.arg(1) ?? ""
     let probe = command is "balance-probe" | "balance-probe-cuda"
-    let gpu = command is "train-cuda" | "balance-probe-cuda"
-    if (!probe && !(command is "train" | "train-cuda")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
-        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE]")
+    let paired = command is "compare" | "compare-cuda"
+    let gpu = command is "train-cuda" | "balance-probe-cuda" | "compare-cuda"
+    if (!probe && !paired && !(command is "train" | "train-cuda")) || dir.is_empty() || std.sys.Env.arg(3) is .Some(_) {
+        std.sys.Stdio.eprintln("usage: run resolve|plan [RECIPE] or run train|train-cuda PJRT_DIR [RECIPE] or run compare|compare-cuda PJRT_DIR COMPARISON")
         fail erythro.PjrtError.InvalidTrial
     }
     let path = std.sys.Env.arg(2) ?? "{}"
@@ -33,7 +33,13 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.
             std.sys.Stdio.write_out(balance_probe(p, path)?)?
             return
         }
-        let report = train(p, read_recipe(path)?)?
+        let text = read_input(path)?
+        if paired {
+            let result = compare(p, std.json.decode<Comparison>(text)?)?
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            return
+        }
+        let report = train(p, std.json.decode<Recipe>(text)?)?
         std.sys.Stdio.write_out(std.json.encode(report))?
     }
 }

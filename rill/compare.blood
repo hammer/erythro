@@ -1,0 +1,98 @@
+namespace rill
+
+/// One stream and one set of seeds for both training programs.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Comparison {
+    baseline: erythro.Training
+    candidate: erythro.Training
+    trial: erythro.NativeTrial
+}
+
+pub fn Comparison.validation_error(c: Comparison) -> Option<str> {
+    let a = c.baseline.model
+    let b = c.candidate.model
+    if a.batch != b.batch || a.length != b.length || a.vocab != b.vocab {
+        return .Some("comparisons require identical batch, length and vocabulary")
+    }
+    if c.baseline.trace_routes || c.candidate.trace_routes {
+        return .Some("use train with a separate output path for route archives")
+    }
+    let baseline = Recipe { training: c.baseline.clone(), trial: c.trial.clone() }
+    if baseline.validation_error() is .Some(reason) { return .Some(reason.clone()) }
+    let candidate = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
+    candidate.validation_error()
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    initial_loss: f32
+    loss: f32
+    updates_ns: u64
+    expert_counts: Map<str, Vec<i32>>
+}
+
+@derive(std.Json)
+pub struct Pair {
+    seed: u64
+    candidate_first: bool
+    baseline: Outcome
+    candidate: Outcome
+    loss_delta: f32
+}
+
+@derive(std.Json)
+pub struct ComparisonReport {
+    baseline: Plan
+    candidate: Plan
+    pairs: Vec<Pair>
+    mean_loss_delta: f64
+    candidate_wins: u64
+    ties: u64
+    total_ns: u64
+}
+
+priv fn outcome(run: Run) -> Outcome {
+    let updates_ns = 0u64
+    for item in run.steps { updates_ns += item.update_ns }
+    Outcome { initial_loss: run.initial_loss, loss: run.loss, updates_ns, expert_counts: run.expert_counts.clone() }
+}
+
+/// Alternate execution order across seeds, holding only one live training state.
+/// Score with held-out next-token cross-entropy, independent of training penalties.
+pub fn compare(p: erythro.Pjrt, c: Comparison) -> ComparisonReport needs { erythro.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { erythro.PjrtError, std.Malformed, StorageError, std.sys.IoError } {
+    if c.validation_error() is .Some(reason) {
+        std.sys.Stdio.eprintln(reason)
+        fail erythro.PjrtError.InvalidTrial
+    }
+    let begin = std.sys.Clock.now()
+    let batches = erythro.native_batches(c.baseline.model, c.trial)?
+    let a = Recipe { training: c.baseline.clone(), trial: c.trial.clone() }
+    let b = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
+    let base = prepare(p, a)?
+    let edit = prepare(p, b)?
+    let pairs: Vec<Pair> = []
+    let total = 0.0f64
+    let candidate_wins = 0u64
+    let ties = 0u64
+    for seed in c.trial.seeds {
+        let candidate_first = pairs.len() % 2 == 1
+        let (baseline, candidate) = if candidate_first {
+            let edited = outcome(train_seed(edit, p, b, batches, seed)?)
+            (outcome(train_seed(base, p, a, batches, seed)?), edited)
+        } else {
+            let original = outcome(train_seed(base, p, a, batches, seed)?)
+            (original, outcome(train_seed(edit, p, b, batches, seed)?))
+        }
+        let loss_delta = candidate.loss - baseline.loss
+        total += loss_delta.to_f64()
+        if loss_delta < 0.0 { candidate_wins += 1 }
+        if loss_delta == 0.0 { ties += 1 }
+        pairs.push(Pair { seed, candidate_first, baseline, candidate, loss_delta })
+    }
+    let mean_loss_delta = total / pairs.len().to_f64()
+    ComparisonReport {
+        baseline: base.plan, candidate: edit.plan, pairs, mean_loss_delta,
+        candidate_wins, ties, total_ns: std.sys.Clock.now() - begin
+    }
+}

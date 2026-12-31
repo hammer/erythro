@@ -1,0 +1,60 @@
+{
+  "baseline": {
+    "compute": "fp32",
+    "donate": true,
+    "model": {
+      "hidden": 96,
+      "variants": {
+        "moe_experts": 4,
+        "moe_top_k": 2
+      },
+      "batch": 4,
+      "length": 64,
+      "vocab": 256,
+      "width": 64,
+      "layers": 2
+    },
+    "precision": "HIGHEST",
+    "optimizer": {
+      "steps": 48,
+      "warmup": 4
+    },
+    "audit": true
+  },
+  "candidate": {
+    "compute": "fp32",
+    "donate": true,
+    "model": {
+      "hidden": 96,
+      "variants": {
+        "moe_experts": 4,
+        "moe_top_k": 2
+      },
+      "batch": 4,
+      "length": 64,
+      "vocab": 256,
+      "width": 64,
+      "layers": 2
+    },
+    "balance": 0.01,
+    "precision": "HIGHEST",
+    "optimizer": {
+      "steps": 48,
+      "warmup": 4
+    },
+    "audit": true
+  },
+  "trial": {
+    "steps": 48,
+    "seeds": [
+      31,
+      17,
+      37,
+      41
+    ],
+    "files": [
+      "llama.blood",
+      "scan.blood"
+    ]
+  }
+}

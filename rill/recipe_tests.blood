@@ -30,3 +30,14 @@ test "a paired sweep cannot overwrite previous seeds' artifacts" {
     assert r.validation_error() is .Some(_)
     assert trace_path("traces", 31) == "traces/step-00000031.npz"
 }
+
+test "paired runs permit architecture changes on the same stream and reject a different vocabulary" {
+    let c = std.json.decode<Comparison>(r#"{"baseline":{},"candidate":{"model":{"hidden":32,"variants":{"moe_experts":4,"moe_top_k":2}}},"trial":{"seeds":[15,17]}}"#)?
+    assert c.validation_error() is .None
+    c.candidate.model.vocab = 128
+    assert c.validation_error() is .Some(_)
+    c.baseline.model.vocab = 128
+    assert c.validation_error() is .None
+    c.trial.seeds = [5, 5]
+    assert c.validation_error() is .Some(_)
+}

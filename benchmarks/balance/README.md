@@ -30,3 +30,9 @@ For each of three seeds, generate random logits and a skewed case that boosts th
 - `median_us` is the median across pairs of each worker's median time per synchronized forward and backward call. Each of seven samples sums 100 calls after ten warm-ups. Inputs stay resident. Results are discarded between calls. This excludes data generation, file I/O, host transfers, initialization and graph compilation.
 - `records` contains raw nanosecond samples, upload and download times, and per-process wall time including imports, file I/O, warm-up and repeats. Rill reports graph tracing and PJRT compilation separately. The PithTrain wrapper time only creates the callable. PyTorch's lazy compilation, if enabled, occurs in `first_ns`. Compiler caches may already be warm.
 - Compare both input distributions and report which execution mode was used. Neither this isolated operation nor its process startup measures training throughput, time to convergence or agent efficiency.
+
+## Test the effect on training
+
+From the workspace root, run `./rill/run compare .pjrt benchmarks/balance/code.json` or use `compare-cuda` with one GPU. The [paired recipe](code.json) switches the balance coefficient from zero to 0.01, holding the rest of training fixed. This uses the first 12,288 bytes of `llama.blood` for training and 256 bytes of `scan.blood` for scoring. Pin the repository revision when comparing results. No external downloads are needed after installation.
+
+For each seed and routed layer, divide the largest final expert count by that layer's mean count. A value of 1 indicates equal load. Average those ratios across layers and seeds. Check held-out loss separately. The counts include all 256 positions. The loss covers the 252 next-token targets after row ends are masked. This is a small integration experiment on related source files. The held-out sample is too small to choose a production coefficient.
