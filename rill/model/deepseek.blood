@@ -72,6 +72,7 @@ priv fn yarn_rotate(x: Tensor, angle: Tensor) -> Tensor needs { Trace } {
     real.mul(cos).sub(imag.mul(sin)).concat(imag.mul(cos).add(real.mul(sin)), 3)
 }
 
+@derive(Copy)
 priv struct LatentAttention {
     query: Tensor
     compress: Tensor

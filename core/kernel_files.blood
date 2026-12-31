@@ -52,7 +52,7 @@ pub fn require_ffi_opt_in(bindings: Vec<KernelBinding>, allowed: bool) needs { s
     }
 }
 
-priv struct KernelHandler { binding: FfiBinding, target: str }
+priv struct KernelHandler { symbol: str, binding: FfiBinding, target: str }
 
 pub struct LinkedProgram {
     graph: Artifact
@@ -100,7 +100,7 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
             }
             let target = "erythro_${f.handler}_$id"
             kernels.push(.Ffi(b.symbol.clone(), target.clone(), f.options.clone() ?? FfiOptions {}))
-            handlers.push(KernelHandler { binding: f.clone(), target })
+            handlers.push(KernelHandler { symbol: b.symbol.clone(), binding: f.clone(), target })
         } else {
             let text = std.sys.Fs.read_text(b.stablehlo) catch {
                 err => {
@@ -122,6 +122,14 @@ pub fn link_files(move a: Artifact, bindings: Vec<KernelBinding>) -> LinkedProgr
 
 pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     for h in program.handlers {
+        if h.symbol != "embedding_vjp" {
+            for axis in program.graph.mesh {
+                if axis.size > 1 {
+                    std.sys.Stdio.eprintln("multi-device FFI requires embedding_vjp")
+                    fail PjrtError.InvalidTrial
+                }
+            }
+        }
         let f = h.binding
         if f.platform != p.platform && !(f.platform == "cuda" && p.platform == "gpu") {
             std.sys.Stdio.eprintln("FFI handler ${f.handler} requires ${f.platform}, got ${p.platform}")
