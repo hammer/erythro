@@ -151,13 +151,12 @@ def run_candidate(engine, options, mesh, data, *, overlap=False):
         # Trace shapes once. Each worker needs its own explicit JAX mesh context.
         shapes = jax.eval_shape(initialize, key)
 
-        def compile_score():
-            with jax.set_mesh(mesh):
-                return evaluate.lower(shapes.params, data[-1]).compile()
-
         with ThreadPoolExecutor(max_workers=2) as pool:
             init_job = pool.submit(init_model)
-            score_job = pool.submit(compile_score)
+            # Trace the scorer on this thread before tracing the trainer. Concurrent
+            # first-use in einops can race its lazy JAX backend registration.
+            score = evaluate.lower(shapes.params, data[-1])
+            score_job = pool.submit(score.compile)
             step = compile_step(shapes)
             state = init_job.result()
             score_fn = score_job.result()
