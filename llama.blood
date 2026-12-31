@@ -26,6 +26,7 @@ priv struct Vanilla {
     linked: bool
     linked_loss: bool
     linked_embedding: bool
+    audit: bool
 }
 
 @derive(Copy)
@@ -286,6 +287,11 @@ priv fn adam_state(run: Pass, a: Adam) -> Vec<Output> needs { Trace } {
     for i in 0..run.grads.len() {
         let g = run.grads[i]
         let name = run.bank.names[i]
+        if run.bank.recipe is .Vanilla(cfg) {
+            if cfg.audit && name == "model.embed_tokens.weight" {
+                out.push(g.mul(g).total().sqrt().named("embedding_grad"))
+            }
+        }
         let param = run.bank.values[i]
         let shape = param.shape()
         if a.clip > 0.0 {

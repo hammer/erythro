@@ -26,6 +26,7 @@ from levanter.grug.sharding import compact_grug_mesh
 from levanter.optim.config import AdamConfig
 from levanter.schedule import BatchSchedule
 
+from audit import audit_step, restore_adam
 from belay_profile import profile_pair
 from belay_state import evaluation, load_pair, save_pair
 from host import Executable, Runtime, compile_artifact, emit, load_module
@@ -397,10 +398,18 @@ class ScaledCompute:
         )
 
 
-def grug_step(optimizer, mp, microbatches, tree, runtime_scale):
+def grug_step(optimizer, mp, microbatches, tree, runtime_scale, audit=False):
     def step(policy):
         return train._make_train_step(
-            optimizer, policy, z_loss_weight=1e-4, grad_accum_microbatches=microbatches
+            optimizer,
+            policy,
+            z_loss_weight=1e-4,
+            grad_accum_microbatches=microbatches,
+            watch_config=train.WatchConfig(
+                watch_targets=["grads"], split_scan_layers=False
+            )
+            if audit
+            else None,
         )
 
     def scaled_step(state, inputs):
@@ -410,9 +419,11 @@ def grug_step(optimizer, mp, microbatches, tree, runtime_scale):
     return train._flat_train_step(scaled_step if runtime_scale else step(mp), tree)
 
 
-def compile_grug(optimizer, mp, microbatches, tree, arrays, first, runtime_scale):
+def compile_grug(
+    optimizer, mp, microbatches, tree, arrays, first, runtime_scale, audit=False
+):
     start = perf_counter()
-    native = grug_step(optimizer, mp, microbatches, tree, runtime_scale)
+    native = grug_step(optimizer, mp, microbatches, tree, runtime_scale, audit)
     ref = native.lower(arrays, first)
     lowered = perf_counter()
     compiled = ref.compile()
@@ -482,6 +493,8 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         microbatches=options.microbatches,
         optimizer=dict(lr=peak),
     )
+    if options.audit:
+        config["audit"] = True
     if options.link_embedding:
         config["linked_embedding"] = True
     if options.link_loss:
@@ -522,6 +535,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         link_attention=options.link_attention,
         link_loss=options.link_loss,
         link_embedding=options.link_embedding,
+        diagnostic=options.audit or bool(options.replay),
         vocab_tile=options.vocab_tile if options.link_loss else None,
     )
 
@@ -609,6 +623,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                     arrays,
                     native_inputs(first),
                     options.runtime_scale,
+                    options.audit,
                 )
             else:
                 blood, compile_time[name] = compile_erythro(
@@ -644,13 +659,18 @@ def benchmark(options, mesh, reuse: Pair | None = None):
     del weights, state
     durations = {"jax": [], "erythro": []}
     samples = {}
+    triggered = set()
     for i in range(options.steps):
         batch = next(source) if i else first
         native_batch = native_inputs(batch)
         buffers = place_batch(batch, options.microbatches, ports, blood)
         jax.block_until_ready((buffers, batch))
         sample = i in (0, 1, 7, 36, options.steps - 1) or (offset + i + 1) % 100 == 0
-        if sample and probes:
+        capture = options.replay == "both" and (sample or options.audit)
+        if capture:
+            duplicate = [x.copy() for x in arrays]
+            previous = {blood.inputs[t].name: args[t].copy() for t, _ in slots}
+        if sample and probes and not capture:
             before = {
                 k: v.copy()
                 for k, v in unpack(tree.unflatten(arrays), options.scan_layers).items()
@@ -660,7 +680,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
         for name in order if i % 2 == 0 else reversed(order):
             start = perf_counter()
             if name == "jax":
-                arrays, metrics, _ = compiled(arrays, native_batch)
+                arrays, metrics, watch = compiled(arrays, native_batch)
                 jax.block_until_ready((arrays, metrics))
             else:
                 for slot, buf in buffers:
@@ -670,7 +690,38 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                     args[slot] = results[src]
                 jax.block_until_ready(results)
             durations[name].append(perf_counter() - start)
+        if options.audit:
+            stats = audit_step(tree.unflatten(arrays), watch, results, out)
+            report(audit_index=offset + i, **stats)
+            for impl, row in stats.items():
+                if impl not in triggered and row["grad"] >= options.trigger:
+                    triggered.add(impl)
+                    if capture:
+                        sample = True
         if sample:
+            if capture:
+                template = tree.unflatten(duplicate)
+                before = unpack(template, options.scan_layers)
+                blood_before = jax.device_get(previous)
+                reverse = restore_adam(
+                    template, blood_before, options.scan_layers, as_grug_model
+                )
+                repeated, reverse_metrics, _ = compiled(reverse, native_batch)
+                blood_after = jax.device_get(
+                    {blood.inputs[t].name: results[s] for t, s in slots}
+                )
+                report(
+                    replay_index=offset + i,
+                    replay_impl="jax",
+                    incoming="erythro",
+                    replay_loss=float(reverse_metrics["train/loss"]),
+                    target_loss=float(results[out["loss"]]),
+                    **compare(
+                        blood_after,
+                        unpack(tree.unflatten(repeated), options.scan_layers),
+                        blood_before,
+                    ),
+                )
             ref_state = tree.unflatten(arrays)
             loss_jax = float(metrics["train/loss"])
             loss_er = float(results[out["loss"]])
@@ -689,12 +740,13 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 "lr": lr,
             }
             reference = unpack(ref_state, options.scan_layers)
-            if options.replay == "attention":
+            if options.replay in ("attention", "both"):
                 repeated, second_metrics, _ = compiled(duplicate, native_batch)
                 repeated_state = unpack(tree.unflatten(repeated), options.scan_layers)
                 report(
                     replay_index=offset + i,
                     replay_impl="jax",
+                    incoming="jax",
                     replay_loss=float(second_metrics["train/loss"]),
                     target_loss=loss_jax,
                     **compare(reference, repeated_state, before),
@@ -711,6 +763,7 @@ def benchmark(options, mesh, reuse: Pair | None = None):
                 report(
                     replay_index=offset + i,
                     replay_impl="erythro",
+                    incoming="jax",
                     replay_head=head,
                     replay_linked=linked,
                     replay_loss=float(replay["loss"]),
@@ -816,8 +869,19 @@ def parse_args(argv=None):
         "--replay",
         nargs="?",
         const="current",
-        choices=("current", "heads", "attention"),
+        choices=("current", "heads", "attention", "both"),
         help="replay sampled JAX states with the selected step, both head precisions or both attention paths and repeated Grug",
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="record gradient and moment norms every step, outside performance tests",
+    )
+    parser.add_argument(
+        "--trigger",
+        type=float,
+        default=1.0,
+        help="replay the first crossing per backend with --audit --replay both",
     )
     parser.add_argument("--head-backward", choices=["fp32", "compute"], default="fp32")
     parser.add_argument(
@@ -939,6 +1003,8 @@ def parse_args(argv=None):
         parser.error("query multipliers must be finite and distinct")
     if options.vocab_tile < 1 or (options.vocab_tile != 8192 and not options.link_loss):
         parser.error("--vocab-tile requires a positive tile with --link-loss")
+    if not np.isfinite(options.trigger) or options.trigger <= 0:
+        parser.error("trigger must be finite and positive")
     if options.layers is not None and options.layers < 1:
         parser.error("layers must be positive")
     if options.link_loss and (

@@ -13,6 +13,7 @@ pub struct Training {
     runtime_scale: bool = false
     scan_layers: bool = false
     linked_attention: bool = false
+    audit: bool = false
     linked_embedding: bool = false
     linked_loss: bool = false
     vocab_tile: u64 = 8192
@@ -79,7 +80,7 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     assert c.head_backward is "fp32" | "compute"
     let backward: DType = if c.head_backward is "compute" && compute is .Mixed { .BF16 } else { .F32 }
     let scale = if c.runtime_scale { input("qk_mult", [], .F32) } else { scalar(c.qk_mult) }
-    let config = Vanilla { mult: scale, backward, scan: c.scan_layers, linked: c.linked_attention, linked_loss: c.linked_loss, linked_embedding: c.linked_embedding }
+    let config = Vanilla { mult: scale, backward, scan: c.scan_layers, linked: c.linked_attention, linked_loss: c.linked_loss, linked_embedding: c.linked_embedding, audit: c.audit }
     let p = vanilla_step(m, compute, config, c.z_loss, c.optimizer, c.microbatches)
     p.donate = c.donate
     p.precision = c.precision.clone()
