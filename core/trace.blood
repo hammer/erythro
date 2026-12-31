@@ -53,6 +53,7 @@ pub enum Primitive {
     Pick(Tensor, Tensor)
     Put(Tensor, Tensor)
     Gather(Tensor, Tensor, DType)
+    Reorder(Tensor, Tensor, Tensor)
     Scatter(Tensor, Tensor)
 }
 
@@ -282,6 +283,15 @@ pub fn Tensor.rows_accumulating(table: Tensor, ids: Tensor, accumulator: DType) 
     let shape = ids.shape()
     shape.push(table.shape()[table.last()])
     bind(.Gather(table, ids, accumulator), shape, table.dtype())
+}
+
+/// Reorder rows by a permutation and its inverse. Supplying both maps lets
+/// the transpose read consecutive slot groups without atomic scatter-adds.
+pub fn Tensor.reorder(table: Tensor, ids: Tensor, inverse: Tensor) -> Tensor needs { Trace } {
+    assert table.rank() >= 2 && ids.dtype() == .I32 && inverse.dtype() == .I32
+    assert table.rank() == ids.rank() + 1 && ids.shape() == inverse.shape()
+    for axis in 0..ids.rank() { assert table.shape()[axis] == ids.shape()[axis] }
+    bind(.Reorder(table, ids, inverse), table.shape(), table.dtype())
 }
 
 /// Inspect a recorded operation by position without creating a tensor handle.

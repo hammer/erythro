@@ -95,6 +95,7 @@ priv fn rewire(op: Primitive, f: Tensor -> Tensor from { f }) -> Primitive {
         .Pick(x, ids) => .Pick(f(x), f(ids))
         .Put(x, ids) => .Put(f(x), f(ids))
         .Gather(x, ids, dt) => .Gather(f(x), f(ids), dt)
+        .Reorder(x, ids, inverse) => .Reorder(f(x), f(ids), f(inverse))
         .Scatter(x, ids) => .Scatter(f(x), f(ids))
     }
 }

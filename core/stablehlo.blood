@@ -149,7 +149,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let sizes: Vec<str> = Vec.filled(k + 1, "1")
             return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [$k], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$k], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
-        .Gather(x, ids, _) => {
+        .Gather(x, ids, _) | .Reorder(x, ids, _) => {
             let k = p.equations[ids.id].shape.len()
             let axis = p.equations[x.id].shape.len() - 2
             let dims = axes(axis)

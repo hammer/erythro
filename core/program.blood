@@ -79,7 +79,7 @@ pub fn Program.vmap(p: Program, size: u64) -> Program fails { MapError } {
             .TakeGrad(x, ids, k) => .TakeGrad(x, ids, k + 1)
             .Sum(x, dims) => .Sum(x, shifted_axes(dims))
             .Max(x, k) => .Max(x, k + 1)
-            .Gather(_, _, _) | .Scatter(_, _) => eq.op.clone()
+            .Gather(_, _, _) | .Reorder(_, _, _) | .Scatter(_, _) => eq.op.clone()
             .CustomCall(_, _, _) => fail .CustomDerivative
             .Custom(_, _, _, _) | .Pullback(_, _, _) => fail .CustomDerivative
             .Objective(_, _, _, _) => fail .LinkedObjective
