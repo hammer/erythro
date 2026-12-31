@@ -153,7 +153,8 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             } else {
                 "update_window_dims = [$k], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0]"
             }
-            let s = "%zero$id = stablehlo.constant dense<0.0> : $result\n    "
+            let zero = if eq.dtype is .I32 { "0" } else { "0.0" }
+            let s = "%zero$id = stablehlo.constant dense<$zero> : $result\n    "
             s.push("%v$id = \"stablehlo.scatter\"(%zero$id, %v${ids.id}, %v${g.id}) <{scatter_dimension_numbers = #stablehlo.scatter<$layout, index_vector_dim = $k>}> ({\n")
             s.push("    ^bb0(%l$id: tensor<$elem>, %r$id: tensor<$elem>):\n")
             s.push("      %s$id = stablehlo.add %l$id, %r$id : tensor<$elem>\n")
