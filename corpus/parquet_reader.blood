@@ -1,0 +1,583 @@
+namespace corpus
+
+priv fn read_varint_at(data: [u8], mut pos: u64) -> u64 fails { CorpusError } {
+    let result = 0u64
+    let shift = 0u64
+    loop {
+        if pos >= data.len() || shift >= 64u64 {
+            fail .InvalidFormat { msg: "truncated Parquet varint" }
+        }
+        let b = data[pos]
+        pos += 1u64
+        result |= (b & 127u8).to_u64() << shift
+        if (b & 128u8) == 0u8 { return result }
+        shift += 7u64
+    }
+}
+
+priv fn read_zigzag_at(data: [u8], mut pos: u64) -> i64 fails { CorpusError } {
+    let u = read_varint_at(data, mut pos)?
+    let half = (u >> 1u64).to_i64()
+    if (u & 1u64) == 0u64 { half } else { -half - 1i64 }
+}
+
+/// Unpack `count` LSB-first `bit_width`-bit unsigned integers starting at `pos` in `data`.
+priv fn unpack_bitpacked_u32(data: [u8], mut pos: u64, bit_width: u64, count: u64, limit: u64, mut out: Vec<u32>) fails { CorpusError } {
+    let total_bytes = (count * bit_width + 7u64) / 8u64
+    if pos + total_bytes > data.len() {
+        fail .InvalidFormat { msg: "truncated bit-packed run in Parquet stream" }
+    }
+    let mask = if bit_width >= 32u64 { 4294967295u64 } else { (1u64 << bit_width) - 1u64 }
+    let bit_pos = 0u64
+    for _ in 0u64..count {
+        let byte_idx = pos + (bit_pos >> 3u64)
+        let bit_off = bit_pos & 7u64
+        let raw = 0u64
+        let needed_bytes = (bit_off + bit_width + 7u64) >> 3u64
+        for k in 0u64..needed_bytes {
+            if byte_idx + k < data.len() {
+                raw |= data[byte_idx + k].to_u64() << (k * 8u64)
+            }
+        }
+        let val = ((raw >> bit_off) & mask).to_u32()
+        if out.len() < limit { out.push(val) }
+        bit_pos += bit_width
+    }
+    pos += total_bytes
+}
+
+/// Decode a Parquet RLE/Bit-Packed Hybrid stream into `num_values` unsigned integers.
+pub fn decode_rle_bitpacked(data: [u8], bit_width: u64, num_values: u64) -> Vec<u32> fails { CorpusError } {
+    if bit_width == 0u64 {
+        return Vec.filled<u32>(num_values, 0u32)
+    }
+    if bit_width > 32u64 {
+        fail .InvalidFormat { msg: "invalid RLE bit_width $bit_width" }
+    }
+    let out = Vec.with_capacity<u32>(num_values)
+    let pos = 0u64
+    let byte_width = (bit_width + 7u64) / 8u64
+    while out.len() < num_values && pos < data.len() {
+        let header = read_varint_at(data, mut pos)?
+        if (header & 1u64) == 0u64 {
+            let run_len = header >> 1u64
+            if pos + byte_width > data.len() {
+                fail .InvalidFormat { msg: "truncated RLE value in Parquet stream" }
+            }
+            let val = 0u32
+            for k in 0u64..byte_width {
+                val |= data[pos + k].to_u32() << (k.to_u32() * 8u32)
+            }
+            pos += byte_width
+            let take = std.num.min(run_len, num_values - out.len())
+            for _ in 0u64..take { out.push(val) }
+        } else {
+            let groups = header >> 1u64
+            unpack_bitpacked_u32(data, mut pos, bit_width, groups * 8u64, num_values, mut out)?
+        }
+    }
+    if out.len() < num_values {
+        fail .InvalidFormat { msg: "RLE/bit-packed stream ended early: got ${out.len()}, need $num_values" }
+    }
+    out
+}
+
+/// Decode `DELTA_BINARY_PACKED` signed 64-bit integers starting at `pos`.
+priv fn decode_delta_binary_packed(data: [u8], mut pos: u64) -> Vec<i64> fails { CorpusError } {
+    let block_size = read_varint_at(data, mut pos)?
+    let miniblocks_per_block = read_varint_at(data, mut pos)?
+    let total_count = read_varint_at(data, mut pos)?
+    let first_value = read_zigzag_at(data, mut pos)?
+    let out = Vec.with_capacity<i64>(total_count)
+    if total_count == 0u64 { return out }
+    out.push(first_value)
+    if total_count == 1u64 { return out }
+    if miniblocks_per_block == 0u64 || block_size % miniblocks_per_block != 0u64 {
+        fail .InvalidFormat { msg: "invalid DELTA_BINARY_PACKED block geometry" }
+    }
+    let vals_per_mini = block_size / miniblocks_per_block
+    let cur = first_value
+    while out.len() < total_count {
+        let min_delta = read_zigzag_at(data, mut pos)?
+        if pos + miniblocks_per_block > data.len() {
+            fail .InvalidFormat { msg: "truncated DELTA_BINARY_PACKED bit widths" }
+        }
+        let widths = data[pos..(pos + miniblocks_per_block)].to_vec()
+        pos += miniblocks_per_block
+        for mb in 0u64..miniblocks_per_block {
+            if out.len() >= total_count { break }
+            let bw = widths[mb].to_u64()
+            if bw == 0u64 {
+                let take = std.num.min(vals_per_mini, total_count - out.len())
+                for _ in 0u64..take {
+                    cur += min_delta
+                    out.push(cur)
+                }
+            } else {
+                let deltas = Vec.with_capacity<u32>(vals_per_mini)
+                unpack_bitpacked_u32(data, mut pos, bw, vals_per_mini, vals_per_mini, mut deltas)?
+                let take = std.num.min(vals_per_mini, total_count - out.len())
+                for k in 0u64..take {
+                    cur += min_delta + deltas[k].to_i64()
+                    out.push(cur)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_plain_byte_arrays(data: [u8], mut pos: u64, count: u64) -> Vec<Vec<u8>> fails { CorpusError } {
+    let out = Vec.with_capacity<Vec<u8>>(count)
+    for _ in 0u64..count {
+        if pos + 4u64 > data.len() {
+            fail .InvalidFormat { msg: "truncated PLAIN BYTE_ARRAY length" }
+        }
+        let n = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if pos + n > data.len() {
+            fail .InvalidFormat { msg: "truncated PLAIN BYTE_ARRAY payload" }
+        }
+        out.push(data[pos..(pos + n)].to_vec())
+        pos += n
+    }
+    out
+}
+
+priv fn decode_plain_f64s(phys_type: i32, data: [u8], mut pos: u64, count: u64) -> Vec<f64> fails { CorpusError } {
+    let out = Vec.with_capacity<f64>(count)
+    if phys_type == PQ_TYPE_INT32 {
+        if pos + count * 4u64 > data.len() { fail .InvalidFormat { msg: "truncated PLAIN INT32" } }
+        for i in 0u64..count {
+            out.push(std.bytes.load_u32_le(data, pos + i * 4u64).to_i32().to_f64())
+        }
+        pos += count * 4u64
+    } else if phys_type == PQ_TYPE_INT64 {
+        if pos + count * 8u64 > data.len() { fail .InvalidFormat { msg: "truncated PLAIN INT64" } }
+        for i in 0u64..count {
+            out.push(std.bytes.load_u64_le(data, pos + i * 8u64).to_i64().to_f64())
+        }
+        pos += count * 8u64
+    } else if phys_type == PQ_TYPE_FLOAT {
+        if pos + count * 4u64 > data.len() { fail .InvalidFormat { msg: "truncated PLAIN FLOAT" } }
+        for i in 0u64..count {
+            out.push(std.f32.from_bits(std.bytes.load_u32_le(data, pos + i * 4u64)).to_f64())
+        }
+        pos += count * 4u64
+    } else if phys_type == PQ_TYPE_DOUBLE {
+        if pos + count * 8u64 > data.len() { fail .InvalidFormat { msg: "truncated PLAIN DOUBLE" } }
+        for i in 0u64..count {
+            out.push(std.f64.from_bits(std.bytes.load_u64_le(data, pos + i * 8u64)))
+        }
+        pos += count * 8u64
+    } else if phys_type == PQ_TYPE_BOOLEAN {
+        let bytes_needed = (count + 7u64) / 8u64
+        if pos + bytes_needed > data.len() { fail .InvalidFormat { msg: "truncated PLAIN BOOLEAN" } }
+        for i in 0u64..count {
+            let b = data[pos + (i >> 3u64)]
+            let bit = (b >> (i & 7u64).to_u8()) & 1u8
+            out.push(if bit != 0u8 { 1.0f64 } else { 0.0f64 })
+        }
+        pos += bytes_needed
+    } else {
+        fail .Unsupported { msg: "unsupported Parquet numeric physical type: $phys_type" }
+    }
+    out
+}
+
+priv fn decode_delta_length_byte_arrays(data: [u8], mut pos: u64, count: u64) -> Vec<Vec<u8>> fails { CorpusError } {
+    let lengths = decode_delta_binary_packed(data, mut pos)?
+    if lengths.len() < count {
+        fail .InvalidFormat { msg: "DELTA_LENGTH_BYTE_ARRAY length count mismatch" }
+    }
+    let out = Vec.with_capacity<Vec<u8>>(count)
+    for i in 0u64..count {
+        let len_i = lengths[i]
+        if len_i < 0i64 || pos + len_i.to_u64() > data.len() {
+            fail .InvalidFormat { msg: "DELTA_LENGTH_BYTE_ARRAY string bounds error" }
+        }
+        let n = len_i.to_u64()
+        out.push(data[pos..(pos + n)].to_vec())
+        pos += n
+    }
+    out
+}
+
+priv fn decode_delta_byte_arrays(data: [u8], mut pos: u64, count: u64) -> Vec<Vec<u8>> fails { CorpusError } {
+    let prefixes = decode_delta_binary_packed(data, mut pos)?
+    let suffixes = decode_delta_length_byte_arrays(data, mut pos, count)?
+    let out = Vec.with_capacity<Vec<u8>>(count)
+    let prev: Vec<u8> = []
+    for i in 0u64..count {
+        let p_len = prefixes[i]
+        if p_len < 0i64 || p_len.to_u64() > prev.len() {
+            fail .InvalidFormat { msg: "DELTA_BYTE_ARRAY prefix length exceeds previous value" }
+        }
+        let pl = p_len.to_u64()
+        let suf = suffixes[i]
+        let cur = Vec.with_capacity<u8>(pl + suf.len())
+        for k in 0u64..pl { cur.push(prev[k]) }
+        for b in suf { cur.push(b) }
+        prev = cur.clone()
+        out.push(move cur)
+    }
+    out
+}
+
+priv fn decode_page_def_levels_v1(payload: [u8], max_def: u64, num_values: u64) -> (Vec<u32>, u64) fails { CorpusError } {
+    if max_def == 0u64 {
+        return (Vec.filled<u32>(num_values, 0u32), 0u64)
+    }
+    if payload.len() < 4u64 {
+        fail .InvalidFormat { msg: "truncated V1 definition levels length" }
+    }
+    let byte_len = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    if 4u64 + byte_len > payload.len() {
+        fail .InvalidFormat { msg: "V1 definition levels exceed page size" }
+    }
+    let defs = decode_rle_bitpacked(payload[4u64..(4u64 + byte_len)], 1u64, num_values)?
+    (move defs, 4u64 + byte_len)
+}
+
+priv enum ColumnValues {
+    Strings(Vec<Option<str>>)
+    Numbers(Vec<Option<f64>>)
+}
+
+priv fn read_column_chunk_values(
+    fd: std.os.Fd,
+    chunk: ParquetColumnChunk,
+    max_def: u64,
+    want_strings: bool,
+) -> ColumnValues needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let meta = chunk.meta
+    let start_off = match meta.dictionary_page_offset {
+        .Some(d_off) => if d_off > 0i64 && d_off < meta.data_page_offset { d_off.to_u64() } else { meta.data_page_offset.to_u64() }
+        .None => meta.data_page_offset.to_u64()
+    }
+    let total_bytes = meta.total_compressed_size.to_u64()
+    let raw = std.sys.Fs.read_exact_at(fd, start_off, total_bytes)?
+
+    let str_dict: Vec<Vec<u8>> = []
+    let num_dict: Vec<f64> = []
+    let out_strs: Vec<Option<str>> = []
+    let out_nums: Vec<Option<f64>> = []
+    let target_values = meta.num_values.to_u64()
+    let pos = 0u64
+    let seen = 0u64
+
+    while pos < raw.len() && seen < target_values {
+        let (ph, after_hdr) = parse_parquet_page_header(raw, pos)?
+        let comp_sz = ph.compressed_page_size.to_u64()
+        let uncomp_sz = ph.uncompressed_page_size.to_u64()
+        if after_hdr + comp_sz > raw.len() {
+            fail .InvalidFormat { msg: "Parquet page payload exceeds column chunk bounds" }
+        }
+        let page_raw = raw[after_hdr..(after_hdr + comp_sz)]
+        pos = after_hdr + comp_sz
+
+        if ph.page_type == PQ_PAGE_DICTIONARY {
+            let .Some(dh) = ph.dict else { fail .InvalidFormat { msg: "missing DictionaryPageHeader" } }
+            let uncomp = decompress_parquet_page(meta.codec, page_raw, uncomp_sz)?
+            let d_pos = 0u64
+            let cnt = dh.num_values.to_u64()
+            if want_strings {
+                str_dict = decode_plain_byte_arrays(uncomp, mut d_pos, cnt)?
+            } else {
+                num_dict = decode_plain_f64s(meta.phys_type, uncomp, mut d_pos, cnt)?
+            }
+            continue
+        }
+
+        let (num_vals, encoding, defs, val_bytes): (u64, i32, Vec<u32>, Vec<u8>) = if ph.page_type == PQ_PAGE_DATA {
+            let .Some(dh) = ph.data_v1 else { fail .InvalidFormat { msg: "missing DataPageHeader" } }
+            let uncomp = decompress_parquet_page(meta.codec, page_raw, uncomp_sz)?
+            let nv = dh.num_values.to_u64()
+            let (d_lvls, v_off) = decode_page_def_levels_v1(uncomp, max_def, nv)?
+            (nv, dh.encoding, move d_lvls, uncomp[v_off..uncomp.len()].to_vec())
+        } else if ph.page_type == PQ_PAGE_DATA_V2 {
+            let .Some(dh2) = ph.data_v2 else { fail .InvalidFormat { msg: "missing DataPageHeaderV2" } }
+            let nv = dh2.num_values.to_u64()
+            let rep_len = dh2.rep_levels_byte_length.to_u64()
+            let def_len = dh2.def_levels_byte_length.to_u64()
+            if rep_len + def_len > page_raw.len() {
+                fail .InvalidFormat { msg: "Parquet V2 level lengths exceed page size" }
+            }
+            let d_lvls = if max_def == 0u64 {
+                Vec.filled<u32>(nv, 0u32)
+            } else {
+                decode_rle_bitpacked(page_raw[rep_len..(rep_len + def_len)], 1u64, nv)?
+            }
+            let rest = page_raw[(rep_len + def_len)..page_raw.len()]
+            let val_uncomp_sz = uncomp_sz - rep_len - def_len
+            let vb = if dh2.is_compressed {
+                decompress_parquet_page(meta.codec, rest, val_uncomp_sz)?
+            } else {
+                rest.to_vec()
+            }
+            (nv, dh2.encoding, move d_lvls, move vb)
+        } else {
+            continue
+        }
+
+        let present = 0u64
+        for d in defs {
+            if d.to_u64() == max_def { present += 1u64 }
+        }
+
+        if want_strings {
+            let raw_strs: Vec<Vec<u8>> = if encoding == PQ_ENC_PLAIN {
+                let vp = 0u64
+                decode_plain_byte_arrays(val_bytes, mut vp, present)?
+            } else if encoding == PQ_ENC_PLAIN_DICTIONARY || encoding == PQ_ENC_RLE_DICTIONARY {
+                if present == 0u64 {
+                    []
+                } else {
+                    if val_bytes.is_empty() { fail .InvalidFormat { msg: "empty dictionary index stream" } }
+                    let bw = val_bytes[0u64].to_u64()
+                    let idxs = decode_rle_bitpacked(val_bytes[1u64..val_bytes.len()], bw, present)?
+                    let mapped = Vec.with_capacity<Vec<u8>>(present)
+                    for idx in idxs {
+                        if idx.to_u64() >= str_dict.len() {
+                            fail .InvalidFormat { msg: "Parquet dictionary index out of range" }
+                        }
+                        mapped.push(str_dict[idx.to_u64()].clone())
+                    }
+                    move mapped
+                }
+            } else if encoding == PQ_ENC_DELTA_LENGTH_BYTE_ARRAY {
+                let vp = 0u64
+                decode_delta_length_byte_arrays(val_bytes, mut vp, present)?
+            } else if encoding == PQ_ENC_DELTA_BYTE_ARRAY {
+                let vp = 0u64
+                decode_delta_byte_arrays(val_bytes, mut vp, present)?
+            } else {
+                fail .Unsupported { msg: "unsupported Parquet string encoding: $encoding" }
+            }
+
+            let p_idx = 0u64
+            for d in defs {
+                if d.to_u64() == max_def {
+                    let s_res = try std.bytes.to_str(raw_strs[p_idx])
+                    match s_res {
+                        .Ok(s) => out_strs.push(.Some(move s))
+                        .Err(_) => out_strs.push(.None)
+                    }
+                    p_idx += 1u64
+                } else {
+                    out_strs.push(.None)
+                }
+            }
+        } else {
+            let raw_nums: Vec<f64> = if encoding == PQ_ENC_PLAIN {
+                let vp = 0u64
+                decode_plain_f64s(meta.phys_type, val_bytes, mut vp, present)?
+            } else if encoding == PQ_ENC_PLAIN_DICTIONARY || encoding == PQ_ENC_RLE_DICTIONARY {
+                if present == 0u64 {
+                    []
+                } else {
+                    if val_bytes.is_empty() { fail .InvalidFormat { msg: "empty numeric dictionary index stream" } }
+                    let bw = val_bytes[0u64].to_u64()
+                    let idxs = decode_rle_bitpacked(val_bytes[1u64..val_bytes.len()], bw, present)?
+                    let mapped = Vec.with_capacity<f64>(present)
+                    for idx in idxs {
+                        if idx.to_u64() >= num_dict.len() {
+                            fail .InvalidFormat { msg: "Parquet numeric dictionary index out of range" }
+                        }
+                        mapped.push(num_dict[idx.to_u64()])
+                    }
+                    move mapped
+                }
+            } else {
+                fail .Unsupported { msg: "unsupported Parquet numeric encoding: $encoding" }
+            }
+
+            let p_idx = 0u64
+            for d in defs {
+                if d.to_u64() == max_def {
+                    out_nums.push(.Some(raw_nums[p_idx]))
+                    p_idx += 1u64
+                } else {
+                    out_nums.push(.None)
+                }
+            }
+        }
+        seen += num_vals
+    }
+
+    if want_strings { .Strings(move out_strs) } else { .Numbers(move out_nums) }
+}
+
+priv fn stat_bytes_to_f64(phys_type: i32, bytes: [u8]) -> Option<f64> {
+    if phys_type == PQ_TYPE_INT32 && bytes.len() == 4u64 {
+        return .Some(std.bytes.load_u32_le(bytes, 0u64).to_i32().to_f64())
+    }
+    if phys_type == PQ_TYPE_INT64 && bytes.len() == 8u64 {
+        return .Some(std.bytes.load_u64_le(bytes, 0u64).to_i64().to_f64())
+    }
+    if phys_type == PQ_TYPE_FLOAT && bytes.len() == 4u64 {
+        return .Some(std.f32.from_bits(std.bytes.load_u32_le(bytes, 0u64)).to_f64())
+    }
+    if phys_type == PQ_TYPE_DOUBLE && bytes.len() == 8u64 {
+        return .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, 0u64)))
+    }
+    .None
+}
+
+priv fn can_prune_row_group(chunk: ParquetColumnChunk, filter: SourceFilter) -> bool {
+    let .Some(stats) = chunk.meta.statistics else { return false }
+    if filter.min_score is .Some(min_s) {
+        let max_b: Option<Vec<u8>> = if stats.max_value is .Some(v) { .Some(v.clone()) } else { stats.legacy_max.clone() }
+        if max_b is .Some(raw) {
+            if stat_bytes_to_f64(chunk.meta.phys_type, raw) is .Some(rg_max) {
+                if rg_max < min_s { return true }
+            }
+        }
+    }
+    if filter.filter_eq is .Some(want) && chunk.meta.phys_type == PQ_TYPE_BYTE_ARRAY {
+        let min_b: Option<Vec<u8>> = if stats.min_value is .Some(v) { .Some(v.clone()) } else { stats.legacy_min.clone() }
+        let max_b: Option<Vec<u8>> = if stats.max_value is .Some(v) { .Some(v.clone()) } else { stats.legacy_max.clone() }
+        if min_b is .Some(raw_min) {
+            let s_min = try std.bytes.to_str(raw_min)
+            if s_min is .Ok(lo) && want < lo { return true }
+        }
+        if max_b is .Some(raw_max) {
+            let s_max = try std.bytes.to_str(raw_max)
+            if s_max is .Ok(hi) && want > hi { return true }
+        }
+    }
+    false
+}
+
+/// Inspect a Parquet file's footer metadata without reading any row group payload.
+pub fn read_parquet_metadata(path: str) -> ParquetFileMeta needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    if size < 12u64 {
+        fail .InvalidFormat { msg: "file too short to be Parquet: $path" }
+    }
+    let head = std.sys.Fs.read_exact_at(fd, 0u64, 4u64)?
+    let tail = std.sys.Fs.read_exact_at(fd, size - 8u64, 8u64)?
+    if !std.bytes.eq(head, "PAR1") || !std.bytes.eq(tail[4u64..8u64], "PAR1") {
+        fail .InvalidFormat { msg: "missing PAR1 magic in $path" }
+    }
+    let meta_len = std.bytes.load_u32_le(tail, 0u64).to_u64()
+    if meta_len + 12u64 > size {
+        fail .InvalidFormat { msg: "Parquet footer length exceeds file size in $path" }
+    }
+    let footer = std.sys.Fs.read_exact_at(fd, size - 8u64 - meta_len, meta_len)?
+    parse_parquet_file_meta(footer)?
+}
+
+priv fn find_column_info(meta: ParquetFileMeta, rg: ParquetRowGroup, col_name: str) -> Option<(u64, u64)> {
+    // Locate column index in row group and determine max_def_level from schema.
+    let col_idx: Option<u64> = .None
+    for i in 0u64..rg.columns.len() {
+        let p = rg.columns[i].meta.path_in_schema
+        if p.len() == 1u64 && p[0u64] == col_name {
+            col_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = col_idx else { return .None }
+    let max_def = 1u64
+    for elem in meta.schema {
+        if elem.name == col_name && elem.num_children == 0i32 {
+            max_def = if elem.repetition_type == PQ_REP_REQUIRED { 0u64 } else { 1u64 }
+            break
+        }
+    }
+    .Some((idx, max_def))
+}
+
+/// Stream projected & filtered text documents from one `.parquet` file with row-group pruning.
+pub fn stream_parquet_file(
+    path: str,
+    filter: SourceFilter,
+    mut batch: Vec<str>,
+    mut batch_bytes: u64,
+    max_docs: u64,
+    max_bytes: u64,
+    sink: ([str]) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, CorpusError, E } {
+    let meta = read_parquet_metadata(path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+
+    for rg in meta.row_groups {
+        if rg.num_rows <= 0i64 { continue }
+        let .Some((text_idx, text_max_def)) = find_column_info(meta, rg, filter.text_field) else {
+            fail .MissingField { field: filter.text_field.clone() }
+        }
+
+        let has_filter = !filter.filter_field.is_empty()
+        let filter_info: Option<(u64, u64)> = if has_filter {
+            find_column_info(meta, rg, filter.filter_field)
+        } else {
+            .None
+        }
+        if has_filter && filter_info is .None { continue }
+
+        // Row-group pruning via Parquet min/max column statistics before reading any pages!
+        if filter_info is .Some((f_idx, _)) {
+            if can_prune_row_group(rg.columns[f_idx], filter) { continue }
+        }
+
+        let filter_vals: Option<ColumnValues> = if filter_info is .Some((f_idx, f_def)) {
+            let f_chunk = rg.columns[f_idx]
+            let want_str = f_chunk.meta.phys_type == PQ_TYPE_BYTE_ARRAY
+            .Some(read_column_chunk_values(fd, f_chunk, f_def, want_str)?)
+        } else {
+            .None
+        }
+
+        let text_chunk = rg.columns[text_idx]
+        if text_chunk.meta.phys_type != PQ_TYPE_BYTE_ARRAY {
+            fail .InvalidFormat { msg: "text column '${filter.text_field}' must be BYTE_ARRAY in $path" }
+        }
+        let ColumnValues.Strings(texts) = read_column_chunk_values(fd, text_chunk, text_max_def, true)? else {
+            fail .InvalidFormat { msg: "expected string values for '${filter.text_field}'" }
+        }
+
+        let nrows = texts.len()
+        for r in 0u64..nrows {
+            let .Some(doc) = texts[r] else { continue }
+            if !passes_text_bounds(doc, filter) { continue }
+            if filter_vals is .Some(fv) {
+                let pass = match fv {
+                    .Numbers(ns) => {
+                        if r >= ns.len() { false } else if ns[r] is .Some(v) {
+                            match filter.min_score {
+                                .Some(ms) => v >= ms
+                                .None => true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    .Strings(ss) => {
+                        if r >= ss.len() { false } else if ss[r] is .Some(s) {
+                            match filter.filter_eq {
+                                .Some(want) => s == want
+                                .None => true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if !pass { continue }
+            }
+            batch_bytes += doc.len()
+            batch.push(doc.clone())
+            if batch.len() >= max_docs || batch_bytes >= max_bytes {
+                let keep = sink(batch)?
+                batch.clear()
+                batch_bytes = 0u64
+                if !keep { return false }
+            }
+        }
+    }
+    true
+}

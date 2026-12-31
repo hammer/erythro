@@ -17,9 +17,13 @@ pub enum SourceKind {
     Jsonl
     JsonlZst
     JsonlGzip
+    Parquet
 }
 
 pub fn classify_source_path(path: str) -> Option<SourceKind> {
+    if path.ends_with(".parquet") {
+        return .Some(.Parquet)
+    }
     if path.ends_with(".jsonl.zst") || path.ends_with(".jsonl.zstd") || path.ends_with(".ndjson.zst") || path.ends_with(".ndjson.zstd") {
         return .Some(.JsonlZst)
     }
@@ -62,7 +66,7 @@ pub fn discover_source_files(path: str) -> Vec<str> needs { std.sys.Fs } fails {
     let out: Vec<str> = []
     walk_sources(path, mut out)?
     if out.is_empty() {
-        fail .InvalidData { msg: "no supported source files (.txt, .jsonl, .jsonl.zst, .jsonl.gz) found under $path" }
+        fail .InvalidData { msg: "no supported source files (.txt, .jsonl, .jsonl.zst, .jsonl.gz, .parquet) found under $path" }
     }
     out
 }
@@ -291,6 +295,7 @@ pub fn stream_document_batches(
             .Jsonl => stream_jsonl_plain(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
             .JsonlZst => stream_jsonl_zst(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
             .JsonlGzip => stream_jsonl_gzip(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
+            .Parquet => stream_parquet_file(path, filter, mut batch, mut batch_bytes, max_docs, max_bytes, sink)?
         }
         if !keep { return }
     }
