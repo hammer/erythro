@@ -169,8 +169,8 @@ priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Ve
     }
 }
 
-/// Compare the same donated recurrent update on one CPU and a 2x2 mesh.
-priv fn scan_probe(partitioned: bool) -> Artifact needs { Trace } {
+/// Compare the same donated recurrent update on one device and a two-row mesh.
+priv fn scan_probe(partitioned: bool, width: u64) -> Artifact needs { Trace } {
     let weight = input("weight", [8], .F32)
     let x = input("x", [8, 8], .F32)
     let delta = x.sub(weight.expand(x.shape(), [1]))
@@ -187,7 +187,7 @@ priv fn scan_probe(partitioned: bool) -> Artifact needs { Trace } {
     inputs.insert("enabled", [""])
     outputs.insert("weight", ["model"])
     scan.partition(Mesh {
-        axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }],
+        axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: width }],
         inputs, outputs,
     })
 }

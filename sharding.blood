@@ -82,7 +82,7 @@ priv fn partition_call(p: Program, mesh: Mesh, call: Option<KernelCall>) -> Arti
     partitioned_module(mesh, linked_function(p, "public @main", layout, call))
 }
 
-priv fn embedding_mesh() -> Mesh {
+priv fn embedding_mesh(width: u64) -> Mesh {
     let inputs: Map<str, Vec<str>> = Map.new()
     let outputs: Map<str, Vec<str>> = Map.new()
     inputs.insert("tokens", ["data", ""])
@@ -90,11 +90,11 @@ priv fn embedding_mesh() -> Mesh {
     inputs.insert("cot", ["data", "", ""])
     outputs.insert("output", ["data", "", ""])
     outputs.insert("grad", ["model", "data"])
-    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }], inputs, outputs }
+    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: width }], inputs, outputs }
 }
 
 /// NativeLlamaSharding uses the data axis for FSDP storage, and model for heads.
-priv fn llama_mesh(p: Program) -> Mesh {
+priv fn llama_mesh(p: Program, width: u64) -> Mesh {
     let inputs: Map<str, Vec<str>> = Map.new()
     let outputs: Map<str, Vec<str>> = Map.new()
     for eq in p.equations {
@@ -117,5 +117,5 @@ priv fn llama_mesh(p: Program) -> Mesh {
     outputs.insert("logits", ["data", "", "model"])
     outputs.insert("loss", [])
     outputs.insert("mask", ["data", ""])
-    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: 2 }], inputs, outputs }
+    Mesh { axes: [Axis { name: "data", size: 2 }, Axis { name: "model", size: width }], inputs, outputs }
 }

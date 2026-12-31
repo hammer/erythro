@@ -1,4 +1,4 @@
-"""Check a donated scan, BF16 embeddings and a decoder across two local CPU processes."""
+"""Check a donated scan, BF16 embeddings and a decoder across two processes."""
 
 import os
 import socket
@@ -24,7 +24,12 @@ def example():
 
 
 def check_embedding(runtime):
-    fn = jit("mesh-embedding", runtime=runtime, strict=True)
+    fn = jit(
+        "mesh-embedding",
+        str(len(runtime.device_ids) // 2),
+        runtime=runtime,
+        strict=True,
+    )
     rng = np.random.default_rng(2026)
     tokens = rng.integers(0, 23, (4, 16), dtype=np.int32)
     table = rng.normal(size=(128, 32)).astype(np.float32)
@@ -43,7 +48,7 @@ def check_embedding(runtime):
 
 def check_decoder(runtime):
     local = jit("llama")
-    global_fn = jit("mesh-llama", runtime=runtime)
+    global_fn = jit("mesh-llama", str(len(runtime.device_ids) // 2), runtime=runtime)
     rng = np.random.default_rng(64)
     data = {
         p.name: rng.normal(0.0, 0.25, size=p.shape).astype(np.float32)
@@ -70,7 +75,7 @@ def check(coordinator: str, rank: int, backend: str = "cpu") -> None:
     with distributed_runtime(
         coordinator, 2, rank, backend=backend, bind_address=coordinator, timeout=90
     ) as runtime:
-        fn = jit("mesh-weight-scan", runtime=runtime)
+        fn = jit("mesh-weight-scan", str(len(runtime.device_ids) // 2), runtime=runtime)
         data, expected = example()
         slices = []
 
@@ -79,17 +84,17 @@ def check(coordinator: str, rank: int, backend: str = "cpu") -> None:
             return data["x"][index]
 
         args = fn.place(data | {"x": read})
-        # Each process owns one data partition and both model partitions.
-        assert len(slices) == 2
+        # Each process owns one data partition and all model partitions.
+        assert len(slices) == len(runtime.device_ids) // 2
         assert all(index[1] == slice(4 * rank, 4 * (rank + 1)) for index in slices)
         (out,) = fn.execute(args)
-        assert len(out.addressable_shards) == 2
+        assert len(out.addressable_shards) == len(runtime.device_ids) // 2
         np.testing.assert_array_equal(to_host(out), expected)
         assert args[0].is_deleted()
         check_embedding(runtime)
         check_decoder(runtime)
         print(
-            f"rank {rank} read two local shards and recovered the exact global update"
+            f"rank {rank} read {len(slices)} local shard(s) and recovered the exact global update"
         )
 
 

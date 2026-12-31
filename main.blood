@@ -44,12 +44,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usag
         } else if name is "recurrence" | "mesh-recurrence" {
             recurrence_probe(name == "mesh-recurrence")
         } else if name is "weight-scan" | "mesh-weight-scan" {
-            scan_probe(name == "mesh-weight-scan")
+            scan_probe(name == "mesh-weight-scan", std.json.decode<u64>(std.sys.Env.arg(1) ?? "2")?)
         } else if name == "mesh-embedding" {
-            embedding_probe().partition(embedding_mesh())
+            embedding_probe().partition(embedding_mesh(std.json.decode<u64>(std.sys.Env.arg(1) ?? "2")?))
         } else if name == "mesh-llama" {
             let p = Llama {}.loss_and_grad(.Full)
-            p.partition(llama_mesh(p))
+            p.partition(llama_mesh(p, std.json.decode<u64>(std.sys.Env.arg(1) ?? "2")?))
         } else if name == "train" {
             let config = std.json.decode<Training>(std.sys.Env.arg(1) ?? "{}")?
             config.compile()
