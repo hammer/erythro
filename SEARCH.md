@@ -16,7 +16,7 @@ done
 unset JAX_PLATFORMS JAX_NUM_CPU_DEVICES
 ```
 
-Each invocation runs **one** trainer. Each candidate starts from its own Grug initialization with a common seed. The same batches train every candidate in order. Erythro converts the final weights back to Grug. Both use the same Grug scorer without the training z-loss. The tiny example uses synthetic tokens to check the mechanics.
+Each invocation runs **one** trainer. Each candidate starts from its own Grug initialization with a common seed. The same batches train every candidate in order. Erythro converts the final weights back to Grug. Both use the same Grug scorer without the training z-loss. The tiny example uses synthetic tokens to check the mechanics. Run `.venv/bin/python check_search.py` in the eight-device CPU environment to compare a reused executable against a fresh one with the same new initialization and three validation batches.
 
 ## Try six edits on a public code sample
 

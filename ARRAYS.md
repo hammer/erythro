@@ -37,6 +37,14 @@ Differentiate the step before scanning. Use `step.scan(n).lower()` for local exe
 
 For a standalone job, every process should enter [`distributed_runtime`](host.py) with the same coordinator address and process count, a distinct rank and its local device IDs, before using JAX devices. In a trainer that already initialized JAX, call `Runtime.global_mesh(backend)` instead. Pass this runtime to `jit` for a partitioned program whose mesh spans all devices. Every process must issue the same sequence of collective operations.
 
+For the [two-host check](https://github.com/hammer/erythro/issues/4#issuecomment-8239782104), use two machines in the same isolated private network with one GPU each and the same Erythro build. Set `COORDINATOR` on both hosts to the first host’s private IP and port. Set `RANK` to 0 there and 1 on the other. Launch both workers together.
+
+```sh
+JAX_PLATFORMS=cuda,cpu NCCL_IB_DISABLE=1 .venv/bin/python check_distributed.py "$COORDINATOR" "$RANK" gpu
+```
+
+The reference decoder runs on CPU. This command checks ordinary network transport. Leave interconnect performance testing for a separate run with the appropriate fabric enabled.
+
 Pass an existing globally sharded array, a NumPy array covering the global shape, or a callable that reads a given global index from local storage. The callback sees only addressable slices. Outputs remain distributed. Use `value.addressable_shards` to consume local results and call `to_host(value)` on every rank when a small global result is needed on all hosts.
 
 ## Activation checkpointing
@@ -75,6 +83,6 @@ For a [Kimi Delta Attention state pass](kda.blood), use the [Belay environment](
 
 Pass `--attn-res-blocks N` to [belay.py](belay.py) for Grug’s standard Block AttnRes schedule. [ResidualHistory](attn_res.blood) stores the completed sums and their query scores. Each attention and MLP branch contributes to a running partial sum. The following sublayer reads a per-token weighted mixture of completed sums and the partial. At layer zero the embeddings become the first completed sum. An additional query supplies the final layer norm input.
 
-Use unrolled layers without `--scan-layers` or `--remat-layers` because multiple history values cross each layer boundary. The query vectors support AdamW and the grouped MuonH recipe, which assigns them to Adam with one tenth the Adam learning rate and no decay. The implementation traces an explicit softmax per gate. It covers the regular block schedule and excludes custom block starts, separate key/value history gates and auxiliary gate losses.
+Use unrolled global layers without `--scan-layers`, `--sliding-window` or `--remat-layers` because multiple history values cross each layer boundary. The query vectors support AdamW and the grouped MuonH recipe, which assigns them to Adam with one tenth the Adam learning rate and no decay. The implementation traces an explicit softmax per gate. It covers the regular block schedule and excludes custom block starts, separate key/value history gates and auxiliary gate losses.
 
 In the [Belay environment](BELAY.md), run `JAX_NUM_CPU_DEVICES=1 JAX_PLATFORMS=cpu .venv/bin/python check_attn_res.py` to compare 33 gates and their pullbacks with the pinned Grug implementation. [The decoder check](check_variants.py) also perturbs the zero-initialized queries before comparing every parameter gradient in FP32 and BF16.
