@@ -4,6 +4,7 @@ namespace erythro
 @std.Json(deny_unknown_fields)
 priv struct ExpertRequest {
     probe: ExpertProbe
+    synthetic: str = ""
     warmup: u64 = 3
     samples: u64 = 10
     kernels: Vec<KernelBinding> = []
@@ -16,6 +17,72 @@ priv struct ExpertStats {
     first_ns: u64
     samples_ns: Vec<u64>
     peak_bytes: Vec<u64>
+}
+
+// Create the full inputs in a separate executable. The timed graph still
+// sees dynamic arrays and performs all parameter casts and gradient writes.
+priv fn expert_init(ports: Vec<Port>, c: ExpertProbe, load: str) -> Artifact needs { Trace } {
+    let outputs: Vec<Output> = []
+    let placements: Map<str, Vec<str>> = Map.new()
+    let one = input("one", [], .F32)
+    for port in ports {
+        let value = if port.name == "ids" {
+            let token = iota(port.shape, 0)
+            let slot = iota(port.shape, 1)
+            let hot = if load == "balanced" { 0u64 } else if load == "starve" { c.k } else { c.k / 2 }
+            if hot == c.k {
+                slot
+            } else {
+                let row = token.scale((c.k - hot).to_f32()).add(slot)
+                let groups = row.fill((c.experts - hot).to_f32())
+                let offset = slot.fill(hot.to_f32())
+                let other = row.sub(row.div(groups).mul(groups)).add(offset)
+                slot.lt(offset).choose(slot, other)
+            }
+        } else {
+            let scale = match port.name {
+                "gate" | "up" => c.width
+                "down" => c.hidden
+                "scales" => c.k
+                _ => 1u64
+            }
+            one.scale(1.0 / scale.to_f32()).expand(port.shape, [])
+        }
+        placements.insert(port.name.clone(), port.axes.clone())
+        outputs.push(value.named(port.name))
+    }
+    let init = freeze(outputs)
+    if c.expert_parallel == 1 { return init.lower() }
+    let scalar_layout: Map<str, Vec<str>> = Map.new()
+    scalar_layout.insert("one", [])
+    init.partition(Mesh {
+        axes: [Axis { name: "expert", size: c.expert_parallel }],
+        inputs: scalar_layout, outputs: placements
+    })
+}
+
+priv fn expert_feed(p: Pjrt, program: PjrtProgram, c: ExpertProbe, load: str) -> Map<str, u64> needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    let feed: Map<str, u64> = Map.new()
+    if !load.is_empty() {
+        if !(load is "balanced" | "skew" | "starve") || c.gather || c.experts > 16777216 { fail PjrtError.InvalidTrial }
+        let graph = provide { Trace.Local } { expert_init(program.inputs, c, load) }
+        let init = p.prepare(graph)?
+        feed.insert("one", p.put_f32([], [1.0])?)
+        return p.execute(init, feed)?
+    }
+    for i in 0..program.inputs.len() {
+        let port = program.inputs[i]
+        let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
+        if port.name == "ids" {
+            let r = std.bytes.Reader.new(data)
+            for _ in 0..volume(port.shape) {
+                let .Some(id) = r.i32_le() else { fail PjrtError.InvalidFeed }
+                if id < 0 || id >= c.experts.to_i32() { fail PjrtError.InvalidFeed }
+            }
+        }
+        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
+    }
+    feed
 }
 
 // The comparison driver streams one batch in expert-bank artifact order.
@@ -31,19 +98,7 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
     let compile = std.sys.Clock.now()
     let program = p.prepare_linked(link_files(move graph, q.kernels)?)?
     let compile_ns = std.sys.Clock.now() - compile
-    let feed: Map<str, u64> = Map.new()
-    for i in 0..program.inputs.len() {
-        let port = program.inputs[i]
-        let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
-        if port.name == "ids" {
-            let r = std.bytes.Reader.new(data)
-            for _ in 0..volume(port.shape) {
-                let .Some(id) = r.i32_le() else { fail PjrtError.InvalidFeed }
-                if id < 0 || id >= c.experts.to_i32() { fail PjrtError.InvalidFeed }
-            }
-        }
-        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
-    }
+    let feed = expert_feed(p, program, c, q.synthetic)?
     let first = std.sys.Clock.now()
     let results = p.execute(program, feed)?
     let first_ns = std.sys.Clock.now() - first
@@ -60,6 +115,22 @@ priv fn expert_bench(p: Pjrt, q: ExpertRequest, gpu: bool) needs { std.Unsafe, s
         peak_bytes: if gpu { p.peak_bytes(c.expert_parallel)? } else { [] }
     }
     std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
+    if !q.synthetic.is_empty() {
+        // The synthetic projection has y = SiLU(1), dx = SiLU(1) + SiLU'(1)
+        // within BF16 rounding error. Check a lane after timing.
+        for key in ["y", "dx"] {
+            let id = get_buffer(results, key)?
+            let value = p.read_f32(id, [c.tokens, c.width])?[0]
+            let expected = if key == "y" { 0.7310586 } else { 1.6587291 }
+            let error = value - expected
+            if !(error * error < 0.0025) {
+                std.sys.Stdio.eprintln("unexpected $key in expert timing probe: $value")
+                fail PjrtError.InvalidTrial
+            }
+        }
+        p.keep(Map.new())?
+        return
+    }
     for port in program.outputs {
         let id = get_buffer(results, port.name)?
         std.sys.Stdio.write_out(p.read_bytes(id, port.shape, port.dtype)?)?
