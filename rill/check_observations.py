@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,9 +24,13 @@ def run(args, root, parts, count, capture):
     if capture:
         cfg["routes"] = str(out)
     cfg["checkpoint"] = str(out.with_suffix(".bin"))
+    env = dict(os.environ)
+    if args.cuda:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, range(parts)))
     subprocess.run(
         [RUN, "train-cuda" if args.cuda else "train", args.pjrt_dir, json.dumps(cfg)],
         check=True,
+        env=env,
         stdout=subprocess.DEVNULL,
     )
     observations = []
