@@ -10,7 +10,9 @@ Training and data:
   resolve|plan [RECIPE [--explain]]
   tokenize TOKENIZER_PATH TEXT [--hf-default] [--skip-special]
   prepare CONFIG_JSON | --tokenizer PATH --data PATH --out DIR [...]
-  export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--allow-missing-tokenizer] [--allow-missing-generation-config]
+  export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--headers-only] [--allow-missing-tokenizer] [--allow-missing-generation-config]
+  audit-sft PATH [--tokenizer PATH] [--model-dir DIR] [--text-field FIELD] [--bos-id N] [--eot-ids CSV] [--max-records N] [--allow-post-eot-newlines]
+  diff LEFT RIGHT [--rtol F] [--atol F] [--top N] [--strict-dtype] [--fail-on-diff]
   train|train-cuda|train-rocm|train-tpu PJRT_DIR [RECIPE [--allow-ffi]]
   compare|compare-cuda|compare-rocm|compare-tpu PJRT_DIR COMPARISON [--allow-ffi]
   pipeline|pipeline-cuda PJRT_DIR PLAN [--allow-ffi]
@@ -306,7 +308,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         provide { std.Unsafe, PjrtLib, PtxFfiLib, cuda.DriverLib, std.sys.Clock.Live } { probe_main(target)? }
         return
     }
-    if command is "tokenize" | "prepare" | "export-check" | "resolve" | "plan" | "generate" | "generate-cuda" | "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu" | "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu" {
+    if command is "tokenize" | "prepare" | "export-check" | "audit-sft" | "diff" | "resolve" | "plan" | "generate" | "generate-cuda" | "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu" | "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu" {
         provide { std.Unsafe, PjrtLib, PtxFfiLib, std.sys.Clock.Live, std.tasks.PoolTasks } { hemax_train.run_command(command)? }
         return
     }

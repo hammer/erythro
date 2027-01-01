@@ -1,0 +1,90 @@
+namespace hemax_train
+
+priv fn sft_has_err(r: SftAuditReport, needle: str) -> bool {
+    for e in r.errors {
+        if e.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn write_sft_tokenizer(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let tok = r#"{
+      "version": "1.0",
+      "added_tokens": [
+        {"id": 0, "content": "<|begin_of_text|>", "special": true},
+        {"id": 1, "content": "<|end_of_text|>", "special": true},
+        {"id": 2, "content": "<|eot_id|>", "special": true}
+      ],
+      "model": {
+        "type": "WordLevel",
+        "vocab": {
+          "<|begin_of_text|>": 0,
+          "<|end_of_text|>": 1,
+          "<|eot_id|>": 2,
+          "hello": 3,
+          "world": 4,
+          "\n": 5,
+          "a": 6,
+          "b": 7
+        },
+        "unk_token": "a"
+      },
+      "pre_tokenizer": {"type": "WhitespaceSplit"}
+    }"#
+    std.sys.Fs.write("$dir/tokenizer.json", std.bytes.of_str(tok))?
+    std.sys.Fs.write("$dir/generation_config.json", std.bytes.of_str(r#"{"bos_token_id": 0, "eos_token_id": [1, 2]}"#))?
+}
+
+test "audit_sft passes clean tokenized JSONL and catches duplicate BOS, double EOT, post-EOT newlines, and all-masked rows" {
+    provide { std.sys.MemFs } {
+        write_sft_tokenizer("model")?
+        let clean = "{\"input_ids\":[0,3,4,2],\"loss_mask\":[0,0,1,1]}\n{\"input_ids\":[0,3,4,2,5],\"loss_mask\":[0,0,1,1,0]}\n"
+        std.sys.Fs.write("clean.jsonl", std.bytes.of_str(clean))?
+        let ok = audit_sft(SftAuditConfig { path: "clean.jsonl", model_dir: "model" })?
+        assert ok.passed
+        assert ok.records == 2u64
+        assert ok.supervised_tokens == 4u64
+
+        // Fault-injected JSONL covering all 5 Marin SFT defect classes
+        let bad = ""
+        bad.push("{\"input_ids\":[0,0,3,4,2],\"loss_mask\":[0,0,0,1,1]}\n")
+        bad.push("{\"input_ids\":[0,3,2,2,4],\"loss_mask\":[0,0,1,1,1]}\n")
+        bad.push("{\"input_ids\":[0,3,4,2,5],\"loss_mask\":[0,0,1,1,1]}\n")
+        bad.push("{\"input_ids\":[0,3,4,2],\"loss_mask\":[0,0,0,0]}\n")
+        bad.push("{\"input_ids\":[0,99,4,2],\"loss_mask\":[0,0,1,1]}\n")
+        std.sys.Fs.write("bad.jsonl", std.bytes.of_str(bad))?
+        let rep = audit_sft(SftAuditConfig { path: "bad.jsonl", model_dir: "model" })?
+        assert !rep.passed
+        assert rep.duplicate_bos_rows == 1u64
+        assert rep.double_eot_rows == 1u64
+        assert rep.post_eot_supervised_rows >= 2u64
+        assert rep.all_masked_rows == 1u64
+        assert rep.oob_token_rows == 1u64
+        assert sft_has_err(rep, "duplicate BOS")
+        assert sft_has_err(rep, "double turn-end")
+        assert sft_has_err(rep, "post-EOT")
+        assert sft_has_err(rep, "all-masked")
+        assert sft_has_err(rep, "out-of-vocabulary")
+    }
+}
+
+test "audit_sft checks raw chat text and generation_config stop ID alignment" {
+    provide { std.sys.MemFs } {
+        write_sft_tokenizer("model_nostop")?
+        // Omit <|eot_id|> (id 2) from generation_config.json (marin#13422 / logbooks#134)
+        std.sys.Fs.write("model_nostop/generation_config.json", std.bytes.of_str(r#"{"bos_token_id": 0, "eos_token_id": [1]}"#))?
+        let rows = "{\"text\":\"<|begin_of_text|> hello world <|eot_id|>\"}\n"
+        std.sys.Fs.write("chat.jsonl", std.bytes.of_str(rows))?
+        let r_stop = audit_sft(SftAuditConfig { path: "chat.jsonl", model_dir: "model_nostop" })?
+        assert !r_stop.passed
+        assert sft_has_err(r_stop, "missing from generation_config.json")
+
+        let corrupt = "{\"text\":\"<|begin_of_text|><|begin_of_text|> hello <|eot_id|><|eot_id|>\\n\"}\n"
+        std.sys.Fs.write("corrupt_chat.jsonl", std.bytes.of_str(corrupt))?
+        let r_txt = audit_sft(SftAuditConfig { path: "corrupt_chat.jsonl" })?
+        assert !r_txt.passed
+        assert r_txt.duplicate_bos_rows == 1u64
+        assert r_txt.double_eot_rows == 1u64
+    }
+}

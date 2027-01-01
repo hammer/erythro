@@ -531,6 +531,8 @@ priv fn audit_one_tensor(
     shard: str,
     base: u64,
     size: u64,
+    headers_only: bool,
+    header_only_file: bool,
     name: str,
     item: SafeTensor,
     index: Map<str, str>,
@@ -554,7 +556,7 @@ priv fn audit_one_tensor(
     }
     let lo = item.data_offsets[0]
     let hi = item.data_offsets[1]
-    if lo > hi || hi > size - base {
+    if lo > hi || (!header_only_file && hi > size - base) {
         out.issues.push("out-of-bounds byte range [$lo, $hi) for $name in $shard")
         return
     }
@@ -580,7 +582,7 @@ priv fn audit_one_tensor(
     let nonfinite = 0u64
     let sum_sq = 0.0
     let max_abs = 0.0
-    if item.dtype is "F32" | "BF16" | "F16" {
+    if !headers_only && (item.dtype is "F32" | "BF16" | "F16") {
         shard_float_tensors += 1
         let chunk_cap = (AUDIT_CHUNK_BYTES / elem_width) * elem_width
         let pos = 0u64
@@ -609,7 +611,7 @@ priv fn audit_one_tensor(
     })
 }
 
-priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha256: bool, mut seen_keys: Set<str>, mut out: SafetensorsAudit) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha256: bool, headers_only: bool, mut seen_keys: Set<str>, mut out: SafetensorsAudit) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/$shard"
     if !std.sys.Fs.exists(path)? {
         out.issues.push("missing safetensors shard $shard")
@@ -639,6 +641,7 @@ priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha2
         return
     }
     let base = 8 + length
+    let header_only_file = headers_only && size == base
     let next: Map<u64, u64> = Map.new()
     let keys = header.keys_view().to_vec()
     keys.sort()
@@ -647,7 +650,7 @@ priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha2
     for name in keys {
         if name == "__metadata__" { continue }
         let .Some(item) = header.lookup(name) else { continue }
-        audit_one_tensor(fd, shard, base, size, name, item, index, mut seen_keys, mut next, mut shard_float_tensors, mut shard_nonzeros, mut report, mut out)?
+        audit_one_tensor(fd, shard, base, size, headers_only, header_only_file, name, item, index, mut seen_keys, mut next, mut shard_float_tensors, mut shard_nonzeros, mut report, mut out)?
     }
     let pos = 0u64
     for _ in 0..next.len() {
@@ -657,18 +660,24 @@ priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha2
         }
         pos = end
     }
-    if pos != size - base {
+    if !header_only_file && pos != size - base {
         out.issues.push("tensor offsets in $shard cover $pos bytes, expected ${size - base} bytes")
     }
-    if shard_float_tensors > 0 && shard_nonzeros == 0 {
+    if !headers_only && shard_float_tensors > 0 && shard_nonzeros == 0 {
         report.all_zero_shard = true
         out.issues.push("safetensors shard $shard is completely zero-filled")
     }
     out.shards.push(report)
 }
 
-/// Stream-validate all `.safetensors` shards in `dir` without loading full models into RAM.
-pub fn audit_safetensors(dir: str, compute_sha256: bool) -> SafetensorsAudit needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Audit mode for `audit_safetensors_with_mode`.
+@derive(Copy)
+pub enum SafetensorsAuditMode { Full, FullWithSha256, HeadersOnly }
+
+/// Stream-validate all `.safetensors` shards in `dir`, optionally inspecting JSON headers only.
+pub fn audit_safetensors_with_mode(dir: str, mode: SafetensorsAuditMode) -> SafetensorsAudit needs { std.sys.Fs } fails { std.sys.IoError } {
+    let compute_sha256 = mode is .FullWithSha256
+    let headers_only = mode is .HeadersOnly
     let out = SafetensorsAudit {}
     let index_path = "$dir/model.safetensors.index.json"
     let seen_keys: Set<str> = Set.new()
@@ -700,7 +709,7 @@ pub fn audit_safetensors(dir: str, compute_sha256: bool) -> SafetensorsAudit nee
         }
         shards.sort()
         for shard in shards {
-            audit_one_shard(dir, shard, table.weight_map, compute_sha256, mut seen_keys, mut out)?
+            audit_one_shard(dir, shard, table.weight_map, compute_sha256, headers_only, mut seen_keys, mut out)?
         }
         for key in table.weight_map.keys_view() {
             if !seen_keys.contains(key) {
@@ -708,9 +717,15 @@ pub fn audit_safetensors(dir: str, compute_sha256: bool) -> SafetensorsAudit nee
             }
         }
     } else if std.sys.Fs.exists("$dir/model.safetensors")? {
-        audit_one_shard(dir, "model.safetensors", Map.new(), compute_sha256, mut seen_keys, mut out)?
+        audit_one_shard(dir, "model.safetensors", Map.new(), compute_sha256, headers_only, mut seen_keys, mut out)?
     } else {
         out.issues.push("no model.safetensors or model.safetensors.index.json found in $dir")
     }
     out
+}
+
+/// Stream-validate all `.safetensors` shards in `dir` without loading full models into RAM.
+pub fn audit_safetensors(dir: str, compute_sha256: bool) -> SafetensorsAudit needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode: SafetensorsAuditMode = if compute_sha256 { .FullWithSha256 } else { .Full }
+    audit_safetensors_with_mode(dir, mode)?
 }

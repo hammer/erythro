@@ -90,6 +90,16 @@ priv fn dispatch_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.
         std.sys.Stdio.write_out(output)?
         return
     }
+    if command == "audit-sft" {
+        let output = run_audit_sft(std.os.args())?
+        std.sys.Stdio.write_out(output)?
+        return
+    }
+    if command == "diff" {
+        let output = run_diff_dumps(std.os.args())?
+        std.sys.Stdio.write_out(output)?
+        return
+    }
     let explain = std.sys.Env.arg(2) is .Some("--explain")
     if (command is "plan" | "resolve") && (std.sys.Env.arg(2) is .None || explain) && std.sys.Env.arg(3) is .None {
         let r = std.json.decode<Recipe>(read_input(std.sys.Env.arg(1) ?? "{}")?)?

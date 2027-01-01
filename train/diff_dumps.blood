@@ -1,0 +1,630 @@
+namespace hemax_train
+
+const DIFF_CHUNK_BYTES: u64 = 2097152
+
+/// Options controlling `hemax diff` tensor comparison.
+@derive(Copy, std.Json)
+pub struct DiffOptions {
+    pub rtol: f64 = 1e-3
+    pub atol: f64 = 1e-5
+    pub top: u64 = 20
+    pub allow_dtype_diff: bool = true
+}
+
+/// Per-tensor numerical diff summary.
+@derive(std.Json)
+pub struct TensorDiff {
+    pub name: str
+    pub dtype_left: str
+    pub dtype_right: str
+    pub shape: Vec<u64>
+    pub elements: u64
+    pub max_abs: f64
+    pub l2_diff: f64
+    pub rel_l2: f64
+    pub l2_fraction: f64 = 0.0
+    pub left_nonfinite: u64 = 0
+    pub right_nonfinite: u64 = 0
+    pub worst_coord: Vec<u64> = []
+    pub worst_left: f64 = 0.0
+    pub worst_right: f64 = 0.0
+    pub diverged: bool = false
+}
+
+/// Structured output emitted by `hemax diff`.
+@derive(std.Json)
+pub struct DiffReport {
+    pub passed: bool = false
+    pub left: str = ""
+    pub right: str = ""
+    pub common_tensors: u64 = 0
+    pub mismatched_tensors: u64 = 0
+    pub missing_in_right: Vec<str> = []
+    pub missing_in_left: Vec<str> = []
+    pub shape_mismatches: Vec<str> = []
+    pub dtype_mismatches: Vec<str> = []
+    pub total_l2_diff: f64 = 0.0
+    pub first_diverging: Option<TensorDiff> = .None
+    pub worst_tensor: Option<TensorDiff> = .None
+    pub top_diffs: Vec<TensorDiff> = []
+    pub errors: Vec<str> = []
+}
+
+priv struct DumpTensor {
+    path: str
+    offset: u64
+    bytes: u64
+    dtype: str
+    shape: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct StMeta {
+    dtype: str = ""
+    shape: Vec<u64> = []
+    data_offsets: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct StIndex {
+    weight_map: Map<str, str>
+}
+
+priv fn diff_elem_width(dtype: str) -> u64 {
+    match dtype {
+        "F64" | "I64" | "U64" => 8u64
+        "F32" | "I32" | "U32" => 4u64
+        "BF16" | "F16" | "I16" | "U16" => 2u64
+        "I8" | "U8" | "BOOL" => 1u64
+        _ => 0u64
+    }
+}
+
+priv fn diff_volume(shape: [u64]) -> u64 {
+    let n = 1u64
+    for d in shape { n *= d }
+    n
+}
+
+priv fn npy_descr_to_dtype(descr: str) -> str {
+    match descr {
+        "<f4" | "=f4" | "f4" => "F32"
+        "<f8" | "=f8" | "f8" => "F64"
+        "<f2" | "=f2" | "f2" => "F16"
+        "<i4" | "=i4" | "i4" => "I32"
+        "<i8" | "=i8" | "i8" => "I64"
+        "<u4" | "=u4" | "u4" => "U32"
+        "<u8" | "=u8" | "u8" => "U64"
+        "<i2" | "=i2" | "i2" => "I16"
+        "<u2" | "=u2" | "u2" => "U16"
+        "|i1" | "i1" => "I8"
+        "|u1" | "u1" => "U8"
+        "|b1" | "b1" => "BOOL"
+        _ => ""
+    }
+}
+
+priv fn parse_npy_header_dict(header: str) -> Option<(str, Vec<u64>)> {
+    let .Ok(d_pos) = try header.find("'descr': '") else { return .None }
+    let d_start = d_pos + 10u64
+    let rest_d = header[d_start..header.len()]
+    let .Ok(d_end) = try rest_d.find("'") else { return .None }
+    let dtype = npy_descr_to_dtype(rest_d[0..d_end])
+    if dtype.is_empty() { return .None }
+    if header.contains("'fortran_order': True") { return .None }
+    let .Ok(s_pos) = try header.find("'shape': (") else { return .None }
+    let s_start = s_pos + 10u64
+    let rest_s = header[s_start..header.len()]
+    let .Ok(s_end) = try rest_s.find(")") else { return .None }
+    let shape_body = rest_s[0..s_end].trim()
+    let shape: Vec<u64> = []
+    if !shape_body.is_empty() {
+        for part in shape_body.split(",") {
+            let p = part.trim()
+            if p.is_empty() { continue }
+            let val = 0u64
+            for i in 0u64..p.len() {
+                let ch = p.byte(i)
+                if ch < 48u8 || ch > 57u8 { return .None }
+                val = val * 10u64 + (ch - 48u8).to_u64()
+            }
+            shape.push(val)
+        }
+    }
+    .Some((dtype, shape))
+}
+
+priv fn index_npy_file(path: str, name: str, mut out: Map<str, DumpTensor>, mut errors: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    if size < 10u64 {
+        errors.push("truncated NPY file: $path")
+        return
+    }
+    let pre = std.sys.Fs.read_exact_at(fd, 0u64, 10u64)?
+    if pre[0] != 147u8 || !std.bytes.eq(pre.slice(1u64, 6u64), "NUMPY") {
+        errors.push("invalid NPY magic in $path")
+        return
+    }
+    let major = pre[6]
+    let hlen = 0u64
+    let hstart = 10u64
+    if major == 1u8 {
+        hlen = std.bytes.load_u16_le(pre, 8u64).to_u64()
+    } else if major == 2u8 && size >= 12u64 {
+        let len_b = std.sys.Fs.read_exact_at(fd, 8u64, 4u64)?
+        hlen = std.bytes.load_u32_le(len_b, 0u64).to_u64()
+        hstart = 12u64
+    } else {
+        errors.push("unsupported NPY version $major in $path")
+        return
+    }
+    let data_offset = hstart + hlen
+    if data_offset > size {
+        errors.push("truncated NPY header in $path")
+        return
+    }
+    let hraw = std.sys.Fs.read_exact_at(fd, hstart, hlen)?
+    let .Ok(htext) = try std.bytes.to_str(hraw) else {
+        errors.push("non-UTF-8 NPY header in $path")
+        return
+    }
+    let .Some((dtype, shape)) = parse_npy_header_dict(htext) else {
+        errors.push("unsupported or malformed NPY header in $path")
+        return
+    }
+    let need = diff_volume(shape) * diff_elem_width(dtype)
+    if data_offset + need > size {
+        errors.push("NPY payload too short in $path: need $need bytes")
+        return
+    }
+    out.insert(name.clone(), DumpTensor { path: path.clone(), offset: data_offset, bytes: need, dtype, shape })
+}
+
+priv fn index_safetensors_file(path: str, mut out: Map<str, DumpTensor>, mut errors: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    if size < 8u64 {
+        errors.push("short safetensors file: $path")
+        return
+    }
+    let length = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd, 0u64, 8u64)?, 0u64)
+    if length > 67108864u64 || length > size - 8u64 {
+        errors.push("invalid safetensors header length ($length) in $path")
+        return
+    }
+    let hdr = std.sys.Fs.read_exact_at(fd, 8u64, length)?
+    let .Ok(table) = try std.json.decode_bytes<Map<str, StMeta>>(hdr) else {
+        errors.push("malformed safetensors header JSON in $path")
+        return
+    }
+    let base = 8u64 + length
+    let keys = table.keys_view().to_vec()
+    keys.sort()
+    for key in keys {
+        if key == "__metadata__" { continue }
+        let .Some(item) = table.lookup(key) else { continue }
+        if item.data_offsets.len() != 2u64 {
+            errors.push("invalid data_offsets for $key in $path")
+            continue
+        }
+        let lo = item.data_offsets[0]
+        let hi = item.data_offsets[1]
+        if lo > hi || hi > size - base {
+            errors.push("out-of-bounds byte range for $key in $path")
+            continue
+        }
+        out.insert(key.clone(), DumpTensor {
+            path: path.clone(),
+            offset: base + lo,
+            bytes: hi - lo,
+            dtype: item.dtype.clone(),
+            shape: item.shape.clone(),
+        })
+    }
+}
+
+priv fn collect_npy_dir(root: str, cur: str, mut out: Map<str, DumpTensor>, mut errors: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(cur)?
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(cur, entry.name)
+        if entry.kind is .Dir {
+            collect_npy_dir(root, full, mut out, mut errors)?
+        } else if entry.kind is .File && entry.name.ends_with(".npy") {
+            let rel = if full.starts_with("$root/") { full[(root.len() + 1u64)..full.len()].clone() } else { entry.name.clone() }
+            let key = rel[0..(rel.len() - 4u64)].clone()
+            index_npy_file(full, key, mut out, mut errors)?
+        }
+    }
+}
+
+priv fn index_dump_target(target: str, mut errors: Vec<str>) -> Map<str, DumpTensor> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<str, DumpTensor> = Map.new()
+    if !std.sys.Fs.exists(target)? {
+        errors.push("dump path does not exist: $target")
+        return out
+    }
+    if target.ends_with(".safetensors") {
+        index_safetensors_file(target, mut out, mut errors)?
+        return out
+    }
+    if target.ends_with(".npy") {
+        index_npy_file(target, "array", mut out, mut errors)?
+        return out
+    }
+    let idx_path = "$target/model.safetensors.index.json"
+    if std.sys.Fs.exists(idx_path)? {
+        let raw = std.sys.Fs.read(idx_path)?
+        let .Ok(idx) = try std.json.decode_bytes<StIndex>(raw) else {
+            errors.push("malformed $idx_path")
+            return out
+        }
+        let seen: Set<str> = Set.new()
+        let shards: Vec<str> = []
+        for k in idx.weight_map.keys_view() {
+            let .Some(s) = idx.weight_map.lookup(k) else { continue }
+            if seen.insert(s.clone()) { shards.push(s) }
+        }
+        shards.sort()
+        for shard in shards {
+            let sp = "$target/$shard"
+            if !std.sys.Fs.exists(sp)? {
+                errors.push("missing safetensors shard $sp")
+                continue
+            }
+            index_safetensors_file(sp, mut out, mut errors)?
+        }
+        return out
+    }
+    if std.sys.Fs.exists("$target/model.safetensors")? {
+        index_safetensors_file("$target/model.safetensors", mut out, mut errors)?
+        return out
+    }
+    let entries = std.sys.Fs.list(target)?
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    let found_st = false
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".safetensors") {
+            found_st = true
+            index_safetensors_file(std.path.join(target, entry.name), mut out, mut errors)?
+        }
+    }
+    if !found_st {
+        collect_npy_dir(target, target, mut out, mut errors)?
+    }
+    if out.is_empty() && errors.is_empty() {
+        errors.push("no .safetensors or .npy tensors found at $target")
+    }
+    out
+}
+
+@inline(always)
+priv fn decode_elem_f64(bytes: [u8], dtype: str, idx: u64) -> f64 {
+    match dtype {
+        "F32" => std.f32.from_bits(std.bytes.load_u32_le(bytes, idx * 4u64)).to_f64()
+        "F64" => std.f64.from_bits(std.bytes.load_u64_le(bytes, idx * 8u64))
+        "BF16" => {
+            let lo = bytes[idx * 2u64].to_u32()
+            let hi = bytes[idx * 2u64 + 1u64].to_u32()
+            std.f32.from_bits((lo << 16u32) | (hi << 24u32)).to_f64()
+        }
+        "F16" => std.f16.from_bits(std.bytes.load_u16_le(bytes, idx * 2u64)).to_f32().to_f64()
+        "I32" => std.bytes.load_u32_le(bytes, idx * 4u64).cast_signed().to_f64()
+        "U32" => std.bytes.load_u32_le(bytes, idx * 4u64).to_f64()
+        "I64" => std.bytes.load_u64_le(bytes, idx * 8u64).cast_signed().to_f64()
+        "U64" => std.bytes.load_u64_le(bytes, idx * 8u64).to_f64()
+        "I16" => {
+            let v = std.bytes.load_u16_le(bytes, idx * 2u64).to_i64()
+            if v >= 32768i64 { (v - 65536i64).to_f64() } else { v.to_f64() }
+        }
+        "U16" => std.bytes.load_u16_le(bytes, idx * 2u64).to_f64()
+        "I8" => {
+            let v = bytes[idx].to_i64()
+            if v >= 128i64 { (v - 256i64).to_f64() } else { v.to_f64() }
+        }
+        _ => bytes[idx].to_f64()
+    }
+}
+
+priv fn flat_to_coord(flat: u64, shape: [u64]) -> Vec<u64> {
+    if shape.is_empty() { return [] }
+    let coord = Vec.filled<u64>(shape.len(), 0u64)
+    let rem = flat
+    let i = shape.len()
+    while i > 0u64 {
+        i -= 1u64
+        let dim = shape[i]
+        if dim > 0u64 {
+            coord[i] = rem % dim
+            rem /= dim
+        }
+    }
+    coord
+}
+
+priv fn compare_natural_key(a: str, b: str) -> std.Ordering {
+    let ia = 0u64
+    let ib = 0u64
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        let da = ca >= 48u8 && ca <= 57u8
+        let db = cb >= 48u8 && cb <= 57u8
+        if da && db {
+            let va = 0u64
+            while ia < na && a.byte(ia) >= 48u8 && a.byte(ia) <= 57u8 {
+                va = va * 10u64 + (a.byte(ia) - 48u8).to_u64()
+                ia += 1u64
+            }
+            let vb = 0u64
+            while ib < nb && b.byte(ib) >= 48u8 && b.byte(ib) <= 57u8 {
+                vb = vb * 10u64 + (b.byte(ib) - 48u8).to_u64()
+                ib += 1u64
+            }
+            if va < vb { return .Less }
+            if va > vb { return .Greater }
+        } else {
+            if ca < cb { return .Less }
+            if ca > cb { return .Greater }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn compare_two_tensors(name: str, left: DumpTensor, right: DumpTensor, opts: DiffOptions) -> (TensorDiff, f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let elems = diff_volume(left.shape)
+    let lw = diff_elem_width(left.dtype)
+    let rw = diff_elem_width(right.dtype)
+    let max_w = if lw > rw { lw } else { rw }
+    let chunk_elems = if max_w > 0u64 { std.num.max(1u64, DIFF_CHUNK_BYTES / max_w) } else { 1u64 }
+
+    let fd_l = std.sys.Fs.open(left.path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd_l)?
+    let fd_r = std.sys.Fs.open(right.path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd_r)?
+
+    let max_abs = 0.0
+    let worst_flat = 0u64
+    let worst_left = 0.0
+    let worst_right = 0.0
+    let sum_sq_diff = 0.0
+    let sum_sq_left = 0.0
+    let left_nf = 0u64
+    let right_nf = 0u64
+    let tol_fail = false
+
+    let pos = 0u64
+    while pos < elems {
+        let take = std.num.min(chunk_elems, elems - pos)
+        let bl = std.sys.Fs.read_exact_at(fd_l, left.offset + pos * lw, take * lw)?
+        let br = std.sys.Fs.read_exact_at(fd_r, right.offset + pos * rw, take * rw)?
+        for i in 0u64..take {
+            let vl = decode_elem_f64(bl, left.dtype, i)
+            let vr = decode_elem_f64(br, right.dtype, i)
+            let fl = std.f64.is_finite(vl)
+            let fr = std.f64.is_finite(vr)
+            if !fl { left_nf += 1u64 }
+            if !fr { right_nf += 1u64 }
+            if !fl || !fr {
+                if !tol_fail {
+                    worst_flat = pos + i
+                    worst_left = vl
+                    worst_right = vr
+                }
+                tol_fail = true
+                continue
+            }
+            let diff = (vr - vl).abs()
+            sum_sq_diff += diff * diff
+            sum_sq_left += vl * vl
+            if diff > max_abs {
+                max_abs = diff
+                worst_flat = pos + i
+                worst_left = vl
+                worst_right = vr
+            }
+            if diff > opts.atol + opts.rtol * vl.abs() {
+                tol_fail = true
+            }
+        }
+        pos += take
+    }
+
+    let l2_diff = sum_sq_diff.sqrt()
+    let l2_left = sum_sq_left.sqrt()
+    let denom = if l2_left > 1e-12 { l2_left } else { 1e-12 }
+    let rel_l2 = l2_diff / denom
+    let diverged = left_nf > 0u64 || right_nf > 0u64 || tol_fail
+    let td = TensorDiff {
+        name: name.clone(),
+        dtype_left: left.dtype.clone(),
+        dtype_right: right.dtype.clone(),
+        shape: left.shape.clone(),
+        elements: elems,
+        max_abs,
+        l2_diff,
+        rel_l2,
+        left_nonfinite: left_nf,
+        right_nonfinite: right_nf,
+        worst_coord: if elems > 0u64 { flat_to_coord(worst_flat, left.shape) } else { [] },
+        worst_left,
+        worst_right,
+        diverged,
+    }
+    (td, sum_sq_diff)
+}
+
+/// Compare two tensor dumps (`.safetensors`, sharded HF directory, or `.npy` file/directory) streaming on CPU.
+pub fn diff_dumps(left_path: str, right_path: str, opts: DiffOptions) -> DiffReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = DiffReport { left: left_path.clone(), right: right_path.clone() }
+    let left_map = index_dump_target(left_path, mut report.errors)?
+    let right_map = index_dump_target(right_path, mut report.errors)?
+    if !report.errors.is_empty() { return report }
+
+    let lkeys = left_map.keys_view().to_vec()
+    lkeys.sort_by { a, b => compare_natural_key(a, b) }
+    let rkeys = right_map.keys_view().to_vec()
+    rkeys.sort_by { a, b => compare_natural_key(a, b) }
+
+    for k in lkeys {
+        if right_map.lookup(k) is .None { report.missing_in_right.push(k.clone()) }
+    }
+    for k in rkeys {
+        if left_map.lookup(k) is .None { report.missing_in_left.push(k.clone()) }
+    }
+
+    let diffs: Vec<TensorDiff> = []
+    let sq_diffs: Vec<f64> = []
+    let total_sq = 0.0
+    for k in lkeys {
+        let .Some(lt) = left_map.lookup(k) else { continue }
+        let .Some(rt) = right_map.lookup(k) else { continue }
+        report.common_tensors += 1u64
+        if lt.shape != rt.shape {
+            report.shape_mismatches.push("$k: left ${std.json.encode(lt.shape)} != right ${std.json.encode(rt.shape)}")
+            report.mismatched_tensors += 1u64
+            continue
+        }
+        if !opts.allow_dtype_diff && lt.dtype != rt.dtype {
+            report.dtype_mismatches.push("$k: left ${lt.dtype} != right ${rt.dtype}")
+            report.mismatched_tensors += 1u64
+            continue
+        }
+        if diff_elem_width(lt.dtype) == 0u64 || diff_elem_width(rt.dtype) == 0u64 {
+            report.errors.push("unsupported dtype for $k: left=${lt.dtype}, right=${rt.dtype}")
+            continue
+        }
+        let (td, sq) = compare_two_tensors(k, lt, rt, opts)?
+        total_sq += sq
+        if td.diverged {
+            report.mismatched_tensors += 1u64
+            if report.first_diverging is .None {
+                report.first_diverging = .Some(td.clone())
+            }
+        }
+        diffs.push(td)
+        sq_diffs.push(sq)
+    }
+
+    report.total_l2_diff = total_sq.sqrt()
+    if total_sq > 0.0 {
+        for i in 0u64..diffs.len() {
+            diffs[i].l2_fraction = sq_diffs[i] / total_sq
+        }
+        if report.first_diverging is .Some(fd) {
+            let updated = fd.clone()
+            updated.l2_fraction = (updated.l2_diff * updated.l2_diff) / total_sq
+            report.first_diverging = .Some(updated)
+        }
+    }
+
+    diffs.sort_by { a, b =>
+        if a.l2_diff > b.l2_diff {
+            .Less
+        } else if a.l2_diff < b.l2_diff {
+            .Greater
+        } else if a.max_abs > b.max_abs {
+            .Less
+        } else if a.max_abs < b.max_abs {
+            .Greater
+        } else {
+            compare_natural_key(a.name, b.name)
+        }
+    }
+    if !diffs.is_empty() && (diffs[0].diverged || diffs[0].max_abs > 0.0) {
+        report.worst_tensor = .Some(diffs[0].clone())
+    }
+    let keep = std.num.min(opts.top, diffs.len())
+    for i in 0u64..keep {
+        if diffs[i].diverged || diffs[i].max_abs > 0.0 {
+            report.top_diffs.push(diffs[i].clone())
+        }
+    }
+
+    if !report.missing_in_right.is_empty() {
+        report.errors.push("${report.missing_in_right.len()} tensors missing in right dump")
+    }
+    if !report.missing_in_left.is_empty() {
+        report.errors.push("${report.missing_in_left.len()} tensors missing in left dump")
+    }
+    for sm in report.shape_mismatches { report.errors.push("shape mismatch: $sm") }
+    for dm in report.dtype_mismatches { report.errors.push("dtype mismatch: $dm") }
+    if report.mismatched_tensors > 0u64 {
+        report.errors.push("${report.mismatched_tensors}/${report.common_tensors} tensors diverged beyond rtol=${opts.rtol}, atol=${opts.atol}")
+    }
+    report.passed = report.errors.is_empty()
+    report
+}
+
+priv fn parse_tol_flag(raw: str, flag: str) -> f64 needs { std.sys.Stdio } fails { hemax.PjrtError } {
+    let v = parse_f64_flag(raw, flag)?
+    if !std.f64.is_finite(v) || v < 0.0 {
+        std.sys.Stdio.eprintln("non-negative finite float required for $flag: $raw")
+        fail hemax.PjrtError.InvalidTrial
+    }
+    v
+}
+
+priv fn run_diff_dumps(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemax.PjrtError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: hemax diff LEFT RIGHT [--rtol F] [--atol F] [--top N] [--strict-dtype] [--fail-on-diff]")
+        fail hemax.PjrtError.InvalidTrial
+    }
+    let left = ""
+    let right = ""
+    let opts = DiffOptions {}
+    let fail_on_diff = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--rtol" {
+            opts.rtol = parse_tol_flag(next_flag_value(args, i, arg)?, arg)?
+            i += 2u64
+        } else if arg == "--atol" {
+            opts.atol = parse_tol_flag(next_flag_value(args, i, arg)?, arg)?
+            i += 2u64
+        } else if arg == "--top" {
+            opts.top = parse_u64_flag(next_flag_value(args, i, arg)?, arg)?
+            i += 2u64
+        } else if arg == "--strict-dtype" {
+            opts.allow_dtype_diff = false
+            i += 1u64
+        } else if arg == "--fail-on-diff" {
+            fail_on_diff = true
+            i += 1u64
+        } else if !arg.starts_with("-") && left.is_empty() {
+            left = arg.clone()
+            i += 1u64
+        } else if !arg.starts_with("-") && right.is_empty() {
+            right = arg.clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("usage: hemax diff LEFT RIGHT [--rtol F] [--atol F] [--top N] [--strict-dtype] [--fail-on-diff]")
+            fail hemax.PjrtError.InvalidTrial
+        }
+    }
+    if left.is_empty() || right.is_empty() {
+        std.sys.Stdio.eprintln("diff requires LEFT and RIGHT paths")
+        fail hemax.PjrtError.InvalidTrial
+    }
+    let report = diff_dumps(left, right, opts)?
+    let out = std.json.encode(report)
+    if fail_on_diff && !report.passed {
+        std.sys.Stdio.write_out(out)?
+        for err in report.errors { std.sys.Stdio.eprintln("diff error: $err") }
+        fail hemax.PjrtError.InvalidTrial
+    }
+    out
+}

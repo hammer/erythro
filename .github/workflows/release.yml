@@ -51,6 +51,16 @@ jobs:
           ./hemax plan examples/recipes/moe.json >/dev/null
           ./hemax plan examples/recipes/deepseek-v2-lite.json >/dev/null
           ./hemax emit ptx sm_90 all >/dev/null
+          tmp_sft="$RUNNER_TEMP/smoke_sft.jsonl"
+          printf '{"input_ids":[1,10,11,2],"loss_mask":[0,1,1,1]}\n' > "$tmp_sft"
+          ./hemax audit-sft "$tmp_sft" --bos-id 1 --eot-ids 2 >/dev/null
+          python3 -c '
+          import json, struct, pathlib
+          p = pathlib.Path("'"$RUNNER_TEMP"'") / "smoke.safetensors"
+          hdr = json.dumps({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}, separators=(",", ":")).encode()
+          p.write_bytes(struct.pack("<Q", len(hdr)) + hdr + struct.pack("<2f", 1.0, 2.0))
+          '
+          ./hemax diff "$RUNNER_TEMP/smoke.safetensors" "$RUNNER_TEMP/smoke.safetensors" --fail-on-diff >/dev/null
       - name: Package tarball
         env:
           TARGET: ${{ matrix.target }}

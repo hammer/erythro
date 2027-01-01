@@ -1,0 +1,90 @@
+namespace hemax_train
+
+priv fn make_f32_st(tensors: Vec<(str, Vec<u64>, Vec<f32>)>) -> Vec<u8> {
+    let hdr = "{"
+    let off = 0u64
+    let payload: Vec<u8> = []
+    for i in 0u64..tensors.len() {
+        let (name, shape, vals) = tensors[i]
+        if i > 0u64 { hdr.push(",") }
+        let blen = vals.len() * 4u64
+        hdr.push("${std.json.encode(name)}:{\"dtype\":\"F32\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[$off,${off + blen}]}")
+        off += blen
+        for v in vals { payload.push_u32_le(v.to_bits()) }
+    }
+    hdr.push("}")
+    let out: Vec<u8> = []
+    out.push_u64_le(hdr.len())
+    out.push_str(hdr)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn make_f32_npy_2d(rows: u64, cols: u64, vals: [f32]) -> Vec<u8> {
+    let dict = "{'descr': '<f4', 'fortran_order': False, 'shape': ($rows, $cols), }"
+    let total = ((10u64 + dict.len() + 1u64 + 63u64) / 64u64) * 64u64
+    let hlen = total - 10u64
+    let out: Vec<u8> = []
+    out.push(147u8)
+    out.push_str("NUMPY")
+    out.push(1u8)
+    out.push(0u8)
+    out.push_u16_le(hlen.to_u16())
+    out.push_str(dict)
+    for _ in 0u64..(hlen - dict.len() - 1u64) { out.push(32u8) }
+    out.push(10u8)
+    for v in vals { out.push_u32_le(v.to_bits()) }
+    out
+}
+
+test "diff_dumps passes identical safetensors and localizes first diverging layer and coordinate" {
+    provide { std.sys.MemFs } {
+        let a = make_f32_st([
+            ("model.layers.2.weight", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ("model.layers.10.weight", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ])
+        std.sys.Fs.write("a.safetensors", a)?
+        std.sys.Fs.write("b_same.safetensors", a)?
+        let ok = diff_dumps("a.safetensors", "b_same.safetensors", DiffOptions {})?
+        assert ok.passed
+        assert ok.common_tensors == 2u64
+        assert ok.mismatched_tensors == 0u64
+
+        // Perturb layer 2 at [1, 1] by 0.5 and layer 10 at [0, 2] by 2.0:
+        // first_diverging must be layer 2 (natural layer order!), worst_tensor must be layer 10.
+        let b = make_f32_st([
+            ("model.layers.2.weight", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.5, 6.0]),
+            ("model.layers.10.weight", [2, 3], [1.0, 2.0, 5.0, 4.0, 5.0, 6.0]),
+        ])
+        std.sys.Fs.write("b_diff.safetensors", b)?
+        let rep = diff_dumps("a.safetensors", "b_diff.safetensors", DiffOptions { rtol: 1e-4, atol: 1e-5 })?
+        assert !rep.passed
+        assert rep.mismatched_tensors == 2u64
+        let .Some(first) = rep.first_diverging else { assert false }
+        assert first.name == "model.layers.2.weight"
+        assert first.worst_coord == [1u64, 1u64]
+        assert (first.max_abs - 0.5).abs() < 1e-6
+        let .Some(worst) = rep.worst_tensor else { assert false }
+        assert worst.name == "model.layers.10.weight"
+        assert worst.worst_coord == [0u64, 2u64]
+        assert worst.l2_fraction > 0.9
+    }
+}
+
+test "diff_dumps handles sharded HF directories, NPY directories, missing keys, and NaN injection" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("left_dir")?
+        std.sys.Fs.make_dir_all("right_dir")?
+        std.sys.Fs.write("left_dir/step0.npy", make_f32_npy_2d(2, 2, [1.0, 2.0, 3.0, 4.0]))?
+        std.sys.Fs.write("right_dir/step0.npy", make_f32_npy_2d(2, 2, [1.0, 2.0, std.f32.NAN, 4.0]))?
+        std.sys.Fs.write("left_dir/extra.npy", make_f32_npy_2d(2, 2, [0.5, 0.5, 0.5, 0.5]))?
+
+        let rep = diff_dumps("left_dir", "right_dir", DiffOptions {})?
+        assert !rep.passed
+        assert rep.missing_in_right == ["extra"]
+        let .Some(first) = rep.first_diverging else { assert false }
+        assert first.name == "step0"
+        assert first.right_nonfinite == 1u64
+        assert first.worst_coord == [1u64, 0u64]
+    }
+}

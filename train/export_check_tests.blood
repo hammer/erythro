@@ -257,5 +257,46 @@ test "export-check --marin-upload verifies OpenMDW license, model card disclaime
         write_text_file("gemma_stop/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": [1]}"#)?
         let r_stop = check_export("gemma_stop", ExportSpec {})?
         assert !r_stop.passed && has_error(r_stop, "<end_of_turn>")
+
+        // Headers-only mode validates header-only sharded safetensors prefixes (remote range-read layout)
+        setup_valid_export("hdr_only")?
+        for sname in ["shard-0.safetensors", "shard-1.safetensors"] {
+            let full_st = std.sys.Fs.read("hdr_only/$sname")?
+            let hlen = std.bytes.load_u64_le(full_st, 0)
+            std.sys.Fs.write("hdr_only/$sname", full_st[0..(8 + hlen)].to_vec())?
+        }
+        let r_hdr = check_export("hdr_only", ExportSpec { headers_only: true })?
+        assert r_hdr.passed
+        assert r_hdr.shards == 2
+        assert r_hdr.tensors == 2
+        assert !r_hdr.warnings.is_empty()
+
+        // chat_template.jinja differing from tokenizer_config.json must fail
+        setup_valid_export("jinja_drift")?
+        write_text_file("jinja_drift/chat_template.jinja", "{{ text }}<|im_end|>")?
+        let r_jinja = check_export("jinja_drift", ExportSpec {})?
+        assert !r_jinja.passed && has_error(r_jinja, "chat_template.jinja differs")
+
+        // MoE router bias tensor stored in BF16 instead of FP32 must fail
+        setup_valid_export("bf16_bias")?
+        std.sys.Fs.remove("bf16_bias/model.safetensors.index.json")?
+        let bias_bytes = Vec.filled<u8>(8, 0u8)
+        bias_bytes[1] = 63u8
+        let emb_bytes: Vec<u8> = []
+        let head_bytes: Vec<u8> = []
+        for _ in 0u64..32u64 {
+            emb_bytes.push_u32_le(0.25f32.to_bits())
+            head_bytes.push_u32_le(0.5f32.to_bits())
+        }
+        let st_header = r#"{"model.embed_tokens.weight":{"dtype":"F32","shape":[8,4],"data_offsets":[0,128]},"lm_head.weight":{"dtype":"F32","shape":[8,4],"data_offsets":[128,256]},"model.layers.0.mlp.gate.e_score_correction_bias":{"dtype":"BF16","shape":[4],"data_offsets":[256,264]}}"#
+        let st_raw: Vec<u8> = []
+        st_raw.push_u64_le(st_header.len())
+        st_raw.push_str(st_header)
+        st_raw.push_bytes(emb_bytes)
+        st_raw.push_bytes(head_bytes)
+        st_raw.push_bytes(bias_bytes)
+        std.sys.Fs.write("bf16_bias/model.safetensors", st_raw)?
+        let r_bias = check_export("bf16_bias", ExportSpec {})?
+        assert !r_bias.passed && has_error(r_bias, "e_score_correction_bias")
     }
 }

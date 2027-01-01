@@ -21,6 +21,7 @@ pub struct ExportSpec {
     pub require_generation_config: bool = true
     pub require_chat_template: bool = false
     pub marin_upload: bool = false
+    pub headers_only: bool = false
     pub sha256_manifest: Map<str, str> = Map.new()
 }
 
@@ -316,7 +317,7 @@ priv fn check_tokenizer_json(dir: str, spec: ExportSpec, mut report: ExportCheck
         report.warnings.push("tokenizer.json not present in $dir")
     }
 
-    // Inspect optional tokenizer_config.json for chat_template turn-end tokens.
+    // Inspect optional tokenizer_config.json and chat_template.jinja for parity and turn-end tokens.
     let tc_path = "$dir/tokenizer_config.json"
     let chat_template = ""
     if std.sys.Fs.exists(tc_path)? {
@@ -326,6 +327,18 @@ priv fn check_tokenizer_json(dir: str, spec: ExportSpec, mut report: ExportCheck
             chat_template = (try read_opt_str(tc_cur, "chat_template")).unwrap_or(.None) ?? ""
         } else {
             report.errors.push("tokenizer_config.json is not a valid JSON object")
+        }
+    }
+    let jinja_path = "$dir/chat_template.jinja"
+    if std.sys.Fs.exists(jinja_path)? {
+        let jinja_opt: Option<str> = try std.sys.Fs.read_text(jinja_path)
+        let jinja = jinja_opt ?? ""
+        if !jinja.is_empty() {
+            if !chat_template.is_empty() && jinja.trim() != chat_template.trim() {
+                report.errors.push("chat_template.jinja differs from tokenizer_config.json chat_template")
+            } else if chat_template.is_empty() {
+                chat_template = jinja
+            }
         }
     }
     if spec.require_chat_template && chat_template.is_empty() {
@@ -484,8 +497,17 @@ pub fn check_export(dir: str, spec: ExportSpec) -> ExportCheckReport needs { std
         check_marin_upload_card(dir, mut report)?
     }
 
-    let compute_sha = !spec.sha256_manifest.is_empty()
-    let st = hemax.audit_safetensors(dir, compute_sha)?
+    let audit_mode: hemax.SafetensorsAuditMode = if spec.headers_only {
+        .HeadersOnly
+    } else if !spec.sha256_manifest.is_empty() {
+        .FullWithSha256
+    } else {
+        .Full
+    }
+    let st = hemax.audit_safetensors_with_mode(dir, audit_mode)?
+    if spec.headers_only {
+        report.warnings.push("headers-only mode: skipped tensor payload finiteness and zero-matrix scans")
+    }
     report.shards = st.shards.len()
     report.tensors = st.total_tensors
     report.total_bytes = st.total_bytes
@@ -493,6 +515,17 @@ pub fn check_export(dir: str, spec: ExportSpec) -> ExportCheckReport needs { std
     for shard in st.shards {
         if !shard.sha256.is_empty() {
             report.shard_sha256.insert(shard.name.clone(), shard.sha256.clone())
+        }
+    }
+    // Verify MoE router / QB load-balance bias tensors stay in FP32 (catches logbooks#2).
+    let tensor_names = st.tensors.keys_view().to_vec()
+    tensor_names.sort()
+    for tname in tensor_names {
+        if tname.ends_with(".e_score_correction_bias") || tname.ends_with(".router_bias") {
+            let .Some(ts) = st.tensors.lookup(tname) else { continue }
+            if ts.dtype != "F32" {
+                report.errors.push("MoE router bias tensor $tname has dtype ${ts.dtype}; expected F32")
+            }
         }
     }
     // Cross-check embedding / lm_head shapes and tie_word_embeddings against config.json.
@@ -540,7 +573,7 @@ pub fn check_export(dir: str, spec: ExportSpec) -> ExportCheckReport needs { std
 
 priv fn run_export_check(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemax.PjrtError } {
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("usage: hemax export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--allow-missing-tokenizer] [--allow-missing-generation-config]")
+        std.sys.Stdio.eprintln("usage: hemax export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--headers-only] [--allow-missing-tokenizer] [--allow-missing-generation-config]")
         fail hemax.PjrtError.InvalidTrial
     }
     let dir = ""
@@ -548,6 +581,7 @@ priv fn run_export_check(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio }
     let allow_no_tok = false
     let allow_no_gen = false
     let marin_upload = false
+    let headers_only = false
     let i = 1u64
     while i < args.len() {
         let arg = args[i]
@@ -557,6 +591,9 @@ priv fn run_export_check(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio }
             i += 2u64
         } else if arg == "--marin-upload" {
             marin_upload = true
+            i += 1u64
+        } else if arg == "--headers-only" {
+            headers_only = true
             i += 1u64
         } else if arg == "--allow-missing-tokenizer" {
             allow_no_tok = true
@@ -568,7 +605,7 @@ priv fn run_export_check(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio }
             dir = arg.clone()
             i += 1u64
         } else {
-            std.sys.Stdio.eprintln("usage: hemax export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--allow-missing-tokenizer] [--allow-missing-generation-config]")
+            std.sys.Stdio.eprintln("usage: hemax export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--headers-only] [--allow-missing-tokenizer] [--allow-missing-generation-config]")
             fail hemax.PjrtError.InvalidTrial
         }
     }
@@ -577,6 +614,7 @@ priv fn run_export_check(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio }
         fail hemax.PjrtError.InvalidTrial
     }
     if marin_upload { spec.marin_upload = true }
+    if headers_only { spec.headers_only = true }
     if allow_no_tok { spec.require_tokenizer = false }
     if allow_no_gen { spec.require_generation_config = false }
     let report = check_export(dir, spec)?
