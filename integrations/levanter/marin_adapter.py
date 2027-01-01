@@ -14,9 +14,17 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import enum
 import json
+import os
 import re
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -136,10 +144,28 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     return root
 
 
-def _parse_jmp_policy(mp: str | None) -> tuple[str, str]:
-    """Parse a Levanter/JMP mixed-precision policy like `p=f32,c=bfloat16` or `bfloat16`."""
+def _dtype_token(dt: Any) -> str:
+    if dt is None:
+        return "fp32"
+    name = getattr(dt, "__name__", None) or getattr(dt, "name", None) or str(dt)
+    s = str(name).strip().lower()
+    if "bf16" in s or "bfloat16" in s:
+        return "bf16"
+    if "f16" in s or "float16" in s:
+        return "fp16"
+    return "fp32"
+
+
+def _parse_jmp_policy(mp: Any) -> tuple[str, str]:
+    """Parse a Levanter/JMP mixed-precision policy like `p=f32,c=bfloat16`, dict, or `jmp.Policy`."""
     if not mp:
         return "fp32", "bf16"
+    if isinstance(mp, Mapping):
+        params = _dtype_token(mp.get("param_dtype", mp.get("params", mp.get("p", "fp32"))))
+        compute = _dtype_token(mp.get("compute_dtype", mp.get("compute", mp.get("c", "bf16"))))
+        return params, compute
+    if hasattr(mp, "param_dtype") and hasattr(mp, "compute_dtype"):
+        return _dtype_token(mp.param_dtype), _dtype_token(mp.compute_dtype)
     s = str(mp).strip().lower()
     params = "fp32"
     compute = "bf16"
@@ -151,8 +177,7 @@ def _parse_jmp_policy(mp: str | None) -> tuple[str, str]:
         return "fp32", "fp32"
     for part in s.split(","):
         k, _, v = part.strip().partition("=")
-        v = v.strip()
-        norm = "bf16" if ("bf16" in v or "bfloat16" in v) else ("fp16" if "16" in v else "fp32")
+        norm = _dtype_token(v)
         if k.strip() in ("p", "params", "param"):
             params = norm
         elif k.strip() in ("c", "compute"):
@@ -363,6 +388,188 @@ def levanter_to_export_spec(
     return spec
 
 
+def _normalize_python_obj(obj: Any) -> Any:
+    """Convert live Python dataclasses, enums, JMP policies, and mappings to plain dicts/scalars."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if isinstance(obj, Path):
+        return str(obj)
+    # Check JMP Policy before dataclass because `jmp.Policy` is itself a frozen dataclass.
+    if hasattr(obj, "param_dtype") and hasattr(obj, "compute_dtype"):
+        return f"p={_dtype_token(obj.param_dtype)},c={_dtype_token(obj.compute_dtype)}"
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        out: dict[str, Any] = {}
+        cls_name = type(obj).__name__.lower()
+        for f in dataclasses.fields(obj):
+            val = getattr(obj, f.name)
+            out[f.name] = _normalize_python_obj(val)
+        if "type" not in out:
+            for key in ("qwen3", "qwen2", "qwen", "deepseek", "mixtral", "gemma", "llama", "gpt2", "grug"):
+                if key in cls_name:
+                    out["type"] = key
+                    break
+        return out
+    if isinstance(obj, Mapping):
+        return {str(k): _normalize_python_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_python_obj(v) for v in obj]
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    return str(obj)
+
+
+def from_python_config(cfg: Any) -> dict[str, Any]:
+    """Convert a live Marin, Levanter, or Grug Python config object into a plain dict."""
+    norm = _normalize_python_obj(cfg)
+    if not isinstance(norm, dict):
+        raise TypeError(f"Expected a dataclass or mapping config; got {type(cfg).__name__}")
+    # If caller passed a bare model config (e.g., LlamaConfig / QwenConfig), wrap under `model`.
+    if "model" not in norm and any(k in norm for k in ("hidden_dim", "hidden_size", "num_layers", "num_hidden_layers")):
+        return {"model": norm}
+    return norm
+
+
+def from_levanter_config(cfg: Any) -> dict[str, Any]:
+    """Translate a live Python Levanter `TrainLmConfig` or `LmConfig` directly to `preflight.py` format."""
+    return levanter_to_preflight_config(from_python_config(cfg))
+
+
+def from_grug_config(cfg: Any) -> dict[str, Any]:
+    """Translate a live Python Grug config dataclass directly to `preflight.py` format."""
+    return levanter_to_preflight_config(from_python_config(cfg))
+
+
+def _resolve_hemax_bin(hemax_binary: str | Path | None = None) -> Path:
+    if hemax_binary is not None:
+        p = Path(hemax_binary)
+        if p.is_file():
+            return p.resolve()
+        raise FileNotFoundError(f"Configured hemax binary not found: {p}")
+    env_bin = os.environ.get("HEMAX_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return p.resolve()
+        raise FileNotFoundError(f"HEMAX_BIN not found: {p}")
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 2:
+        repo_bin = parents[2] / "hemax"
+        if repo_bin.is_file():
+            return repo_bin
+    found = shutil.which("hemax")
+    if found is not None:
+        return Path(found).resolve()
+    raise FileNotFoundError("hemax binary not found; build `./hemax` or install via scripts/install_hemax.sh")
+
+
+def verify_remote_hf_export_headers(
+    remote_dir: str,
+    *,
+    spec: dict[str, Any] | None = None,
+    marin_upload: bool = False,
+    hemax_binary: str | Path | None = None,
+    fs: Any | None = None,
+) -> dict[str, Any]:
+    """Audit a remote `gs://`, `s3://`, or local HF export by downloading only metadata + safetensors JSON headers.
+
+    Avoids copying multi-GB weight payloads: for every `.safetensors` shard, only the
+    8-byte header length and JSON header prefix are fetched via range reads, then verified
+    locally with `hemax export-check --headers-only`.
+    """
+    if fs is None:
+        try:
+            import fsspec  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("verify_remote_hf_export_headers requires fsspec when no custom fs is provided") from exc
+        fs, base_path = fsspec.core.url_to_fs(remote_dir)
+    else:
+        base_path = remote_dir.rstrip("/")
+
+    base_path = str(base_path).rstrip("/")
+    bytes_downloaded = 0
+
+    def _join(name: str) -> str:
+        return f"{base_path}/{name}"
+
+    def _copy_small(name: str, dst_dir: Path) -> bool:
+        nonlocal bytes_downloaded
+        src = _join(name)
+        if not fs.exists(src):
+            return False
+        with fs.open(src, "rb") as fh:
+            data = fh.read()
+        bytes_downloaded += len(data)
+        (dst_dir / name).write_bytes(data)
+        return True
+
+    def _copy_safetensors_header(name: str, dst_dir: Path) -> bool:
+        nonlocal bytes_downloaded
+        src = _join(name)
+        if not fs.exists(src):
+            return False
+        with fs.open(src, "rb") as fh:
+            prefix = fh.read(8)
+            bytes_downloaded += len(prefix)
+            if len(prefix) < 8:
+                (dst_dir / name).write_bytes(prefix)
+                return True
+            hdr_len = struct.unpack("<Q", prefix)[0]
+            if hdr_len > 67_108_864:
+                (dst_dir / name).write_bytes(prefix)
+                return True
+            hdr = fh.read(hdr_len)
+            bytes_downloaded += len(hdr)
+            (dst_dir / name).write_bytes(prefix + hdr)
+        return True
+
+    binary = _resolve_hemax_bin(hemax_binary)
+    with tempfile.TemporaryDirectory(prefix="hemax_remote_hdr_") as td:
+        tmp = Path(td)
+        meta_files = [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "generation_config.json",
+            "model.safetensors.index.json",
+        ]
+        if marin_upload or (spec and spec.get("marin_upload")):
+            meta_files.extend(["LICENSE", "README.md"])
+        for mf in meta_files:
+            _copy_small(mf, tmp)
+
+        idx_file = tmp / "model.safetensors.index.json"
+        if idx_file.is_file():
+            try:
+                idx = json.loads(idx_file.read_text())
+                wmap = idx.get("weight_map", {}) if isinstance(idx, dict) else {}
+                shards = sorted({str(v) for v in wmap.values() if isinstance(v, str)})
+                for sname in shards:
+                    if "/" in sname or "\\" in sname or not sname.endswith(".safetensors"):
+                        continue
+                    _copy_safetensors_header(sname, tmp)
+            except json.JSONDecodeError:
+                pass
+        else:
+            _copy_safetensors_header("model.safetensors", tmp)
+
+        cmd = [str(binary), "export-check", str(tmp), "--headers-only"]
+        if spec is not None:
+            cmd.extend(["--spec", json.dumps(spec, separators=(",", ":"))])
+        if marin_upload:
+            cmd.append("--marin-upload")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        stdout = proc.stdout.strip()
+        if not stdout:
+            raise RuntimeError(f"hemax export-check exited {proc.returncode}: {proc.stderr.strip()}")
+        report = json.loads(stdout)
+        report["remote_dir"] = remote_dir
+        report["bytes_downloaded"] = bytes_downloaded
+        return report
+
+
 def package_grug_nvfp4_capture(
     *,
     projections: list[dict[str, Any]],
@@ -397,12 +604,23 @@ def package_grug_nvfp4_capture(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("config", help="Path to a Marin/Levanter YAML or JSON launch config")
+    ap.add_argument("config", help="Path to a Marin/Levanter YAML/JSON config, or remote HF dir with --remote-export-check")
     ap.add_argument("--export-spec", action="store_true", help="Emit `hemax export-check --spec` JSON")
     ap.add_argument("--marin-upload", action="store_true", help="Enable Marin HF upload card/license checks in export spec")
     ap.add_argument("--run-preflight", action="store_true", help="Run integrations/levanter/preflight.py on the translated config")
+    ap.add_argument("--remote-export-check", action="store_true", help="Run header-only export-check over a remote gs:// or s3:// HF directory")
+    ap.add_argument("--hemax-binary", default=None, help="Optional path to native hemax binary")
     ap.add_argument("--pjrt-dir", default=None, help="PJRT plugin directory for --run-preflight")
     args = ap.parse_args(argv)
+
+    if args.remote_export_check:
+        report = verify_remote_hf_export_headers(
+            args.config,
+            marin_upload=args.marin_upload,
+            hemax_binary=args.hemax_binary,
+        )
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("passed") else 1
 
     raw = load_config_file(args.config)
     if args.export_spec:

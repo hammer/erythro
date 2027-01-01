@@ -64,3 +64,20 @@ python integrations/levanter/verify.py --pjrt-plugin "$plugin" --through sweep \
 ```
 
 The [validator](VALIDATION.md) checks the two graphs, runs numerical tests on the chosen runtime and compares three paired seeds. Both runtimes use the same tests. To time jaxlib separately, repeat with `.venv/bin/python` and omit `--pjrt-plugin "$plugin"`. Alternate execution order, compare input hashes and report both cold-start and steady-state costs. The last JSON line gives candidate loss minus control loss. For a single model with no preceding checks, pass `--pjrt-plugin "$plugin"` directly to [standalone.py](standalone.py).
+
+## Zero-clone `uvx` packaging and direct Marin/JAX audits
+
+The root [pyproject.toml](../../pyproject.toml) packages the Marin and Grug adapters as `hemax-marin` with CLI entry points (`hemax-marin`, `hemax-preflight`, `hemax-sft-rl-audit`, `hemax-replay-nvfp4`):
+
+```sh
+# Emit an export-check spec from a Levanter YAML config without cloning Hemax
+uvx --from git+https://github.com/hammer/hemax hemax-marin train.yaml --export-spec --marin-upload
+
+# Header-only range-read audit of a remote gs:// or s3:// HF checkpoint (requires fsspec extra)
+uvx --from "hemax-marin[remote] @ git+https://github.com/hammer/hemax" \
+  hemax-marin gs://bucket/path/hf-export --remote-export-check --marin-upload
+```
+
+From Python inside a Marin or Grug repository:
+- [marin_adapter.py](marin_adapter.py): `from_levanter_config(cfg)` and `from_grug_config(cfg)` ingest live Python `TrainLmConfig` / `LlamaConfig` / `QwenConfig` / `MixtralConfig` / `GrugModelConfig` dataclasses and `jmp.Policy` objects; `verify_remote_hf_export_headers(url)` fetches only metadata and `.safetensors` JSON headers via range reads and invokes `hemax export-check --headers-only`.
+- [jax_audits.py](jax_audits.py): `audit_jax_pytree_slots(init_fn, ..., optimizer_partition_fn=...)` runs zero-allocation `jax.eval_shape` checks for BF16 stored master parameters, stacked 3D/4D expert routing, and norm/bias/router/gate misrouting; `check_jax_moe_remat_routes(forward_fn, params, x)` checks near-tie router-logit remat gradient parity on CPU; `capture_step_for_hemax(...)` and `verify_belay_step_and_schedule(...)` capture live Grug NVFP4/MXFP8 steps and check step-0/1/2 LR schedules plus Belay `GatedNorm`, attention output gate, and causal `SConv` against an FP64 oracle.

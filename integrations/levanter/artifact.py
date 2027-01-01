@@ -1,15 +1,33 @@
 """Typed Blood artifacts shared by the JAX and direct PJRT runtimes."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Protocol
 
 import ml_dtypes
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-BINARY = ROOT / "hemax"
+_PARENTS = Path(__file__).resolve().parents
+ROOT = _PARENTS[2] if len(_PARENTS) > 2 else _PARENTS[-1]
+
+
+def _default_binary() -> Path:
+    env_bin = os.environ.get("HEMAX_BIN")
+    if env_bin:
+        return Path(env_bin)
+    local = ROOT / "hemax"
+    if local.is_file():
+        return local
+    found = shutil.which("hemax")
+    if found:
+        return Path(found)
+    return local
+
+
+BINARY = _default_binary()
 DTYPES = {
     "i1": np.bool_,
     "i32": np.int32,

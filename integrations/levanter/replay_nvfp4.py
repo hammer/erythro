@@ -18,7 +18,6 @@ from pathlib import Path
 import numpy as np
 
 from artifact import emit
-from host import Runtime, load_module
 from nvfp4_fixture import reference
 from nvfp4_oracle import _mxfp8, _product, oracle
 
@@ -189,6 +188,8 @@ def verify_optimizer_trajectory(opt_capture: dict, *, tol: float = 1e-5) -> dict
     missing momentum slots hide if only weights are checked, marin#13695)—and
     through the first nonzero weight update.
     """
+    from host import Runtime, load_module
+
     probe_cfg = opt_capture["probe_config"]
     spec = json.loads(emit("muonc", json.dumps(probe_cfg)))
     step_fn = load_module(spec, Runtime(backend="cpu"))
@@ -288,11 +289,30 @@ def replay_capture_packet(packet: dict) -> dict:
         if not opt_res["passed"]:
             return dict(passed=False, first_failure=opt_res, projections=projection_results, optimizer=opt_res)
 
+    belay_res = None
+    if packet.get("schedule") is not None or packet.get("belay_ops") is not None:
+        from jax_audits import verify_belay_step_and_schedule
+
+        belay_res = verify_belay_step_and_schedule(
+            schedule=packet.get("schedule"),
+            belay_ops=packet.get("belay_ops"),
+            tol=float(packet.get("belay_tol", 1e-4)),
+        )
+        if not belay_res["passed"]:
+            return dict(
+                passed=False,
+                first_failure=dict(stage="belay", errors=belay_res["errors"]),
+                projections=projection_results,
+                optimizer=opt_res,
+                belay=belay_res,
+            )
+
     return dict(
         passed=True,
         first_failure=None,
         projections=projection_results,
         optimizer=opt_res,
+        belay=belay_res,
     )
 
 
