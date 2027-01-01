@@ -1,7 +1,7 @@
 namespace hemax
 
-priv fn save_device_buffer(p: Pjrt, move shards: Vec<u64>, axis: i64, global_partitions: u64) -> u64 {
-    let id = std.hot.box_new(DeviceBuffer { owner: p.session, axis, global_partitions, shards })
+priv fn save_device_buffer(p: Pjrt, move shards: Vec<u64>, layout: BufferLayout) -> u64 {
+    let id = std.hot.box_new(DeviceBuffer { owner: p.session, layout: layout.clone(), shards })
     p.pool.with { mut state => state.buffers.push(id) }
     id
 }
@@ -13,19 +13,24 @@ priv fn device_buffer(p: Pjrt, id: u64) -> DeviceBuffer fails { PjrtError } {
 }
 
 pub fn Pjrt.put_f32(p: Pjrt, shape: [u64], data: [f32]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    p.put_f32_axis(shape, data, -1)?
+    p.put_f32_layout(shape, data, BufferLayout.replicated())?
 }
 
 pub fn Pjrt.put_f32_axis(p: Pjrt, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    group_upload_f32(p, p.devices, p.local_slots, p.global_devices.len(), shape, data, axis)?
+    let layout = BufferLayout.from_axis(shape.len(), axis, p.global_devices.len())?
+    p.put_f32_layout(shape, data, layout)?
 }
 
-priv fn group_upload_f32(p: Pjrt, devices: Vec<u64>, slots: Vec<u64>, global_partitions: u64, shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+pub fn Pjrt.put_f32_layout(p: Pjrt, shape: [u64], data: [f32], layout: BufferLayout) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    group_upload_f32(p, p.devices, p.local_slots, shape, data, layout)?
+}
+
+priv fn group_upload_f32(p: Pjrt, devices: Vec<u64>, slots: Vec<u64>, shape: [u64], data: [f32], layout: BufferLayout) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
     let addr = raw_zeros(data.len() * 4)?
     defer PjrtLib.free(addr)
     let _ = PjrtLib.copy_in_f32(addr, data, data.len() * 4)
-    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, slots, global_partitions, [n for n in shape], axis, addr, "f32", p.staging)?, axis, global_partitions)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, slots, [n for n in shape], layout, addr, "f32", p.staging)?, layout)
 }
 
 pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -33,26 +38,82 @@ pub fn Pjrt.read_f32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<f32> needs { Pjrt
     let n = pjrt_size(shape)?
     let addr = raw_zeros(n * 4)?
     defer PjrtLib.free(addr)
-    download_pjrt(p.api, p.client, b.shards, b.global_partitions, shape, b.axis, addr, "f32", p.staging)?
+    download_pjrt(p.api, p.client, b.shards, shape, b.layout, addr, "f32", p.staging)?
     let data = Vec.filled<f32>(n, 0.0)
     let _ = PjrtLib.copy_out_f32(mut data, addr, n * 4)
     data
 }
 
+/// Gather a potentially sharded FP32 tensor across all hosts onto rank 0 (`[]` on peers).
+/// Must be called collectively by every host when `p.num_nodes > 1` and the tensor is sharded.
+pub fn Pjrt.read_global_f32(p: Pjrt, id: u64, shape: Vec<u64>, tag: str) -> Vec<f32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    if p.num_nodes <= 1 || b.layout.is_replicated() {
+        if !p.is_primary() { return [] }
+        return p.read_f32(id, shape)?
+    }
+    let (raw, shard_bytes) = download_raw_shards(p.api, p.client, b.shards, shape, b.layout, "f32", p.staging)?
+    let slots = p.local_slots
+    if !p.is_primary() {
+        let packet = Vec.with_capacity<u8>(8 + slots.len() * 8 + raw.len())
+        packet.push_u64_le(slots.len())
+        for s in slots { packet.push_u64_le(s) }
+        packet.push_bytes(raw)
+        let _ = p.kv_put_blob("hemax/gather/$tag/r${p.node_id}", packet)?
+        return []
+    }
+    let n = pjrt_size(shape)?
+    let plan = shard_plan(shape, b.layout, "f32")?
+    let global_addr = raw_zeros(n * 4)?
+    defer PjrtLib.free(global_addr)
+    let local_addr = pjrt_bytes(raw)?
+    defer PjrtLib.free(local_addr)
+    for d in 0..slots.len() {
+        copy_shard_bytes(global_addr, local_addr + d * shard_bytes, b.layout, plan, slots[d], false)
+    }
+    for rank in 1..p.num_nodes {
+        let prefix = "hemax/gather/$tag/r$rank"
+        let (packet, chunks) = p.kv_get_blob(prefix, 300000)?
+        p.kv_del_blob(prefix, chunks)
+        let reader = std.bytes.Reader.new(packet)
+        let .Some(rcount) = reader.u64_le() else { fail PjrtError.InvalidFeed }
+        let rslots = Vec.with_capacity<u64>(rcount)
+        for _ in 0..rcount {
+            let .Some(s) = reader.u64_le() else { fail PjrtError.InvalidFeed }
+            rslots.push(s)
+        }
+        let body_start = reader.pos()
+        if packet.len() - body_start != rcount * shard_bytes { fail PjrtError.InvalidFeed }
+        let peer_addr = pjrt_bytes(packet.slice(body_start, packet.len()))?
+        defer PjrtLib.free(peer_addr)
+        for d in 0..rcount {
+            copy_shard_bytes(global_addr, peer_addr + d * shard_bytes, b.layout, plan, rslots[d], false)
+        }
+    }
+    let data = Vec.filled<f32>(n, 0.0)
+    let _ = PjrtLib.copy_out_f32(mut data, global_addr, n * 4)
+    data
+}
+
 pub fn Pjrt.put_i32(p: Pjrt, shape: [u64], data: [i32]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    p.put_i32_axis(shape, data, -1)?
+    p.put_i32_layout(shape, data, BufferLayout.replicated())?
 }
 
 pub fn Pjrt.put_i32_axis(p: Pjrt, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    group_upload_i32(p, p.devices, p.local_slots, p.global_devices.len(), shape, data, axis)?
+    let layout = BufferLayout.from_axis(shape.len(), axis, p.global_devices.len())?
+    p.put_i32_layout(shape, data, layout)?
 }
 
-priv fn group_upload_i32(p: Pjrt, devices: Vec<u64>, slots: Vec<u64>, global_partitions: u64, shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+pub fn Pjrt.put_i32_layout(p: Pjrt, shape: [u64], data: [i32], layout: BufferLayout) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    group_upload_i32(p, p.devices, p.local_slots, shape, data, layout)?
+}
+
+priv fn group_upload_i32(p: Pjrt, devices: Vec<u64>, slots: Vec<u64>, shape: [u64], data: [i32], layout: BufferLayout) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if pjrt_size(shape)? != data.len() { fail PjrtError.InvalidFeed }
     let addr = raw_zeros(data.len() * 4)?
     defer PjrtLib.free(addr)
     let _ = PjrtLib.copy_in_i32(addr, data, data.len() * 4)
-    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, slots, global_partitions, [n for n in shape], axis, addr, "i32", p.staging)?, axis, global_partitions)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, devices, slots, [n for n in shape], layout, addr, "i32", p.staging)?, layout)
 }
 
 pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -60,19 +121,89 @@ pub fn Pjrt.read_i32(p: Pjrt, id: u64, shape: Vec<u64>) -> Vec<i32> needs { Pjrt
     let n = pjrt_size(shape)?
     let addr = raw_zeros(n * 4)?
     defer PjrtLib.free(addr)
-    download_pjrt(p.api, p.client, b.shards, b.global_partitions, shape, b.axis, addr, "i32", p.staging)?
+    download_pjrt(p.api, p.client, b.shards, shape, b.layout, addr, "i32", p.staging)?
     let data = Vec.filled<i32>(n, 0)
     let _ = PjrtLib.copy_out_i32(mut data, addr, n * 4)
     data
 }
 
-/// Upload contiguous native-endian elements in the specified port type.
-pub fn Pjrt.put_bytes(p: Pjrt, shape: Vec<u64>, data: [u8], axis: i64, dtype: str) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+/// Upload only this host's local shards of a sharded FP32 tensor in `(rows, num_chunks, width)` order.
+pub fn Pjrt.put_local_f32_layout(p: Pjrt, global_shape: [u64], data: [f32], layout: BufferLayout, num_chunks: u64, slot_to_chunk: [u64]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let total = pjrt_size(global_shape)?
+    let expected = if layout.is_replicated() { total } else { total / layout.sharded_factor() * num_chunks }
+    if data.len() != expected { fail PjrtError.InvalidFeed }
+    let addr = raw_zeros(data.len() * 4)?
+    defer PjrtLib.free(addr)
+    let _ = PjrtLib.copy_in_f32(addr, data, data.len() * 4)
+    save_device_buffer(p, upload_local_pjrt(p.api, p.client, p.devices, [n for n in global_shape], layout, num_chunks, slot_to_chunk, addr, "f32", p.staging)?, layout)
+}
+
+/// Upload only this host's local shards of a sharded I32 tensor in `(rows, num_chunks, width)` order.
+pub fn Pjrt.put_local_i32_layout(p: Pjrt, global_shape: [u64], data: [i32], layout: BufferLayout, num_chunks: u64, slot_to_chunk: [u64]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let total = pjrt_size(global_shape)?
+    let expected = if layout.is_replicated() { total } else { total / layout.sharded_factor() * num_chunks }
+    if data.len() != expected { fail PjrtError.InvalidFeed }
+    let addr = raw_zeros(data.len() * 4)?
+    defer PjrtLib.free(addr)
+    let _ = PjrtLib.copy_in_i32(addr, data, data.len() * 4)
+    save_device_buffer(p, upload_local_pjrt(p.api, p.client, p.devices, [n for n in global_shape], layout, num_chunks, slot_to_chunk, addr, "i32", p.staging)?, layout)
+}
+
+pub fn Pjrt.put_local_f32_axis(p: Pjrt, global_shape: [u64], data: [f32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let layout = BufferLayout.from_axis(global_shape.len(), axis, p.global_devices.len())?
+    let map = [i for i in 0..p.devices.len()]
+    p.put_local_f32_layout(global_shape, data, layout, p.devices.len(), map)?
+}
+
+pub fn Pjrt.put_local_i32_axis(p: Pjrt, global_shape: [u64], data: [i32], axis: i64) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let layout = BufferLayout.from_axis(global_shape.len(), axis, p.global_devices.len())?
+    let map = [i for i in 0..p.devices.len()]
+    p.put_local_i32_layout(global_shape, data, layout, p.devices.len(), map)?
+}
+
+/// Read only this host's local shards of a (potentially multi-host sharded) FP32 buffer.
+pub fn Pjrt.read_local_f32(p: Pjrt, id: u64, global_shape: Vec<u64>) -> Vec<f32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    let total = pjrt_size(global_shape)?
+    let n = if b.layout.is_replicated() { total } else { total / b.layout.sharded_factor() * b.shards.len() }
+    let addr = raw_zeros(n * 4)?
+    defer PjrtLib.free(addr)
+    download_local_pjrt(p.api, p.client, b.shards, global_shape, b.layout, addr, "f32", p.staging)?
+    let data = Vec.filled<f32>(n, 0.0)
+    let _ = PjrtLib.copy_out_f32(mut data, addr, n * 4)
+    data
+}
+
+/// Read only this host's local shards of a (potentially multi-host sharded) I32 buffer.
+pub fn Pjrt.read_local_i32(p: Pjrt, id: u64, global_shape: Vec<u64>) -> Vec<i32> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let b = device_buffer(p, id)?
+    let total = pjrt_size(global_shape)?
+    let n = if b.layout.is_replicated() { total } else { total / b.layout.sharded_factor() * b.shards.len() }
+    let addr = raw_zeros(n * 4)?
+    defer PjrtLib.free(addr)
+    download_local_pjrt(p.api, p.client, b.shards, global_shape, b.layout, addr, "i32", p.staging)?
+    let data = Vec.filled<i32>(n, 0)
+    let _ = PjrtLib.copy_out_i32(mut data, addr, n * 4)
+    data
+}
+
+/// Return the stored layout of a live device buffer.
+pub fn Pjrt.buffer_layout(p: Pjrt, id: u64) -> BufferLayout fails { PjrtError } {
+    device_buffer(p, id)?.layout
+}
+
+/// Upload contiguous native-endian elements in the specified port type and mesh layout.
+pub fn Pjrt.put_bytes_layout(p: Pjrt, shape: Vec<u64>, data: [u8], layout: BufferLayout, dtype: str) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if pjrt_byte_count(shape, dtype)? != data.len() { fail PjrtError.InvalidFeed }
     let addr = pjrt_bytes(data)?
     defer PjrtLib.free(addr)
-    let total = p.global_devices.len()
-    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, p.local_slots, total, shape, axis, addr, dtype, p.staging)?, axis, total)
+    save_device_buffer(p, upload_pjrt(p.api, p.client, p.devices, p.local_slots, shape, layout, addr, dtype, p.staging)?, layout)
+}
+
+/// Upload contiguous native-endian elements in the specified port type.
+pub fn Pjrt.put_bytes(p: Pjrt, shape: Vec<u64>, data: [u8], axis: i64, dtype: str) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let layout = BufferLayout.from_axis(shape.len(), axis, p.global_devices.len())?
+    p.put_bytes_layout(shape, data, layout, dtype)?
 }
 
 pub fn Pjrt.read_bytes(p: Pjrt, id: u64, shape: Vec<u64>, dtype: str) -> Vec<u8> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -80,7 +211,7 @@ pub fn Pjrt.read_bytes(p: Pjrt, id: u64, shape: Vec<u64>, dtype: str) -> Vec<u8>
     let n = pjrt_byte_count(shape, dtype)?
     let addr = raw_zeros(n)?
     defer PjrtLib.free(addr)
-    download_pjrt(p.api, p.client, b.shards, b.global_partitions, shape, b.axis, addr, dtype, p.staging)?
+    download_pjrt(p.api, p.client, b.shards, shape, b.layout, addr, dtype, p.staging)?
     let data = Vec.filled<u8>(n, 0)
     let _ = PjrtLib.copy_to_bytes(mut data, addr, n)
     data
@@ -88,7 +219,7 @@ pub fn Pjrt.read_bytes(p: Pjrt, id: u64, shape: Vec<u64>, dtype: str) -> Vec<u8>
 
 pub fn Pjrt.matches_buffer(p: Pjrt, id: u64, dtype: str, shape: Vec<u64>) -> bool needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
     let .Ok(b) = try device_buffer(p, id) else { return false }
-    (try validate_pjrt(p.api, b.shards, b.global_partitions, shape, b.axis, dtype)) is .Ok(_)
+    (try validate_pjrt(p.api, b.shards, shape, b.layout, dtype)) is .Ok(_)
 }
 
 /// Return the count of live device buffer handles tracked by this session.

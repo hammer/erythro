@@ -134,6 +134,7 @@ priv fn pullback(mut grads: Vec<Option<Tensor>>, y: Tensor, g: Tensor) needs { T
         }
         .Reorder(x, ids, inverse) => accumulate(mut grads, x, g.reorder(inverse, ids))
         .Scatter(x, ids) => accumulate(mut grads, x, g.rows(ids))
+        .AllReduceSum(x) => accumulate(mut grads, x, bind(.AllReduceSum(g), x.shape(), x.dtype()))
     }
 }
 

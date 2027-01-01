@@ -27,21 +27,29 @@ pub fn expert_mesh(p: Program, owners: u64) -> Mesh {
 // locally so the communication volume is independent of k. Keep token sums
 // and their transposes in FP32 through the cross-device reduction.
 priv fn owner_swiglu(x: Tensor, sorted: Tensor, scales: Tensor, order: Tensor,
-                     gate: Tensor, up: Tensor, down: Tensor, owners: u64, linked: bool) -> Tensor needs { Trace } {
+                     gate: Tensor, up: Tensor, down: Tensor, owners: u64, linked: bool, dp_axis: str) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = scales.shape()[1]
     let groups = gate.shape()[0]
     assert owners > 1 && groups % owners == 0 && groups <= 16777216
+    let use_dp = !dp_axis.is_empty()
     let labels = sorted.expand([owners, n * k], [1])
+    if use_dp { labels = labels.constrain(["expert", dp_axis.clone()]) }
     let ids = labels.sub(iota(labels.shape(), 0).scale((groups / owners).to_f32()))
-    let dispatched = if n % owners == 0 {
+    let dispatched = if use_dp {
+        x.cast(.F32).expand([owners, n, width], [1, 2]).constrain(["expert", dp_axis.clone(), ""])
+    } else if n % owners == 0 {
         gather_expert_rows(x.cast(.F32), owners)
     } else {
         x.cast(.F32).expand([owners, n, width], [1, 2]).constrain(["expert", "", ""])
     }
     let slots = order.expand(labels.shape(), [1])
     let inverse = order.argsort().expand(labels.shape(), [1])
+    if use_dp {
+        slots = slots.constrain(["expert", dp_axis.clone()])
+        inverse = inverse.constrain(["expert", dp_axis.clone()])
+    }
     let expanded = dispatched.expand([owners, n, k, width], [0, 1, 3])
     let all = expanded.reshape([owners, n * k, width]).reorder(slots, inverse).cast(x.dtype())
     let partial = if linked {
@@ -54,7 +62,7 @@ priv fn owner_swiglu(x: Tensor, sorted: Tensor, scales: Tensor, order: Tensor,
     let unpacked = partial.reorder(inverse, slots)
     let outputs = unpacked.reshape([owners, n, k, width]).cast(.F32)
     let mixed = outputs.mul(scales.expand(outputs.shape(), [1, 2])).sum(2)
-    let result = if n % owners == 0 { scatter_expert_rows(mixed) } else { mixed.sum(0) }
+    let result = if !use_dp && n % owners == 0 { scatter_expert_rows(mixed) } else { mixed.sum(0) }
     result.cast(x.dtype())
 }
 

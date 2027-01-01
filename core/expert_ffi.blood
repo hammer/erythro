@@ -78,11 +78,21 @@ priv fn mesh_expert(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Result<
     }
     let reverse = k.symbol.ends_with("_vjp")
     let extra = if reverse { 1u64 } else { 0u64 }
-    if mesh.len() != 1 || mesh[0].name != "expert" || mesh[0].size < 2 ||
-       k.inputs.len() != 3 + extra || k.outputs.len() != 1 + extra {
-        return .Err("expected a sorted expert projection on one expert axis")
+    let ep_size = 0u64
+    let dp_axis: Option<Axis> = .None
+    for axis in mesh {
+        if axis.name == "expert" {
+            ep_size = axis.size
+        } else if dp_axis is .None {
+            dp_axis = .Some(axis.clone())
+        } else {
+            return .Err("expected at most one data axis and one expert axis")
+        }
     }
-    let p = mesh[0].size
+    if ep_size < 2 || k.inputs.len() != 3 + extra || k.outputs.len() != 1 + extra {
+        return .Err("expected a sorted expert projection on an expert axis")
+    }
+    let p = ep_size
     let a = k.inputs[0].split("x")
     let b = k.inputs[1].split("x")
     if a.len() != 4 || b.len() != 4 || b[0].len() <= 7 {
@@ -103,15 +113,23 @@ priv fn mesh_expert(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Result<
        (!reverse && k.outputs[0] != y) {
         return .Err("incompatible expert bank and activation shapes")
     }
-    let rows = layout_text(["expert", "", ""])
-    let labels = layout_text(["expert", ""])
-    let lx = "tensor<1x${n}x${d}x$dt>"
+    let dp_size = if dp_axis is .Some(da) && da.size > 1 { da.size } else { 1u64 }
+    let dp_name = if dp_axis is .Some(da) && da.size > 1 { da.name.clone() } else { "" }
+    if n % dp_size != 0 {
+        return .Err("expert token count must be divisible by data axis size")
+    }
+    let ln = n / dp_size
+    let rows = layout_text(["expert", dp_name.clone(), ""])
+    let bank = layout_text(["expert", "", ""])
+    let labels = layout_text(["expert", dp_name.clone()])
+    let manual = if dp_size > 1 { "{\"expert\", ${std.json.encode(dp_name)}}" } else { "{\"expert\"}" }
+    let lx = "tensor<1x${ln}x${d}x$dt>"
     let lw = "tensor<${e / p}x${h}x${d}x$dt>"
-    let li = "tensor<1x${n}xi32>"
-    let ly = "tensor<1x${n}x${h}x$dt>"
-    let matrix = "tensor<${n}x${d}x$dt>"
-    let vector = "tensor<${n}xi32>"
-    let projected = "tensor<${n}x${h}x$dt>"
+    let li = "tensor<1x${ln}xi32>"
+    let ly = "tensor<1x${ln}x${h}x$dt>"
+    let matrix = "tensor<${ln}x${d}x$dt>"
+    let vector = "tensor<${ln}xi32>"
+    let projected = "tensor<${ln}x${h}x$dt>"
     let m = ffi_layout([1, 0])
     let t = ffi_layout([2, 1, 0])
     let opts = "api_version = 4 : i32, backend_config = {}"
@@ -119,7 +137,28 @@ priv fn mesh_expert(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Result<
     let parameters = "%a: $x, %w: $w, %i: $ids"
     let local = "%xx: $lx, %ww: $lw, %ii: $li"
     let arguments = "%a, %w, %i"
-    let placements = "$rows, $rows, $labels"
+    let placements = "$rows, $bank, $labels"
+    let outputs = std.text.join(k.outputs, ", ")
+    if reverse && dp_size > 1 {
+        let piece = "tensor<1x${e / p}x${h}x${d}x$dt>"
+        let stacked = "tensor<${dp_size}x${e}x${h}x${d}x$dt>"
+        let stack_sh = layout_text([dp_name, "expert", "", ""])
+        let elem = "tensor<$dt>"
+        let body = "  func.func private @${k.symbol}($parameters, %g: $y) -> ($outputs) {\n"
+        body.push("    %z:2 = sdy.manual_computation($arguments, %g) in_shardings=[$placements, $rows] out_shardings=[$rows, $stack_sh] ")
+        body.push("manual_axes=$manual ($local, %gg: $ly) {\n")
+        body.push("      %input = stablehlo.reshape %xx : ($lx) -> $matrix\n")
+        body.push("      %ids = stablehlo.reshape %ii : ($li) -> $vector\n")
+        body.push("      %cot = stablehlo.reshape %gg : ($ly) -> $projected\n")
+        body.push("      %r:2 = stablehlo.custom_call @$target(%input, %ww, %ids, %cot) {$opts, $attrs, $m], result_layouts = [$m, $t]} : ($matrix, $lw, $vector, $projected) -> ($matrix, $lw)\n")
+        body.push("      %dx = stablehlo.reshape %r#0 : ($matrix) -> $lx\n")
+        body.push("      %piece = stablehlo.reshape %r#1 : ($lw) -> $piece\n")
+        body.push("      sdy.return %dx, %piece : $lx, $piece\n    } : (${std.text.join(k.inputs, ", ")}) -> ($x, $stacked)\n")
+        body.push("    %zero = stablehlo.constant dense<0.0> : $elem\n")
+        body.push("    %sum = stablehlo.reduce(%z#1 init: %zero) applies stablehlo.add across dimensions = [0] : ($stacked, $elem) -> $w\n")
+        body.push("    return %z#0, %sum : $outputs\n  }")
+        return .Ok(move body)
+    }
     let outs = rows.clone()
     let lhs = "%z"
     if reverse {
@@ -127,13 +166,12 @@ priv fn mesh_expert(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Result<
         arguments.push(", %g")
         local.push(", %gg: $ly")
         placements.push(", $rows")
-        outs.push(", $rows")
+        outs.push(", $bank")
         lhs = "%z:2"
     }
-    let outputs = std.text.join(k.outputs, ", ")
     let body = "  func.func private @${k.symbol}($parameters) -> ($outputs) {\n"
     body.push("    $lhs = sdy.manual_computation($arguments) in_shardings=[$placements] out_shardings=[$outs] ")
-    body.push("manual_axes={\"expert\"} ($local) {\n")
+    body.push("manual_axes=$manual ($local) {\n")
     body.push("      %input = stablehlo.reshape %xx : ($lx) -> $matrix\n")
     body.push("      %ids = stablehlo.reshape %ii : ($li) -> $vector\n")
     if reverse {

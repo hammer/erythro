@@ -7,8 +7,7 @@ pub enum PjrtError { Loader, Runtime, InvalidFeed, InvalidTrial }
 // reachable from the linear session, even when a caller exits on an error.
 priv struct DeviceBuffer {
     owner: u64
-    axis: i64
-    global_partitions: u64
+    layout: BufferLayout
     shards: Vec<u64>
 }
 
@@ -43,10 +42,11 @@ pub struct PjrtProgram {
     priv owner: u64
     priv executable: u64
     priv devices: Vec<u64>
+    priv mesh: Vec<Axis>
     priv partitions: u64
     priv global_partitions: u64
-    priv input_axes: Vec<i64>
-    priv output_axes: Vec<i64>
+    priv input_layouts: Vec<BufferLayout>
+    priv output_layouts: Vec<BufferLayout>
     inputs: Vec<Port>
     outputs: Vec<Port>
 }
@@ -235,9 +235,34 @@ pub fn Pjrt.num_nodes(p: Pjrt) -> u64 { p.num_nodes }
 pub fn Pjrt.is_primary(p: Pjrt) -> bool { p.node_id == 0 }
 pub fn Pjrt.local_devices(p: Pjrt) -> u64 { p.devices.len() }
 pub fn Pjrt.global_devices_count(p: Pjrt) -> u64 { p.global_devices.len() }
+pub fn Pjrt.local_slots(p: Pjrt) -> Vec<u64> { p.local_slots.clone() }
 
 pub fn Pjrt.barrier(p: Pjrt, phase: str, timeout_ms: i32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     kv_barrier(p.kv_client, phase, p.node_id, p.num_nodes, timeout_ms)?
+}
+
+pub fn Pjrt.kv_put(p: Pjrt, key: str, data: [u8]) needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    kv_put_bytes(p.kv_client, key, data)?
+}
+
+pub fn Pjrt.kv_get(p: Pjrt, key: str, timeout_ms: i32) -> Vec<u8> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_get_bytes(p.kv_client, key, timeout_ms)?
+}
+
+pub fn Pjrt.kv_del(p: Pjrt, key: str) needs { PjrtLib } {
+    kv_del_key(p.kv_client, key)
+}
+
+pub fn Pjrt.kv_put_blob(p: Pjrt, prefix: str, data: [u8]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    kv_put_blob(p.kv_client, prefix, data)?
+}
+
+pub fn Pjrt.kv_get_blob(p: Pjrt, prefix: str, timeout_ms: i32) -> (Vec<u8>, u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_get_blob(p.kv_client, prefix, timeout_ms)?
+}
+
+pub fn Pjrt.kv_del_blob(p: Pjrt, prefix: str, chunks: u64) needs { PjrtLib } {
+    kv_del_blob(p.kv_client, prefix, chunks)
 }
 
 pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {

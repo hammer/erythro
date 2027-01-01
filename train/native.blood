@@ -1,8 +1,21 @@
 namespace hemax_train
 
+priv fn batch_layout(c: hemax.Training, micro: u64, rank: u64) -> hemax.BufferLayout fails { hemax.PjrtError } {
+    let sh_dim = if micro > 1 { 1u64 } else { 0u64 }
+    let axes = Vec.filled<str>(rank, "")
+    if !c.axes.is_empty() { axes[sh_dim] = c.batch_axis.clone() }
+    hemax.BufferLayout.from_port(hemax.Port { name: "", dtype: "i32", shape: Vec.filled<u64>(rank, 1), axes }, c.axes)?
+}
+
 pub fn add_training_batch(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
-    let axis = if c.axes.is_empty() { -1i64 } else if c.microbatches > 1 { 1i64 } else { 0i64 }
-    upload_batch(p, mut feed, c, batch, c.microbatches, axis)?
+    let rank = if c.microbatches > 1 { 3u64 } else { 2u64 }
+    let layout = batch_layout(c, c.microbatches, rank)?
+    upload_batch_layout(p, mut feed, c, batch, c.microbatches, layout)?
+}
+
+/// Upload only this host's sharded rows for a multi-host training step.
+pub fn add_local_training_batch(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch, local_rows: u64, layout: hemax.BufferLayout, num_chunks: u64, slot_to_chunk: [u64]) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    upload_local_batch(p, mut feed, c, batch, c.microbatches, layout, local_rows, num_chunks, slot_to_chunk)?
 }
 
 /// Future native batches reuse the constant loss weights and segmentation
@@ -17,26 +30,59 @@ pub fn prefetch_native_batch(p: hemax.Pjrt, mut staged: Map<str, u64>, current: 
     add_training_batch(p, mut staged, c, batch)?
 }
 
-priv fn upload_batch(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch, micro: u64, axis: i64) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+pub fn prefetch_local_native_batch(p: hemax.Pjrt, mut staged: Map<str, u64>, current: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch, local_rows: u64, layout: hemax.BufferLayout, num_chunks: u64, slot_to_chunk: [u64]) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    if batch.weights is .None {
+        staged.insert("weights", hemax.get_buffer(current, "weights")?)
+    }
+    if !c.cudnn_attention && batch.segments is .None {
+        staged.insert("segments", hemax.get_buffer(current, "segments")?)
+    }
+    add_local_training_batch(p, mut staged, c, batch, local_rows, layout, num_chunks, slot_to_chunk)?
+}
+
+priv fn upload_local_batch(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch, micro: u64, layout: hemax.BufferLayout, local_rows: u64, num_chunks: u64, slot_to_chunk: [u64]) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let model = c.model
     let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
     let token_shape = shape.clone()
     token_shape[token_shape.len() - 1] = model.input_length()
-    feed.insert("tokens", p.put_i32_axis(token_shape, batch.tokens, axis)?)
+    feed.insert("tokens", p.put_local_i32_layout(token_shape, batch.tokens, layout, num_chunks, slot_to_chunk)?)
+    if !c.cudnn_attention {
+        if batch.segments is .Some(segs) {
+            if segs.len() != local_rows * model.length { fail hemax.PjrtError.InvalidFeed }
+            feed.insert("segments", p.put_local_i32_layout(shape, segs, layout, num_chunks, slot_to_chunk)?)
+        } else if feed.lookup("segments") is .None {
+            let segments: Vec<i32> = Vec.filled(local_rows * model.length, 0)
+            feed.insert("segments", p.put_local_i32_layout(shape, segments, layout, num_chunks, slot_to_chunk)?)
+        }
+    }
+    if batch.weights is .Some(wts) {
+        if wts.len() != local_rows * model.length { fail hemax.PjrtError.InvalidFeed }
+        feed.insert("weights", p.put_local_f32_layout(shape, wts, layout, num_chunks, slot_to_chunk)?)
+    } else if feed.lookup("weights") is .None {
+        feed.insert("weights", p.put_local_f32_layout(shape, hemax.native_weights_rows(model, local_rows), layout, num_chunks, slot_to_chunk)?)
+    }
+}
+
+priv fn upload_batch_layout(p: hemax.Pjrt, mut feed: Map<str, u64>, c: hemax.Training, batch: corpus.TokenBatch, micro: u64, layout: hemax.BufferLayout) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let model = c.model
+    let shape: Vec<u64> = if micro > 1 { [micro, model.batch / micro, model.length] } else { [model.batch, model.length] }
+    let token_shape = shape.clone()
+    token_shape[token_shape.len() - 1] = model.input_length()
+    feed.insert("tokens", p.put_i32_layout(token_shape, batch.tokens, layout)?)
     if !c.cudnn_attention {
         if batch.segments is .Some(segs) {
             if segs.len() != model.batch * model.length { fail hemax.PjrtError.InvalidFeed }
-            feed.insert("segments", p.put_i32_axis(shape, segs, axis)?)
+            feed.insert("segments", p.put_i32_layout(shape, segs, layout)?)
         } else if feed.lookup("segments") is .None {
             let segments: Vec<i32> = Vec.filled(model.batch * model.length, 0)
-            feed.insert("segments", p.put_i32_axis(shape, segments, axis)?)
+            feed.insert("segments", p.put_i32_layout(shape, segments, layout)?)
         }
     }
     if batch.weights is .Some(wts) {
         if wts.len() != model.batch * model.length { fail hemax.PjrtError.InvalidFeed }
-        feed.insert("weights", p.put_f32_axis(shape, wts, axis)?)
+        feed.insert("weights", p.put_f32_layout(shape, wts, layout)?)
     } else if feed.lookup("weights") is .None {
-        feed.insert("weights", p.put_f32_axis(shape, hemax.native_weights(model), axis)?)
+        feed.insert("weights", p.put_f32_layout(shape, hemax.native_weights(model), layout)?)
     }
 }
 
@@ -57,19 +103,53 @@ priv fn evaluate_chunk(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.Pjr
         if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
     }
     if c.scan_layers {
+        let score_ports: Map<str, hemax.Port> = Map.new()
+        for sp in score.inputs { score_ports.insert(sp.name.clone(), sp.clone()) }
+        let idx = 0u64
         for port in train.inputs {
             if !port.name.starts_with("model.layers.") { continue }
-            let data = p.read_f32(hemax.get_buffer(state, port.name)?, port.shape)?
+            let buf_id = hemax.get_buffer(state, port.name)?
+            let data = if p.num_nodes() > 1 && !p.buffer_layout(buf_id)?.is_replicated() {
+                let gathered = p.read_global_f32(buf_id, port.shape, "eval-$idx")?
+                let key = "hemax/eval/bcast-$idx"
+                if p.is_primary() {
+                    let raw = Vec.with_capacity<u8>(gathered.len() * 4)
+                    for v in gathered { raw.push_u32_le(v.to_bits()) }
+                    let chunks = p.kv_put_blob(key, raw)?
+                    for r in 1..p.num_nodes() {
+                        let ak = "hemax/eval/ack-$idx-$r"
+                        let _ = p.kv_get(ak, 300000)?
+                        p.kv_del(ak)
+                    }
+                    p.kv_del_blob(key, chunks)
+                    move gathered
+                } else {
+                    let (raw, _) = p.kv_get_blob(key, 300000)?
+                    p.kv_put("hemax/eval/ack-$idx-${p.node_id()}", std.bytes.of_str("1"))?
+                    let n = raw.len() / 4
+                    let out = Vec.with_capacity<f32>(n)
+                    for k in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, k * 4))) }
+                    move out
+                }
+            } else {
+                p.read_f32(buf_id, port.shape)?
+            }
+            idx += 1
             let shape = port.shape.slice(1, port.shape.len())
             let size = hemax.volume(shape)
             for i in 0..c.model.layers {
+                let key = hemax.native_layer_key(port.name, i)
                 let values = data.slice(i * size, (i + 1) * size)
-                feed.insert(hemax.native_layer_key(port.name, i), p.put_f32(shape, values)?)
+                if score_ports.lookup(key) is .Some(sp) && !score.mesh_axes().is_empty() {
+                    feed.insert(key, p.stage_f32(score, sp, values)?)
+                } else {
+                    feed.insert(key, p.put_f32(shape, values)?)
+                }
             }
         }
     }
-    // The scorer executes one validation chunk on replica zero.
-    upload_batch(p, mut feed, c, held, 1, -1)?
+    let score_layout = score.port_layout("tokens")?
+    upload_batch_layout(p, mut feed, c, held, 1, score_layout)?
     let results = p.execute(score, feed)?
     if !sites.is_empty() { hemax.check_numerics(p, results, sites, "validation")? }
     let loss = checked_loss(p, results)?
@@ -132,7 +212,7 @@ pub fn native_state(p: hemax.Pjrt, train: hemax.PjrtProgram, c: hemax.Training, 
         if port.name is "tokens" | "segments" | "weights" { continue }
         let layers = if c.model.deepseek is .Some(_) { c.model.layers } else { 0 }
         let values = hemax.native_parameter(port, seed, c.scan_layers, layers)
-        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+        state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
     }
     state
 }
@@ -163,19 +243,30 @@ pub fn initialize_weights(w: hemax.SafeWeights, p: hemax.Pjrt, train: hemax.Pjrt
     for port in train.inputs {
         if port.name is "tokens" | "segments" | "weights" { continue }
         let values = if hemax.is_parameter(port.name) { w.parameter(port)? } else { Vec.filled<f32>(hemax.volume(port.shape), 0.0) }
-        state.insert(port.name.clone(), p.put_f32(port.shape, values)?)
+        state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
     }
     state
 }
 
 priv fn write_parameters(path: str, p: hemax.Pjrt, inputs: Vec<hemax.Port>, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, hemax.PjrtLib } fails { std.sys.IoError, hemax.PjrtError } {
+    if !p.is_primary() {
+        let idx = 0u64
+        for port in inputs {
+            if !hemax.is_parameter(port.name) { continue }
+            let _ = p.read_global_f32(hemax.get_buffer(state, port.name)?, port.shape, "export-$idx")?
+            idx += 1
+        }
+        return
+    }
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close(move fd)?
     std.sys.Fs.write_all(fd, hemax.weight_header(inputs))?
     let bytes = Vec.with_capacity<u8>(4194304)
+    let idx = 0u64
     for port in inputs {
         if !hemax.is_parameter(port.name) { continue }
-        let values = p.read_f32(hemax.get_buffer(state, port.name)?, port.shape)?
+        let values = p.read_global_f32(hemax.get_buffer(state, port.name)?, port.shape, "export-$idx")?
+        idx += 1
         for x in values {
             if !std.f32.is_finite(x) { fail hemax.PjrtError.InvalidTrial }
             bytes.push_u32_le(x.to_bits())
@@ -197,6 +288,10 @@ pub fn export_weights(dir: str, p: hemax.Pjrt, inputs: Vec<hemax.Port>, c: hemax
 
 /// Export HF weights and optionally copy `tokenizer.json` + populate BOS/EOS IDs in `config.json`.
 pub fn export_weights_with_tokenizer(dir: str, tokenizer_path: str, p: hemax.Pjrt, inputs: Vec<hemax.Port>, c: hemax.Training, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, hemax.PjrtLib } fails { std.sys.IoError, hemax.PjrtError, hemax.DataError, std.json.Bad, tokenizer.LoadError } {
+    if !p.is_primary() {
+        write_parameters("", p, inputs, state)?
+        return
+    }
     let bos_opt: Option<u64> = .None
     let eos_opt: Option<u64> = .None
     let tok_file = ""

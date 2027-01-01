@@ -118,6 +118,12 @@ pub fn packed_weights(weights: Tensor, segments: Tensor) -> Tensor needs { Trace
 
 /// Subtract the largest logit before taking the difference with the target.
 pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor, z_loss: f32) -> Tensor needs { Trace } {
+    cross_entropy_dp(logits, labels, weights, z_loss, false)
+}
+
+/// Cross-entropy that optionally all-reduces the active token weight denominator
+/// across manual data-parallel ranks so partial losses and gradients sum exactly.
+pub fn cross_entropy_dp(logits: Tensor, labels: Tensor, weights: Tensor, z_loss: f32, dp_reduce: bool) -> Tensor needs { Trace } {
     let k = logits.last()
     // Differentiate the centering term so the rounded gradient sums to zero
     // for the two-class high-margin probe, even when p(target) rounds to one.
@@ -129,7 +135,7 @@ pub fn cross_entropy(logits: Tensor, labels: Tensor, weights: Tensor, z_loss: f3
         let z = partition.add(maximum)
         loss = loss.add(z.mul(z).scale(z_loss))
     }
-    let total = weights.total()
+    let total = if dp_reduce { weights.total().all_reduce_sum() } else { weights.total() }
     let safe = total.equal(scalar(0.0)).choose(scalar(1.0), total)
     loss.mul(weights).total().div(safe)
 }

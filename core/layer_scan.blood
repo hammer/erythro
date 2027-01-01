@@ -82,20 +82,51 @@ priv fn write_layer(mut s: str, p: Program, types: Vec<str>, row: Tensor, bank: 
 }
 
 priv fn straight(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64) {
+    straight_at(mut s, p, types, start, end, 0)
+}
+
+priv fn straight_at(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64, ch_offset: u64) {
     for i in start..end {
         if p.equations[i].op is .Input(_) | .LoopValue { continue }
-        s.push("    ${instruction(p, i, types)}\n")
+        s.push("    ${instruction_at(p, i, types, ch_offset)}\n")
+    }
+}
+
+priv fn emit_overlapped_sum(mut s: str, id: u64, types: Vec<str>, sum_slots: Map<u64, u64>, groups: str, red_ch_base: u64, mut emitted: Set<u64>) {
+    if sum_slots.lookup(id) is .Some(j) && emitted.insert(id) {
+        let ty = types[id]
+        s.push("      %mb_tot$id = stablehlo.add %loop#${j + 1}, %v$id : $ty\n")
+        emit_all_reduce_sum(mut s, AllReduceEmit {
+            dest: "%mb_red$id", src: "%mb_tot$id", ty: ty.clone(), elem: "f32",
+            channel: red_ch_base + j + 1, groups: groups.clone(), tag: "_mb$id",
+        })
+    }
+}
+
+priv fn straight_overlapped(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64, ch_offset: u64, sum_slots: Map<u64, u64>, groups: str, red_ch_base: u64, mut emitted: Set<u64>) {
+    for i in start..end {
+        if p.equations[i].op is .Input(_) | .LoopValue { continue }
+        s.push("      ${instruction_at(p, i, types, ch_offset)}\n")
+        emit_overlapped_sum(mut s, i, types, sum_slots, groups, red_ch_base, mut emitted)
     }
 }
 
 pub fn LayerLoop.layer(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) {
+    l.layer_at(mut s, p, types, 0)
+}
+
+priv fn LayerLoop.layer_at(l: LayerLoop, mut s: str, p: Program, types: Vec<str>, ch_offset: u64) {
     for i in 0..l.rows.len() {
         read_layer(mut s, p, types, l.rows[i], "%v${l.weights[i].id}", l.f.depth)
     }
-    straight(mut s, p, types, l.f.carry.id + 1, l.f.output.id)
+    straight_at(mut s, p, types, l.f.carry.id + 1, l.f.output.id, ch_offset)
 }
 
 pub fn LayerLoop.forward(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) {
+    l.forward_at(mut s, p, types, 0)
+}
+
+priv fn LayerLoop.forward_at(l: LayerLoop, mut s: str, p: Program, types: Vec<str>, ch_offset: u64) {
     let f = l.f
     let act = types[f.initial.id]
     let stack = stack_type(p, f.initial, f.depth)
@@ -106,13 +137,17 @@ pub fn LayerLoop.forward(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) 
     s.push("    %down:3 = stablehlo.while(%layer = %layer_zero, %v${f.carry.id} = %v${f.initial.id}, %acts = %empty) : tensor<i32>, $act, $stack\n")
     s.push("    cond {\n      %more_layers = stablehlo.compare LT, %layer, %depth, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n      stablehlo.return %more_layers : tensor<i1>\n    } do {\n")
     write_layer(mut s, p, types, f.carry, "%acts", f.depth, "%saved")
-    l.layer(mut s, p, types)
+    l.layer_at(mut s, p, types, ch_offset)
     s.push("      %next_layer = stablehlo.add %layer, %layer_one : tensor<i32>\n")
     s.push("      stablehlo.return %next_layer, %v${f.result.id}, %saved : tensor<i32>, $act, $stack\n    }\n")
     s.push("    %v${f.output.id} = stablehlo.reshape %down#1 : ($act) -> $act\n")
 }
 
 pub fn LayerLoop.reverse(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) {
+    l.reverse_at(mut s, p, types, 0)
+}
+
+priv fn LayerLoop.reverse_at(l: LayerLoop, mut s: str, p: Program, types: Vec<str>, ch_offset: u64) {
     let f = l.f
     let init: Vec<str> = ["%remaining = %depth", "%v${l.cotangent.id} = %v${l.seed.id}"]
     let signature: Vec<str> = ["tensor<i32>", types[f.carry.id].clone()]
@@ -129,8 +164,8 @@ pub fn LayerLoop.reverse(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) 
     s.push("    cond {\n      %more_layers = stablehlo.compare GT, %remaining, %layer_zero, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n      stablehlo.return %more_layers : tensor<i1>\n    } do {\n")
     s.push("      %layer = stablehlo.subtract %remaining, %layer_one : tensor<i32>\n")
     read_layer(mut s, p, types, f.carry, "%down#2", f.depth)
-    l.layer(mut s, p, types)
-    straight(mut s, p, types, l.cotangent.id + 1, l.outputs[0].id)
+    l.layer_at(mut s, p, types, ch_offset)
+    straight_at(mut s, p, types, l.cotangent.id + 1, l.outputs[0].id, ch_offset)
     for i in 1..l.outputs.len() {
         write_layer(mut s, p, types, l.local[i], "%grad$i", f.depth, "%updated$i")
     }
@@ -142,17 +177,41 @@ pub fn LayerLoop.reverse(l: LayerLoop, mut s: str, p: Program, types: Vec<str>) 
 }
 
 priv fn emit_range(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64) {
+    emit_range_at(mut s, p, types, start, end, 0)
+}
+
+priv fn emit_range_at(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64, ch_offset: u64) {
     if p.layers is .Some(l) {
         if start <= l.f.carry.id && l.f.carry.id < end {
             let last = l.outputs[l.outputs.len() - 1].id
             assert last < end
-            straight(mut s, p, types, start, l.f.carry.id)
-            l.forward(mut s, p, types)
-            straight(mut s, p, types, l.f.output.id + 1, l.cotangent.id)
-            l.reverse(mut s, p, types)
-            straight(mut s, p, types, last + 1, end)
+            straight_at(mut s, p, types, start, l.f.carry.id, ch_offset)
+            l.forward_at(mut s, p, types, ch_offset)
+            straight_at(mut s, p, types, l.f.output.id + 1, l.cotangent.id, ch_offset)
+            l.reverse_at(mut s, p, types, ch_offset)
+            straight_at(mut s, p, types, last + 1, end, ch_offset)
             return
         }
     }
-    straight(mut s, p, types, start, end)
+    straight_at(mut s, p, types, start, end, ch_offset)
+}
+
+priv fn emit_range_overlapped(mut s: str, p: Program, types: Vec<str>, start: u64, end: u64, ch_offset: u64, sum_slots: Map<u64, u64>, groups: str, red_ch_base: u64) {
+    let emitted: Set<u64> = Set.new()
+    if p.layers is .Some(l) {
+        if start <= l.f.carry.id && l.f.carry.id < end {
+            let last = l.outputs[l.outputs.len() - 1].id
+            assert last < end
+            straight_overlapped(mut s, p, types, start, l.f.carry.id, ch_offset, sum_slots, groups, red_ch_base, mut emitted)
+            l.forward_at(mut s, p, types, ch_offset)
+            straight_overlapped(mut s, p, types, l.f.output.id + 1, l.cotangent.id, ch_offset, sum_slots, groups, red_ch_base, mut emitted)
+            l.reverse_at(mut s, p, types, ch_offset)
+            for out in l.outputs {
+                emit_overlapped_sum(mut s, out.id, types, sum_slots, groups, red_ch_base, mut emitted)
+            }
+            straight_overlapped(mut s, p, types, last + 1, end, ch_offset, sum_slots, groups, red_ch_base, mut emitted)
+            return
+        }
+    }
+    straight_overlapped(mut s, p, types, start, end, ch_offset, sum_slots, groups, red_ch_base, mut emitted)
 }

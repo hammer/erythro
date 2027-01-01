@@ -73,11 +73,40 @@ pub fn native_tokens(model: Llama, index: u64, data_seed: u64) -> Vec<i32> {
     tokens
 }
 
+/// Generate synthetic tokens only for the requested batch-row offsets (preserving exact RNG parity).
+pub fn native_tokens_rows(model: Llama, index: u64, data_seed: u64, rows: [u64]) -> Vec<i32> {
+    let vocab = model.vocab
+    assert model.length >= 2 && model.batch > 0 && vocab >= 2 && vocab <= 2147483648
+    let split = std.num.min(model.batch, std.num.max(1, vocab / 4))
+    let starts = Vec.with_capacity<u64>(vocab)
+    for i in 0..vocab { starts.push(i) }
+    let order = std.rand.seeded(data_seed)
+    order.shuffle(mut starts)
+    let rng = std.rand.seeded(std.rand.splitmix_word(data_seed, index))
+    let row_starts = Vec.with_capacity<u64>(model.batch)
+    for i in 0..model.batch {
+        let row = if index == 0 { i % split } else { rng.range_u64(split, vocab) }
+        row_starts.push(starts[row])
+    }
+    let tokens = Vec.with_capacity<i32>(rows.len() * model.input_length())
+    for offset in rows {
+        assert offset < model.batch
+        let start = row_starts[offset]
+        for j in 0..model.input_length() { tokens.push(((start + j) % vocab).to_i32()) }
+    }
+    tokens
+}
+
+/// Independent rows mask the last target. Look-ahead rows carry an extra label.
+pub fn native_weights_rows(model: Llama, row_count: u64) -> Vec<f32> {
+    assert model.length >= 2 && row_count > 0
+    let weights = Vec.filled<f32>(row_count * model.length, 1.0)
+    if model.has_lookahead() { return weights }
+    for i in 1..=row_count { weights[i * model.length - 1] = 0.0 }
+    weights
+}
+
 /// Independent rows mask the last target. Look-ahead rows carry an extra label.
 pub fn native_weights(model: Llama) -> Vec<f32> {
-    assert model.length >= 2 && model.batch > 0
-    let weights = Vec.filled<f32>(model.batch * model.length, 1.0)
-    if model.has_lookahead() { return weights }
-    for i in 1..=model.batch { weights[i * model.length - 1] = 0.0 }
-    weights
+    native_weights_rows(model, model.batch)
 }

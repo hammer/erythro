@@ -145,12 +145,17 @@ priv fn pjrt_bytes(data: [u8]) -> u64 needs { PjrtLib } fails { PjrtError } {
 }
 
 priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, global_devices: Vec<u64>, node_id: u64, num_nodes: u64, platform: str, plugin: str, a: Artifact, custom: bool, autotune: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    if devices.is_empty() || global_devices.is_empty() || a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size != global_devices.len()) {
+    let mesh_size = mesh_device_count(a.mesh)
+    if devices.is_empty() || global_devices.is_empty() || (!a.mesh.is_empty() && mesh_size != global_devices.len()) {
         std.sys.Stdio.eprintln("PJRT program mesh does not match client")
         fail PjrtError.InvalidFeed
     }
     if a.mlir.contains(r#"__cudnn$fmha"#) && !(platform is "cuda" | "gpu") {
         std.sys.Stdio.eprintln("cuDNN FMHA requires the CUDA PJRT plugin")
+        fail PjrtError.InvalidFeed
+    }
+    if a.mlir.contains("\"chlo.ragged_dot\"") && !(platform is "cuda" | "gpu" | "tpu") {
+        std.sys.Stdio.eprintln("ragged_experts requires a CUDA or TPU PJRT plugin")
         fail PjrtError.InvalidFeed
     }
     // The unsharded scorer runs on the first local device of a data-parallel client.

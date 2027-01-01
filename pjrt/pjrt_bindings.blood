@@ -587,6 +587,7 @@ extern service PjrtLib {
     fn kv_client_put(handle: u64, key: [u8], val: [u8]) -> i32 = "hemax_kv_client_put"
     fn kv_client_get(handle: u64, key: [u8], timeout_ms: i32, mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_get"
     fn kv_client_try_get(handle: u64, key: [u8], mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_try_get"
+    fn kv_client_del(handle: u64, key: [u8]) -> i32 = "hemax_kv_client_del"
     fn kv_get_callback_ptr() -> u64 = "hemax_kv_get_callback_ptr"
     fn kv_try_get_callback_ptr() -> u64 = "hemax_kv_try_get_callback_ptr"
     fn kv_put_callback_ptr() -> u64 = "hemax_kv_put_callback_ptr"

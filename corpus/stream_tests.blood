@@ -108,3 +108,44 @@ test "stream rejects overlapping train and validation sequences" {
         assert rejected is .None
     }
 }
+
+test "sharded train_batch_slots reassembles identically to full train_batch with microbatches and packing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemax-shard-batch-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let train = "$dir/train.bin"
+        let val = "$dir/val.bin"
+        let train_toks: Vec<u32> = [i.to_u32() % 29 + 1 for i in 0u64..80u64]
+        let train_splits: Vec<u64> = [5u64, 13, 21, 30, 41, 55, 67, 80]
+        let val_toks: Vec<u32> = [30u32, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30]
+        write_shard(train, train_toks, train_splits)?
+        write_shard(val, val_toks, [8u64, 17])?
+
+        // batch=4, microbatches=2, global_partitions=2 -> per_slot=1 row per (micro, slot).
+        let cfg = StreamConfig { batch: 4, length: 4, vocab: 32, steps: 2, lookahead: true, shuffle: true, data_seed: 19, pack_segments: true }
+        let stream = TokenStream.open([train], [val], cfg)?
+        for step in 1u64..=2u64 {
+            let full = stream.train_batch(step)?
+            let p0 = stream.train_batch_slots(step, 2, 2, [0])?
+            let p1 = stream.train_batch_slots(step, 2, 2, [1])?
+            // Microbatch 0: row 0 -> p0[0], row 1 -> p1[0]
+            // Microbatch 1: row 2 -> p0[1], row 3 -> p1[1]
+            assert p0.tokens.len() == 10 && p1.tokens.len() == 10
+            assert p0.tokens.slice(0, 5) == full.tokens.slice(0, 5)
+            assert p1.tokens.slice(0, 5) == full.tokens.slice(5, 10)
+            assert p0.tokens.slice(5, 10) == full.tokens.slice(10, 15)
+            assert p1.tokens.slice(5, 10) == full.tokens.slice(15, 20)
+            let .Some(fs) = full.segments else { assert false; return }
+            let .Some(s0) = p0.segments else { assert false; return }
+            let .Some(s1) = p1.segments else { assert false; return }
+            assert s0.slice(0, 4) == fs.slice(0, 4) && s1.slice(0, 4) == fs.slice(4, 8)
+            assert s0.slice(4, 8) == fs.slice(8, 12) && s1.slice(4, 8) == fs.slice(12, 16)
+            let .Some(fw) = full.weights else { assert false; return }
+            let .Some(w0) = p0.weights else { assert false; return }
+            let .Some(w1) = p1.weights else { assert false; return }
+            assert w0.slice(0, 4) == fw.slice(0, 4) && w1.slice(0, 4) == fw.slice(4, 8)
+            assert w0.slice(4, 8) == fw.slice(8, 12) && w1.slice(4, 8) == fw.slice(12, 16)
+        }
+    }
+}

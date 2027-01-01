@@ -132,9 +132,172 @@ priv fn Scan.body(scan: Scan, layout: Option<Mesh>) -> Artifact {
     Artifact { inputs, outputs: body.outputs, mlir: s, declarations: body.declarations }
 }
 
+priv fn replica_groups_text(groups: Vec<Vec<u64>>) -> str {
+    let rows = ["[${std.text.join(["$d" for d in g], ", ")}]" for g in groups]
+    "dense<[${std.text.join(rows, ", ")}]> : tensor<${groups.len()}x${groups[0].len()}xi64>"
+}
+
+priv struct AllReduceEmit {
+    dest: str
+    src: str
+    ty: str
+    elem: str
+    channel: u64
+    groups: str
+    tag: str
+}
+
+priv fn emit_all_reduce_sum(mut s: str, r: AllReduceEmit) {
+    s.push("      ${r.dest} = \"stablehlo.all_reduce\"(${r.src}) <{channel_handle = #stablehlo.channel_handle<handle = ${r.channel}, type = 1>, replica_groups = ${r.groups}, use_global_device_ids}> ({\n")
+    s.push("      ^bb0(%ar_a${r.tag}: tensor<${r.elem}>, %ar_b${r.tag}: tensor<${r.elem}>):\n")
+    s.push("        %ar_s${r.tag} = stablehlo.add %ar_a${r.tag}, %ar_b${r.tag} : tensor<${r.elem}>\n")
+    s.push("        stablehlo.return %ar_s${r.tag} : tensor<${r.elem}>\n")
+    s.push("      }) : (${r.ty}) -> ${r.ty}\n")
+}
+
+/// Accumulate microbatches 0..M-2 locally without weight collectives, then peel
+/// microbatch M-1 inline so each parameter gradient's all-reduce launches as
+/// soon as its backward computation completes and overlaps remaining layers.
+priv fn accumulate_batches_overlapped(mut s: str, p: Program, fold: Accumulation, types: Vec<str>, slices: str, dp: ManualDp, mesh: Mesh) {
+    assert fold.count > 1 && fold.count <= 2147483647
+    let groups = replica_groups_text(dp.groups)
+    let mc_operands: Vec<str> = []
+    let mc_in_shardings: Vec<str> = []
+    let mc_block_args: Vec<str> = []
+    let mc_in_types: Vec<str> = []
+    for i in 0..fold.end {
+        if p.equations[i].op is .Input(name) {
+            let .Some(sh) = mesh.inputs.lookup(name) else { assert false }
+            mc_in_shardings.push(layout_text(sh))
+            if name is "tokens" | "segments" | "weights" {
+                let local_port = stacked(port(name, p.equations[i]), fold.count)
+                let global_port = local_port.clone()
+                global_port.shape[1] *= dp.axis.size
+                mc_operands.push("%g$i")
+                mc_block_args.push("%arg$i: ${port_type(local_port)}")
+                mc_in_types.push(port_type(global_port))
+            } else {
+                mc_operands.push("%g$i")
+                mc_block_args.push("%v$i: ${types[i]}")
+                mc_in_types.push(types[i].clone())
+            }
+        }
+    }
+    let mc_out_shardings: Vec<str> = []
+    let mc_out_global_types: Vec<str> = []
+    let mc_out_local_types: Vec<str> = []
+    let mc_returns: Vec<str> = []
+    let sum_slots: Map<u64, u64> = Map.new()
+    for j in 0..fold.sums.len() {
+        let i = fold.sums[j].id
+        assert p.equations[i].dtype is .F32 && i < fold.end
+        if sum_slots.lookup(i) is .None { sum_slots.insert(i, j) }
+        mc_out_shardings.push(layout_text(Vec.filled(p.equations[i].shape.len(), "")))
+        mc_out_global_types.push(types[i].clone())
+        mc_out_local_types.push(types[i].clone())
+        mc_returns.push("%mb_red$i")
+    }
+    let obs_local_ports: Vec<Port> = []
+    for x in fold.observations {
+        let i = x.id
+        let row = port("", p.equations[i])
+        let local_port = stacked(row, fold.count)
+        let obs_axes: Vec<str> = Vec.filled(local_port.shape.len(), "")
+        for out in p.outputs {
+            if out.value.id == i {
+                if mesh.outputs.lookup(out.name) is .Some(found) { obs_axes = found }
+                break
+            }
+        }
+        let global_port = local_port.clone()
+        for k in 0..obs_axes.len() {
+            if obs_axes[k] == dp.axis.name { global_port.shape[k] *= dp.axis.size }
+        }
+        mc_out_shardings.push(layout_text(obs_axes))
+        mc_out_global_types.push(port_type(global_port))
+        mc_out_local_types.push(port_type(local_port))
+        mc_returns.push("%obs_final$i")
+        obs_local_ports.push(move local_port)
+    }
+    let total_outs = mc_returns.len()
+    let mc_lhs = if total_outs == 1 { "%mc" } else { "%mc:$total_outs" }
+    s.push("    $mc_lhs = sdy.manual_computation(${std.text.join(mc_operands, ", ")}) ")
+    s.push("in_shardings=[${std.text.join(mc_in_shardings, ", ")}] ")
+    s.push("out_shardings=[${std.text.join(mc_out_shardings, ", ")}] ")
+    s.push("manual_axes={${std.json.encode(dp.axis.name)}} (${std.text.join(mc_block_args, ", ")}) {\n")
+
+    let init: Vec<str> = []
+    let results: Vec<str> = []
+    let returns: Vec<str> = []
+    for x in fold.sums {
+        let i = x.id
+        s.push("      %mb_init$i = stablehlo.constant dense<0.0> : ${types[i]}\n")
+        init.push("%mb_sum$i = %mb_init$i")
+        results.push(types[i].clone())
+        returns.push("%mb_add$i")
+    }
+    for j in 0..fold.observations.len() {
+        let i = fold.observations[j].id
+        let ty = port_type(obs_local_ports[j])
+        let zero = if obs_local_ports[j].dtype is "i32" | "i1" { "0" } else { "0.0" }
+        s.push("      %obs_init$i = stablehlo.constant dense<$zero> : $ty\n")
+        init.push("%obs$i = %obs_init$i")
+        results.push(ty)
+        returns.push("%obs_set$i")
+    }
+    let result = std.text.join(results, ", ")
+    let count = results.len() + 1
+    let last_mb = fold.count - 1
+    s.push("      %zero = stablehlo.constant dense<0> : tensor<i32>\n")
+    s.push("      %limit = stablehlo.constant dense<$last_mb> : tensor<i32>\n")
+    s.push("      %loop:$count = stablehlo.while(%index = %zero, ${std.text.join(init, ", ")}) : tensor<i32>, $result\n")
+    s.push("      cond {\n        %more = stablehlo.compare LT, %index, %limit, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n")
+    s.push("        stablehlo.return %more : tensor<i1>\n      } do {\n")
+    s.push("        %one = stablehlo.constant dense<1> : tensor<i32>\n        %next = stablehlo.add %index, %one : tensor<i32>\n")
+    s.push(slices)
+    emit_range_at(mut s, p, types, 0, fold.end, 0)
+    for x in fold.sums {
+        let i = x.id
+        s.push("        %mb_add$i = stablehlo.add %mb_sum$i, %v$i : ${types[i]}\n")
+    }
+    for j in 0..fold.observations.len() {
+        let i = fold.observations[j].id
+        let row = port("", p.equations[i])
+        write_row(mut s, row, obs_local_ports[j], "%v$i", "%obs$i", "%obs_set$i")
+    }
+    s.push("        stablehlo.return %next, ${std.text.join(returns, ", ")} : tensor<i32>, $result\n      }\n")
+
+    // Peel final microbatch M-1 inline so each gradient's all-reduce launches immediately.
+    s.push("      %index = stablehlo.constant dense<$last_mb> : tensor<i32>\n")
+    s.push(slices)
+    emit_range_overlapped(mut s, p, types, 0, fold.end, p.equations.len(), sum_slots, groups, 2 * p.equations.len())
+    for j in 0..fold.observations.len() {
+        let i = fold.observations[j].id
+        let row = port("", p.equations[i])
+        write_row(mut s, row, obs_local_ports[j], "%v$i", "%loop#${fold.sums.len() + 1 + j}", "%obs_final$i")
+    }
+    s.push("      sdy.return ${std.text.join(mc_returns, ", ")} : ${std.text.join(mc_out_local_types, ", ")}\n")
+    s.push("    } : (${std.text.join(mc_in_types, ", ")}) -> (${std.text.join(mc_out_global_types, ", ")})\n")
+    for i in 0..fold.end {
+        if p.equations[i].op is .Input(name) && !(name is "tokens" | "segments" | "weights") {
+            s.push("    %v$i = stablehlo.reshape %g$i : (${types[i]}) -> ${types[i]}\n")
+        }
+    }
+    for j in 0..fold.sums.len() {
+        let i = fold.sums[j].id
+        let out_ref = if total_outs == 1 { "%mc" } else { "%mc#$j" }
+        s.push("    %mb_count$i = stablehlo.constant dense<${fold.count}.0> : ${types[i]}\n")
+        s.push("    %v$i = stablehlo.divide $out_ref, %mb_count$i : ${types[i]}\n")
+    }
+}
+
 /// The forward and reverse pass appear once in the loop. Sum unscaled FP32
 /// gradients, then average before clipping and applying a single AdamW step.
-priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Vec<str>, slices: str) {
+priv fn accumulate_batches(mut s: str, p: Program, fold: Accumulation, types: Vec<str>, slices: str, layout: Option<Mesh>) {
+    if p.manual_dp is .Some(dp) && layout is .Some(mesh) {
+        accumulate_batches_overlapped(mut s, p, fold, types, slices, dp, mesh)
+        return
+    }
     assert fold.count > 1 && fold.count <= 2147483647
     let init: Vec<str> = []
     let results: Vec<str> = []

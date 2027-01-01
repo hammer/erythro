@@ -115,7 +115,7 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
                 let s = "%grp_pieces$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
                 s.push("in_shardings=[$rows_sh, $rows_sh, $labels_sh] out_shardings=[$stack_sh] ")
                 s.push("manual_axes={${std.json.encode(axis.name)}} (%dp_x$id: ${mlir_type(la)}, %dp_w$id: ${mlir_type(lb)}, %dp_ids$id: $li) {\n      ")
-                s.push(group_loop(id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_dw$id" }, false))
+                s.push(group_kernel(p.ragged_experts, id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_dw$id" }, false))
                 s.push("\n      %dp_piece$id = stablehlo.reshape %dp_dw$id : ($output) -> $piece\n")
                 s.push("      sdy.return %dp_piece$id : $piece\n    } : ($inputs) -> ($stacked)\n")
                 let elem = "tensor<${spelling(c.dtype)}>"
@@ -126,18 +126,67 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
             let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
             s.push("in_shardings=[$rows_sh, $bank_sh, $labels_sh] out_shardings=[$rows_sh] ")
             s.push("manual_axes={${std.json.encode(axis.name)}} (%dp_x$id: ${mlir_type(la)}, %dp_w$id: ${mlir_type(lb)}, %dp_ids$id: $li) {\n      ")
-            s.push(group_loop(id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_out$id" }, false))
+            s.push(group_kernel(p.ragged_experts, id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_out$id" }, false))
             s.push("\n      sdy.return %dp_out$id : ${mlir_type(lc)}\n    } : ($inputs) -> ($output)")
             return s
         }
-        return group_loop(id, op, p.precision, a, b, c, GroupNames { x: "%v${x.id}", w: "%v${w.id}", ids: "%v${ids.id}", dest: "%v$id" }, false)
+        return group_kernel(p.ragged_experts, id, op, p.precision, a, b, c, GroupNames { x: "%v${x.id}", w: "%v${w.id}", ids: "%v${ids.id}", dest: "%v$id" }, false)
     }
     let owners = a.shape[0]
     let n = a.shape[1]
-    let rows = layout_text(["expert", "", ""])
-    let labels = layout_text(["expert", ""])
     let inputs = "${mlir_type(a)}, ${mlir_type(b)}, ${mlir_type(p.equations[ids.id])}"
     let output = mlir_type(c)
+    if p.data_axis is .Some(dp) && dp.size > 1 && n % dp.size == 0 {
+        let ln = n / dp.size
+        let rows_sh = layout_text(["expert", dp.name.clone(), ""])
+        let labels_sh = layout_text(["expert", dp.name.clone()])
+        let bank_sh = layout_text(["expert", "", ""])
+        let manual = "{\"expert\", ${std.json.encode(dp.name)}}"
+        a.shape = [1, ln, a.shape[2]]
+        let la_ty = mlir_type(a)
+        let li_ty = "tensor<1x${ln}xi32>"
+        if op is .Outer {
+            b.shape = [1, ln, b.shape[2]]
+            let lb_ty = mlir_type(b)
+            let local_e = c.shape[0] / owners
+            let c_local = c.clone()
+            c_local.shape[0] = local_e
+            let piece_ty = "tensor<1x${local_e}x${c.shape[1]}x${c.shape[2]}x${spelling(c.dtype)}>"
+            let stacked_ty = "tensor<${dp.size}x${c.shape[0]}x${c.shape[1]}x${c.shape[2]}x${spelling(c.dtype)}>"
+            let stack_sh = layout_text([dp.name.clone(), "expert", "", ""])
+            let s = "%grp_pieces$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
+            s.push("in_shardings=[$rows_sh, $rows_sh, $labels_sh] out_shardings=[$stack_sh] manual_axes=$manual ")
+            s.push("(%owner_x: $la_ty, %owner_w: $lb_ty, %owner_ids: $li_ty) {\n")
+            a.shape = [ln, a.shape[2]]
+            b.shape = [ln, b.shape[2]]
+            s.push("      %a = stablehlo.reshape %owner_x : ($la_ty) -> ${mlir_type(a)}\n")
+            s.push("      %b = stablehlo.reshape %owner_w : ($lb_ty) -> ${mlir_type(b)}\n")
+            s.push("      %labels = stablehlo.reshape %owner_ids : ($li_ty) -> tensor<${ln}xi32>\n")
+            s.push(group_kernel(p.ragged_experts, id, op, p.precision, a, b, c_local, GroupNames { x: "%a", w: "%b", ids: "%labels", dest: "%tile" }, true))
+            s.push("\n      %piece = stablehlo.reshape %tile : (${mlir_type(c_local)}) -> $piece_ty\n")
+            s.push("      sdy.return %piece : $piece_ty\n    } : ($inputs) -> ($stacked_ty)\n")
+            let elem = "tensor<${spelling(c.dtype)}>"
+            s.push("    %grp_zero$id = stablehlo.constant dense<0.0> : $elem\n")
+            s.push("    %v$id = stablehlo.reduce(%grp_pieces$id init: %grp_zero$id) applies stablehlo.add across dimensions = [0] : ($stacked_ty, $elem) -> $output")
+            return s
+        }
+        b.shape[0] /= owners
+        c.shape = [1, ln, c.shape[2]]
+        let local_out = mlir_type(c)
+        let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
+        s.push("in_shardings=[$rows_sh, $bank_sh, $labels_sh] out_shardings=[$rows_sh] manual_axes=$manual ")
+        s.push("(%owner_x: $la_ty, %owner_w: ${mlir_type(b)}, %owner_ids: $li_ty) {\n")
+        a.shape = [ln, a.shape[2]]
+        c.shape = [ln, c.shape[2]]
+        s.push("      %a = stablehlo.reshape %owner_x : ($la_ty) -> ${mlir_type(a)}\n")
+        s.push("      %labels = stablehlo.reshape %owner_ids : ($li_ty) -> tensor<${ln}xi32>\n")
+        s.push(group_kernel(p.ragged_experts, id, op, p.precision, a, b, c, GroupNames { x: "%a", w: "%owner_w", ids: "%labels", dest: "%tile" }, true))
+        s.push("\n      %owned = stablehlo.reshape %tile : (${mlir_type(c)}) -> $local_out\n")
+        s.push("      sdy.return %owned : $local_out\n    } : ($inputs) -> ($output)")
+        return s
+    }
+    let rows = layout_text(["expert", "", ""])
+    let labels = layout_text(["expert", ""])
     a.shape[0] = 1
     b.shape[0] /= owners
     c.shape[0] /= owners
@@ -158,9 +207,151 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
     } else {
         c.shape = [n, c.shape[2]]
     }
-    s.push(group_loop(id, op, p.precision, a, b, c, GroupNames { x: "%a", w: right, ids: "%labels", dest: "%tile" }, true))
+    s.push(group_kernel(p.ragged_experts, id, op, p.precision, a, b, c, GroupNames { x: "%a", w: right, ids: "%labels", dest: "%tile" }, true))
     s.push("\n      %owned = stablehlo.reshape %tile : (${mlir_type(c)}) -> $local\n")
     s.push("      sdy.return %owned : $local\n    } : ($inputs) -> ($output)")
+    s
+}
+
+priv fn group_kernel(ragged: bool, id: u64, op: GroupProduct, mode: str, a: Equation, b: Equation, c: Equation, names: GroupNames, owned: bool) -> str {
+    if ragged { return group_ragged(id, op, mode, a, b, c, names, owned) }
+    group_loop(id, op, mode, a, b, c, names, owned)
+}
+
+priv struct RaggedTypes {
+    stub: str
+    lhs_ty: str
+    rhs_ty: str
+    gs_ty: str
+    out_ty: str
+}
+
+priv fn ragged_types(op: GroupProduct, a: Equation, b: Equation, c: Equation, owned: bool) -> RaggedTypes {
+    let e = if op is .Outer { c.shape[0] } else { b.shape[0] }
+    let groups = if owned { e + 1 } else { e }
+    let gs_ty = "tensor<${groups}xi32>"
+    let dt = spelling(a.dtype)
+    let lhs_ty = if op is .Outer { mlir_type(b) } else { mlir_type(a) }
+    let rhs_ty = if op is .Outer {
+        mlir_type(a)
+    } else if owned {
+        "tensor<${groups}x${b.shape[1]}x${b.shape[2]}x$dt>"
+    } else {
+        mlir_type(b)
+    }
+    let out_ty = if op is .Outer && owned {
+        "tensor<${groups}x${c.shape[1]}x${c.shape[2]}x${spelling(c.dtype)}>"
+    } else {
+        mlir_type(c)
+    }
+    let key = "$lhs_ty|$rhs_ty|$gs_ty|$out_ty"
+    let stub = "hemax_rd_${std.text.fmt_hex_u64_upper(std.hash.fnv1a(key), 16)}"
+    RaggedTypes { stub, lhs_ty, rhs_ty, gs_ty, out_ty }
+}
+
+priv fn ragged_stubs(p: Program) -> str {
+    if !p.ragged_experts { return "" }
+    let seen: Set<str> = Set.new()
+    let s = ""
+    for id in 0..p.equations.len() {
+        if p.equations[id].op is .GroupDot(op, x, w, _) {
+            let a = p.equations[x.id].clone()
+            let b = p.equations[w.id].clone()
+            let c = p.equations[id].clone()
+            let owned = a.shape.len() == 3
+            if owned {
+                let owners = a.shape[0]
+                let n = a.shape[1]
+                if p.data_axis is .Some(dp) && dp.size > 1 && n % dp.size == 0 { n /= dp.size }
+                a.shape = [n, a.shape[2]]
+                b.shape[0] /= owners
+                c.shape[0] /= owners
+                if op is .Outer { b.shape = [n, b.shape[2]] } else { c.shape = [n, c.shape[2]] }
+            } else if p.data_axis is .Some(axis) && axis.size > 1 && a.shape[0] % axis.size == 0 {
+                let parts = axis.size
+                a.shape[0] /= parts
+                if op is .Outer { b.shape[0] /= parts } else { c.shape[0] /= parts }
+            }
+            let rt = ragged_types(op, a, b, c, owned)
+            if seen.insert(rt.stub.clone()) {
+                s.push("  func.func private @${rt.stub}(%a: ${rt.lhs_ty}, %b: ${rt.rhs_ty}, %c: ${rt.gs_ty}) -> ${rt.out_ty} {\n")
+                s.push("    %z = stablehlo.constant dense<0.0> : ${rt.out_ty}\n")
+                s.push("    return %z : ${rt.out_ty}\n  }\n")
+            }
+        }
+    }
+    s
+}
+
+/// Emit native StableHLO `chlo.ragged_dot` composite lowered by XLA:GPU/TPU to grouped GEMM.
+priv fn group_ragged(id: u64, op: GroupProduct, mode: str, a: Equation, b: Equation, c: Equation, names: GroupNames, owned: bool) -> str {
+    let n = a.shape[0]
+    let d = a.shape[1]
+    let dt = spelling(a.dtype)
+    let e = if op is .Outer { c.shape[0] } else { b.shape[0] }
+    let rt = ragged_types(op, a, b, c, owned)
+    let ids_ty = "tensor<${n}xi32>"
+    let s = "%rg_ones$id = stablehlo.constant dense<1> : $ids_ty\n"
+    let lhs_val = if op is .Outer { names.w.clone() } else { names.x.clone() }
+    let rhs_val = if op is .Outer { names.x.clone() } else { names.w.clone() }
+    if owned {
+        let ext_ty = "tensor<${e + 2}xi32>"
+        let mask_ty = "tensor<${n}xi1>"
+        s.push("    %rg_z0$id = stablehlo.constant dense<0> : $ids_ty\n")
+        s.push("    %rg_lim$id = stablehlo.constant dense<$e> : $ids_ty\n")
+        s.push("    %rg_oob$id = stablehlo.constant dense<${e + 1}> : $ids_ty\n")
+        s.push("    %rg_ge0$id = stablehlo.compare GE, ${names.ids}, %rg_z0$id, SIGNED : ($ids_ty, $ids_ty) -> $mask_ty\n")
+        s.push("    %rg_ltE$id = stablehlo.compare LT, ${names.ids}, %rg_lim$id, SIGNED : ($ids_ty, $ids_ty) -> $mask_ty\n")
+        s.push("    %rg_val$id = stablehlo.and %rg_ge0$id, %rg_ltE$id : $mask_ty\n")
+        s.push("    %rg_sh$id = stablehlo.add ${names.ids}, %rg_ones$id : $ids_ty\n")
+        s.push("    %rg_lo$id = stablehlo.select %rg_ge0$id, %rg_sh$id, %rg_z0$id : $mask_ty, $ids_ty\n")
+        s.push("    %rg_idx$id = stablehlo.select %rg_ltE$id, %rg_lo$id, %rg_oob$id : $mask_ty, $ids_ty\n")
+        s.push("    %rg_hist0$id = stablehlo.constant dense<0> : $ext_ty\n")
+        s.push("    %rg_hist$id = \"stablehlo.scatter\"(%rg_hist0$id, %rg_idx$id, %rg_ones$id) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({\n")
+        s.push("    ^bb0(%rg_l$id: tensor<i32>, %rg_r$id: tensor<i32>):\n")
+        s.push("      %rg_s$id = stablehlo.add %rg_l$id, %rg_r$id : tensor<i32>\n")
+        s.push("      stablehlo.return %rg_s$id : tensor<i32>\n")
+        s.push("    }) : ($ext_ty, $ids_ty, $ids_ty) -> $ext_ty\n")
+        s.push("    %rg_gs$id = stablehlo.slice %rg_hist$id [0:${e + 1}:1] : ($ext_ty) -> ${rt.gs_ty}\n")
+        // Zero remote rows before ragged_dot so 0 * NaN never leaks from unowned tokens.
+        let xm_ty = "tensor<${n}x${d}xi1>"
+        let x_ty = mlir_type(a)
+        s.push("    %rg_mxm$id = stablehlo.broadcast_in_dim %rg_val$id, dims = [0] : ($mask_ty) -> $xm_ty\n")
+        s.push("    %rg_xz$id = stablehlo.constant dense<0.0> : $x_ty\n")
+        s.push("    %rg_mx$id = stablehlo.select %rg_mxm$id, ${names.x}, %rg_xz$id : $xm_ty, $x_ty\n")
+        if op is .Outer {
+            let h = b.shape[1]
+            let gm_ty = "tensor<${n}x${h}xi1>"
+            let g_ty = mlir_type(b)
+            s.push("    %rg_mgm$id = stablehlo.broadcast_in_dim %rg_val$id, dims = [0] : ($mask_ty) -> $gm_ty\n")
+            s.push("    %rg_gz$id = stablehlo.constant dense<0.0> : $g_ty\n")
+            s.push("    %rg_mg$id = stablehlo.select %rg_mgm$id, ${names.w}, %rg_gz$id : $gm_ty, $g_ty\n")
+            lhs_val = "%rg_mg$id"
+            rhs_val = "%rg_mx$id"
+        } else {
+            s.push("    %rg_wz$id = stablehlo.constant dense<0.0> : tensor<$dt>\n")
+            s.push("    %rg_mw$id = stablehlo.pad ${names.w}, %rg_wz$id, low = [1, 0, 0], high = [0, 0, 0], interior = [0, 0, 0] : (${mlir_type(b)}, tensor<$dt>) -> ${rt.rhs_ty}\n")
+            lhs_val = "%rg_mx$id"
+            rhs_val = "%rg_mw$id"
+        }
+    } else {
+        s.push("    %rg_hist0$id = stablehlo.constant dense<0> : ${rt.gs_ty}\n")
+        s.push("    %rg_gs$id = \"stablehlo.scatter\"(%rg_hist0$id, ${names.ids}, %rg_ones$id) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({\n")
+        s.push("    ^bb0(%rg_l$id: tensor<i32>, %rg_r$id: tensor<i32>):\n")
+        s.push("      %rg_s$id = stablehlo.add %rg_l$id, %rg_r$id : tensor<i32>\n")
+        s.push("      stablehlo.return %rg_s$id : tensor<i32>\n")
+        s.push("    }) : (${rt.gs_ty}, $ids_ty, $ids_ty) -> ${rt.gs_ty}\n")
+    }
+    let dims = match op {
+        .Project => "[dense<> : tensor<0xi64>, dense<> : tensor<0xi64>, dense<1> : tensor<1xi64>, dense<2> : tensor<1xi64>, dense<0> : tensor<1xi64>, dense<0> : tensor<1xi64>]"
+        .Transpose => "[dense<> : tensor<0xi64>, dense<> : tensor<0xi64>, dense<1> : tensor<1xi64>, dense<1> : tensor<1xi64>, dense<0> : tensor<1xi64>, dense<0> : tensor<1xi64>]"
+        .Outer => "[dense<> : tensor<0xi64>, dense<> : tensor<0xi64>, dense<0> : tensor<1xi64>, dense<0> : tensor<1xi64>, dense<0> : tensor<1xi64>, dense<> : tensor<0xi64>]"
+    }
+    let call_dest = if op is .Outer && owned { "%rg_raw$id" } else { names.dest.clone() }
+    s.push("    $call_dest = stablehlo.composite \"chlo.ragged_dot\" $lhs_val, $rhs_val, %rg_gs$id {composite_attributes = {precision_config = [\"$mode\", \"$mode\"], ragged_dot_dimension_numbers = $dims}, decomposition = @${rt.stub}, version = 1 : i32} : (${rt.lhs_ty}, ${rt.rhs_ty}, ${rt.gs_ty}) -> ${rt.out_ty}")
+    if op is .Outer && owned {
+        s.push("\n    ${names.dest} = stablehlo.slice %rg_raw$id [1:${e + 1}:1, 0:${c.shape[1]}:1, 0:${c.shape[2]}:1] : (${rt.out_ty}) -> ${mlir_type(c)}")
+    }
     s
 }
 

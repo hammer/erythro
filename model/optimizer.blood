@@ -138,7 +138,7 @@ pub fn Llama.step(c: Llama, precision: Precision) -> Program needs { Trace } {
 }
 
 priv fn vanilla_step(c: Llama, precision: Precision, config: Vanilla, z_loss: f32, a: Adam, count: u64) -> Program needs { Trace } {
-    let run = train(c, precision, .Vanilla(config), z_loss)
+    let run = train(c, precision, .Vanilla(config.clone()), z_loss)
     let end = Trace.len()
     let p = with_loss(run, a)
     if count > 1 {

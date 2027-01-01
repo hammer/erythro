@@ -11,10 +11,18 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
     if c.linked_experts && c.model.variants.moe_experts == 0 {
         return .Some("linked_experts requires model.variants.moe_experts")
     }
+    if c.ragged_experts {
+        if c.model.variants.moe_experts == 0 {
+            return .Some("ragged_experts requires model.variants.moe_experts")
+        }
+        if c.linked_experts {
+            return .Some("choose one of linked_experts and ragged_experts")
+        }
+    }
     if c.cudnn_attention {
         if c.linked_attention { return .Some("choose one of linked_attention and cudnn_attention") }
         if c.compute != "bf16" { return .Some("cudnn_attention requires bf16") }
-        if c.axes.len() > 1 || c.fsdp { return .Some("cudnn_attention supports one batch axis without fsdp") }
+        if !c.has_batch_or_expert_mesh() { return .Some("cudnn_attention supports at most a batch axis and an expert axis") }
         if c.model.variants.sliding_window != 0 { return .Some("cudnn_attention does not support sliding_window") }
         let dim = c.model.width / c.model.heads
         if c.model.deepseek is .Some(d) {
@@ -50,8 +58,8 @@ pub fn Training.validation_error(c: Training) -> Option<str> {
         if c.scan_layers || c.remat_layers {
             return .Some("trace_routes and balance require scan_layers and remat_layers off")
         }
-        if c.axes.len() > 1 || c.fsdp {
-            return .Some("trace_routes and balance support at most one batch axis, without fsdp")
+        if !c.has_batch_or_expert_mesh() {
+            return .Some("trace_routes and balance support at most a batch axis and an expert axis")
         }
     }
     if c.scan_layers && c.model.layers > 2147483647 { return .Some("model.layers must fit an i32 scan counter") }
@@ -130,6 +138,7 @@ priv fn Training.mesh_error(c: Training) -> Option<str> {
     }
     let names: Set<str> = Set.new()
     let size: u64 = 0
+    let expert_size: u64 = 0
     let devices: u64 = 1
     for axis in c.axes {
         if axis.name.is_empty() || !names.insert(axis.name.clone()) {
@@ -140,8 +149,17 @@ priv fn Training.mesh_error(c: Training) -> Option<str> {
         if axis.size > 2147483647 / devices { return .Some("axes exceed the i32 partition count") }
         devices *= axis.size
         if axis.name == c.batch_axis { size = axis.size }
+        else if axis.name == "expert" { expert_size = axis.size }
     }
     if size == 0 { return .Some("batch_axis '${c.batch_axis}' must name one of the axes") }
+    if expert_size > 1 {
+        if c.model.variants.moe_experts == 0 {
+            return .Some("expert axis requires model.variants.moe_experts")
+        }
+        if c.model.variants.moe_experts % expert_size != 0 {
+            return .Some("model.variants.moe_experts (${c.model.variants.moe_experts}) must be divisible by expert axis size ($expert_size)")
+        }
+    }
     if (c.model.batch / c.microbatches) % size != 0 {
         return .Some("model.batch / microbatches must be divisible by the batch_axis size ($size)")
     }

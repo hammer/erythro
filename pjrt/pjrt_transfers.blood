@@ -39,30 +39,222 @@ pub fn pjrt_byte_count(dims: [u64], dtype: str) -> u64 fails { PjrtError } {
     n * width
 }
 
-// For [microbatch, batch, length] split on batch, each microbatch contributes
-// one contiguous row to every shard. Replicas keep the whole tensor.
-@derive(Copy)
-priv struct PjrtSplit {
-    axis: i64
-    extent: u64
+/// Canonical N-dimensional mesh placement for a PJRT buffer or executable port.
+/// `mesh_sizes` lists the global mesh axis sizes (e.g. `[2, 2]` for `(data=2, expert=2)`).
+/// `dim_mesh[d]` is the index into `mesh_sizes` sharding tensor dimension `d`, or `-1`.
+@derive(Eq)
+pub struct BufferLayout {
+    mesh_sizes: Vec<u64> = []
+    dim_mesh: Vec<i64> = []
+}
+
+pub fn BufferLayout.replicated() -> BufferLayout { BufferLayout {} }
+
+pub fn BufferLayout.is_replicated(l: BufferLayout) -> bool {
+    if l.mesh_sizes.is_empty() || l.dim_mesh.is_empty() { return true }
+    for m in l.dim_mesh {
+        if m >= 0 && l.mesh_sizes[m.to_u64()] > 1 { return false }
+    }
+    true
+}
+
+pub fn BufferLayout.from_axis(rank: u64, axis: i64, global_partitions: u64) -> BufferLayout fails { PjrtError } {
+    if axis == -1 || global_partitions <= 1 { return BufferLayout.replicated() }
+    if axis < 0 || axis.to_u64() >= rank { fail PjrtError.InvalidFeed }
+    let dim_mesh = Vec.filled<i64>(rank, -1)
+    dim_mesh[axis.to_u64()] = 0
+    BufferLayout { mesh_sizes: [global_partitions], dim_mesh }
+}
+
+pub fn BufferLayout.from_port(port: Port, mesh: Vec<Axis>) -> BufferLayout fails { PjrtError } {
+    if port.axes.is_empty() { return BufferLayout.replicated() }
+    if port.axes.len() != port.shape.len() { fail PjrtError.InvalidFeed }
+    let mesh_sizes = [a.size for a in mesh]
+    let dim_mesh = Vec.filled<i64>(port.shape.len(), -1)
+    let used: Set<u64> = Set.new()
+    for i in 0..port.axes.len() {
+        let name = port.axes[i]
+        if name.is_empty() { continue }
+        let found = -1i64
+        for m in 0..mesh.len() {
+            if mesh[m].name == name {
+                found = m.to_i64()
+                break
+            }
+        }
+        if found < 0 || !used.insert(found.to_u64()) { fail PjrtError.InvalidFeed }
+        dim_mesh[i] = found
+    }
+    let layout = BufferLayout { mesh_sizes, dim_mesh }
+    if layout.is_replicated() { return BufferLayout.replicated() }
+    layout
+}
+
+pub fn BufferLayout.sharded_factor(l: BufferLayout) -> u64 {
+    if l.is_replicated() { return 1 }
+    let factor = 1u64
+    for m in l.dim_mesh {
+        if m >= 0 { factor *= l.mesh_sizes[m.to_u64()] }
+    }
+    factor
+}
+
+pub fn BufferLayout.total_partitions(l: BufferLayout) -> u64 {
+    if l.mesh_sizes.is_empty() { return 1 }
+    let total = 1u64
+    for s in l.mesh_sizes { total *= s }
+    total
+}
+
+pub fn BufferLayout.matches(buf: BufferLayout, expected: BufferLayout) -> bool {
+    if expected.is_replicated() { return buf.is_replicated() }
+    buf == expected
+}
+
+/// For a single-axis-sharded layout (such as batch inputs or routes), return
+/// `(axis_size, unique_coords, slot_to_chunk)` for `local_slots`.
+pub fn BufferLayout.single_axis_chunks(l: BufferLayout, local_slots: [u64]) -> (u64, Vec<u64>, Vec<u64>) fails { PjrtError } {
+    if l.is_replicated() {
+        return (1, [0], Vec.filled<u64>(local_slots.len(), 0))
+    }
+    let mesh_axis = -1i64
+    for m in l.dim_mesh {
+        if m >= 0 && l.mesh_sizes[m.to_u64()] > 1 {
+            if mesh_axis >= 0 { fail PjrtError.InvalidFeed }
+            mesh_axis = m
+        }
+    }
+    if mesh_axis < 0 { return (1, [0], Vec.filled<u64>(local_slots.len(), 0)) }
+    let ma = mesh_axis.to_u64()
+    let axis_size = l.mesh_sizes[ma]
+    let stride = 1u64
+    for k in (ma + 1)..l.mesh_sizes.len() { stride *= l.mesh_sizes[k] }
+    let unique: Vec<u64> = []
+    let map: Map<u64, u64> = Map.new()
+    let slot_to_chunk = Vec.with_capacity<u64>(local_slots.len())
+    for slot in local_slots {
+        let coord = (slot / stride) % axis_size
+        if map.lookup(coord) is .Some(idx) {
+            slot_to_chunk.push(idx)
+        } else {
+            let idx = unique.len()
+            unique.push(coord)
+            map.insert(coord, idx)
+            slot_to_chunk.push(idx)
+        }
+    }
+    (axis_size, move unique, move slot_to_chunk)
+}
+
+priv fn mesh_coords(mesh_sizes: [u64], slot: u64) -> Vec<u64> {
+    let n = mesh_sizes.len()
+    let coords = Vec.filled<u64>(n, 0)
+    let rem = slot
+    let i = n
+    while i > 0 {
+        i -= 1
+        coords[i] = rem % mesh_sizes[i]
+        rem /= mesh_sizes[i]
+    }
+    coords
+}
+
+priv struct ShardPlan {
+    shard_dims: Vec<u64>
+    global_strides: Vec<u64>
+    shard_bytes: u64
+    last_sharded: i64
+    tail_bytes: u64
     rows: u64
-    bytes: u64
 }
 
-priv fn pjrt_split(dims: [u64], axis: i64, count: u64, dtype: str) -> PjrtSplit fails { PjrtError } {
-    if count == 0 { fail PjrtError.InvalidFeed }
-    let bytes = pjrt_byte_count(dims, dtype)?
-    if axis == -1 { return PjrtSplit { axis, extent: 0, rows: 1, bytes } }
-    if axis < 0 || axis.to_u64() >= dims.len() { fail PjrtError.InvalidFeed }
-    let n = dims[axis.to_u64()]
-    if n % count != 0 { fail PjrtError.InvalidFeed }
+priv fn shard_plan(dims: [u64], layout: BufferLayout, dtype: str) -> ShardPlan fails { PjrtError } {
+    let total_bytes = pjrt_byte_count(dims, dtype)?
+    let elem_bytes = pjrt_width(dtype)?
+    let rank = dims.len()
+    if layout.is_replicated() {
+        return ShardPlan {
+            shard_dims: [d for d in dims], global_strides: [],
+            shard_bytes: total_bytes, last_sharded: -1, tail_bytes: total_bytes, rows: 1,
+        }
+    }
+    if layout.dim_mesh.len() != rank { fail PjrtError.InvalidFeed }
+    let shard_dims = Vec.with_capacity<u64>(rank)
+    let last_sharded = -1i64
+    for i in 0..rank {
+        let m = layout.dim_mesh[i]
+        if m >= 0 {
+            let sz = layout.mesh_sizes[m.to_u64()]
+            if sz == 0 || dims[i] % sz != 0 { fail PjrtError.InvalidFeed }
+            shard_dims.push(dims[i] / sz)
+            if sz > 1 { last_sharded = i.to_i64() }
+        } else {
+            shard_dims.push(dims[i])
+        }
+    }
+    let global_strides = Vec.filled<u64>(rank, elem_bytes)
+    let i = rank
+    while i > 1 {
+        i -= 1
+        global_strides[i - 1] = global_strides[i] * dims[i]
+    }
+    let last = last_sharded.to_u64()
+    let tail_bytes = shard_dims[last] * global_strides[last]
+    let shard_bytes = total_bytes / layout.sharded_factor()
     let rows = 1u64
-    for i in 0..axis.to_u64() { rows *= dims[i] }
-    PjrtSplit { axis, extent: n / count, rows, bytes: bytes / count }
+    for k in 0..last { rows *= shard_dims[k] }
+    ShardPlan { shard_dims, global_strides, shard_bytes, last_sharded, tail_bytes, rows }
 }
 
-priv fn PjrtSplit.dim(s: PjrtSplit, dims: [u64], i: u64) -> u64 {
-    if i.to_i64() == s.axis { s.extent } else { dims[i] }
+priv fn copy_shard_bytes(global_ptr: u64, shard_ptr: u64, layout: BufferLayout, plan: ShardPlan, slot: u64, to_shard: bool) needs { PjrtLib } {
+    if plan.last_sharded < 0 {
+        if to_shard {
+            let _ = PjrtLib.memcpy(shard_ptr, global_ptr, plan.shard_bytes)
+        } else {
+            let _ = PjrtLib.memcpy(global_ptr, shard_ptr, plan.shard_bytes)
+        }
+        return
+    }
+    let coords = mesh_coords(layout.mesh_sizes, slot)
+    let last = plan.last_sharded.to_u64()
+    let base = Vec.filled<u64>(last + 1, 0)
+    for i in 0..=last {
+        let m = layout.dim_mesh[i]
+        if m >= 0 { base[i] = coords[m.to_u64()] * plan.shard_dims[i] }
+    }
+    let tail_off = base[last] * plan.global_strides[last]
+    if last == 0 {
+        if to_shard {
+            let _ = PjrtLib.memcpy(shard_ptr, global_ptr + tail_off, plan.tail_bytes)
+        } else {
+            let _ = PjrtLib.memcpy(global_ptr + tail_off, shard_ptr, plan.tail_bytes)
+        }
+        return
+    }
+    let idx = Vec.filled<u64>(last, 0)
+    let s_off = 0u64
+    loop {
+        let g_off = tail_off
+        for k in 0..last { g_off += (base[k] + idx[k]) * plan.global_strides[k] }
+        if to_shard {
+            let _ = PjrtLib.memcpy(shard_ptr + s_off, global_ptr + g_off, plan.tail_bytes)
+        } else {
+            let _ = PjrtLib.memcpy(global_ptr + g_off, shard_ptr + s_off, plan.tail_bytes)
+        }
+        s_off += plan.tail_bytes
+        let k = last
+        let done = true
+        while k > 0 {
+            k -= 1
+            idx[k] += 1
+            if idx[k] < plan.shard_dims[k] {
+                done = false
+                break
+            }
+            idx[k] = 0
+        }
+        if done { break }
+    }
 }
 
 priv fn require_live_shard(api: RawApi, buffer: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -72,24 +264,24 @@ priv fn require_live_shard(api: RawApi, buffer: u64) needs { PjrtLib, std.Unsafe
     if live.is_deleted { fail PjrtError.InvalidFeed }
 }
 
-priv fn validate_shard(api: RawApi, buffer: u64, dims: [u64], split: PjrtSplit, kind: u32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+priv fn validate_shard(api: RawApi, buffer: u64, plan: ShardPlan, kind: u32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     require_live_shard(api, buffer)?
     let element = RawBufferElementType { buffer }
     check_api_error(api, PjrtLib.api_buffer_element_type(api.api_buffer_element_type, mut element))?
     if element.kind != kind { fail PjrtError.InvalidFeed }
     let shape = RawBufferDimensions { buffer }
     check_api_error(api, PjrtLib.api_buffer_dimensions(api.api_buffer_dimensions, mut shape))?
-    if shape.num_dims != dims.len() || (shape.dims == 0 && shape.num_dims != 0) { fail PjrtError.InvalidFeed }
+    if shape.num_dims != plan.shard_dims.len() || (shape.dims == 0 && shape.num_dims != 0) { fail PjrtError.InvalidFeed }
     let actual = std.ffi.Ptr.from_raw<u64>(shape.dims)
-    for i in 0..dims.len() {
-        if actual.read_at(i) != split.dim(dims, i) { fail PjrtError.InvalidFeed }
+    for i in 0..plan.shard_dims.len() {
+        if actual.read_at(i) != plan.shard_dims[i] { fail PjrtError.InvalidFeed }
     }
 }
 
-priv fn validate_pjrt(api: RawApi, shards: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, dtype: str) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    let split = pjrt_split(dims, axis, global_partitions, dtype)?
+priv fn validate_pjrt(api: RawApi, shards: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, dtype: str) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let plan = shard_plan(dims, layout, dtype)?
     let kind = pjrt_storage(dtype)?.0
-    for buffer in shards { validate_shard(api, buffer, dims, split, kind)? }
+    for buffer in shards { validate_shard(api, buffer, plan, kind)? }
 }
 
 priv fn destroy_shards(api: RawApi, shards: Vec<u64>) needs { PjrtLib, std.sys.Stdio } {
@@ -138,29 +330,76 @@ priv fn reserve_staging(api: RawApi, client: u64, staging: u64, bytes: u64) -> u
     data
 }
 
-priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, slots: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, slots: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if data == 0 || devices.len() != slots.len() { fail PjrtError.InvalidFeed }
     let kind = pjrt_storage(dtype)?.0
     let count = devices.len()
-    let split = pjrt_split(dims, axis, global_partitions, dtype)?
-    let width = split.bytes / split.rows
+    let plan = shard_plan(dims, layout, dtype)?
     let shape = if dims.is_empty() { 0u64 } else { raw_zeros(8 * dims.len())? }
     defer PjrtLib.free(shape)
-    for i in 0..dims.len() { std.ffi.MutPtr.from_raw<u64>(shape).add(i).write(split.dim(dims, i)) }
+    for i in 0..dims.len() { std.ffi.MutPtr.from_raw<u64>(shape).add(i).write(plan.shard_dims[i]) }
 
     let pinned = staging != 0 && !dims.is_empty()
-    let scratch = if split.rows > 1 && !pinned { raw_zeros(split.bytes)? } else { 0u64 }
+    let needs_pack = plan.last_sharded > 0 || pinned
+    let scratch = if plan.last_sharded > 0 && !pinned { raw_zeros(plan.shard_bytes)? } else { 0u64 }
     defer PjrtLib.free(scratch)
-    let packed = if pinned { reserve_staging(api, client, staging, split.bytes)? } else { scratch }
+    let packed = if pinned { reserve_staging(api, client, staging, plan.shard_bytes)? } else { scratch }
     let semantics = if pinned { PJRT_HOST_UNTIL_COMPLETE } else { PJRT_HOST_DURING_CALL }
     let shards = Vec.with_capacity<u64>(count)
     errdefer destroy_shards(api, shards)
     for d in 0..count {
-        let slot = if axis == -1 { 0u64 } else { slots[d] }
-        let start = if axis == -1 { data } else { data + slot * width }
+        let src = if needs_pack {
+            copy_shard_bytes(data, packed, layout, plan, slots[d], true)
+            packed
+        } else if plan.last_sharded == 0 {
+            let coords = mesh_coords(layout.mesh_sizes, slots[d])
+            let m = layout.dim_mesh[0].to_u64()
+            data + coords[m] * plan.shard_dims[0] * plan.global_strides[0]
+        } else {
+            data
+        }
+        let put = RawClientBufferFromHostBuffer {
+            client, data: src, kind,
+            dims: shape, num_dims: dims.len(), host_buffer_semantics: semantics, device: devices[d]
+        }
+        check_api_error(api, PjrtLib.api_client_buffer_from_host_buffer(api.api_client_buffer_from_host_buffer, mut put))?
+        if put.buffer != 0 { shards.push(put.buffer) }
+        if put.done_with_host_buffer != 0 { wait_event(api, put.done_with_host_buffer)? }
+        if put.buffer == 0 { fail PjrtError.Runtime }
+    }
+    move shards
+}
+
+/// Upload only this host's local shards from a packed `(rows, num_chunks, tail_bytes)` host buffer,
+/// mapping each local device `d` to chunk `slot_to_chunk[d]`.
+priv fn upload_local_pjrt(api: RawApi, client: u64, devices: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, num_chunks: u64, slot_to_chunk: [u64], data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 || devices.is_empty() || devices.len() != slot_to_chunk.len() || num_chunks == 0 { fail PjrtError.InvalidFeed }
+    let kind = pjrt_storage(dtype)?.0
+    let count = devices.len()
+    let plan = shard_plan(dims, layout, dtype)?
+    let width = plan.tail_bytes
+    let shape = if dims.is_empty() { 0u64 } else { raw_zeros(8 * dims.len())? }
+    defer PjrtLib.free(shape)
+    for i in 0..dims.len() { std.ffi.MutPtr.from_raw<u64>(shape).add(i).write(plan.shard_dims[i]) }
+
+    let pinned = staging != 0 && !dims.is_empty()
+    let scratch = if plan.rows > 1 && !pinned { raw_zeros(plan.shard_bytes)? } else { 0u64 }
+    defer PjrtLib.free(scratch)
+    let packed = if pinned { reserve_staging(api, client, staging, plan.shard_bytes)? } else { scratch }
+    let semantics = if pinned { PJRT_HOST_UNTIL_COMPLETE } else { PJRT_HOST_DURING_CALL }
+    let shards = Vec.with_capacity<u64>(count)
+    errdefer destroy_shards(api, shards)
+    for d in 0..count {
+        let chunk = slot_to_chunk[d]
+        if chunk >= num_chunks { fail PjrtError.InvalidFeed }
+        let start = if layout.is_replicated() { data } else { data + chunk * width }
         if packed != 0 {
-            for row in 0..split.rows {
-                let _ = PjrtLib.memcpy(packed + row * width, start + row * global_partitions * width, width)
+            if layout.is_replicated() {
+                let _ = PjrtLib.memcpy(packed, data, plan.shard_bytes)
+            } else {
+                for row in 0..plan.rows {
+                    let _ = PjrtLib.memcpy(packed + row * width, start + row * num_chunks * width, width)
+                }
             }
         }
         let put = RawClientBufferFromHostBuffer {
@@ -189,34 +428,101 @@ priv fn row_major_layout(rank: u64) -> u64 needs { PjrtLib, std.Unsafe } fails {
     layout
 }
 
-priv fn download_pjrt(api: RawApi, client: u64, shards: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    if data == 0 { fail PjrtError.InvalidFeed }
-    if axis >= 0 && shards.len() != global_partitions {
+priv fn download_pjrt(api: RawApi, client: u64, shards: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 || shards.is_empty() { fail PjrtError.InvalidFeed }
+    let replicated = layout.is_replicated()
+    if !replicated && shards.len() != layout.total_partitions() {
         std.sys.Stdio.eprintln("cannot read globally sharded tensor locally across multiple hosts")
         fail PjrtError.InvalidFeed
     }
     let kind = pjrt_storage(dtype)?.0
-    let split = pjrt_split(dims, axis, global_partitions, dtype)?
-    let count = if axis == -1 { 1u64 } else { shards.len() }
-    let width = split.bytes / split.rows
-    let layout = row_major_layout(dims.len())?
-    defer PjrtLib.free(layout)
-    let scratch = if split.rows > 1 { raw_zeros(split.bytes)? } else { 0u64 }
+    let plan = shard_plan(dims, layout, dtype)?
+    let count = if replicated { 1u64 } else { shards.len() }
+    let host_layout = row_major_layout(dims.len())?
+    defer PjrtLib.free(host_layout)
+    let needs_unpack = plan.last_sharded > 0
+    let scratch = if needs_unpack { raw_zeros(plan.shard_bytes)? } else { 0u64 }
     defer PjrtLib.free(scratch)
-    let packed = if staging != 0 && !dims.is_empty() && axis == -1 {
-        reserve_staging(api, client, staging, split.bytes)?
+    let packed = if staging != 0 && !dims.is_empty() && replicated {
+        reserve_staging(api, client, staging, plan.shard_bytes)?
     } else { scratch }
     for d in 0..count {
-        validate_shard(api, shards[d], dims, split, kind)?
-        let start = data + d * width
+        validate_shard(api, shards[d], plan, kind)?
+        let dst = if packed != 0 {
+            packed
+        } else if plan.last_sharded == 0 {
+            let coords = mesh_coords(layout.mesh_sizes, d)
+            let m = layout.dim_mesh[0].to_u64()
+            data + coords[m] * plan.shard_dims[0] * plan.global_strides[0]
+        } else {
+            data
+        }
         let copy = RawBufferToHostBuffer {
-            src: shards[d], host_layout: layout, dst: if packed == 0 { start } else { packed }, dst_size: split.bytes
+            src: shards[d], host_layout, dst, dst_size: plan.shard_bytes
         }
         check_api_error(api, PjrtLib.api_buffer_to_host_buffer(api.api_buffer_to_host_buffer, mut copy))?
         wait_event(api, copy.event)?
         if packed != 0 {
-            for row in 0..split.rows {
-                let _ = PjrtLib.memcpy(start + row * count * width, packed + row * width, width)
+            copy_shard_bytes(data, packed, layout, plan, d, false)
+        }
+    }
+}
+
+/// Download each local shard into contiguous `shard_bytes` slices (one per local device).
+priv fn download_raw_shards(api: RawApi, client: u64, shards: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, dtype: str, staging: u64) -> (Vec<u8>, u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if shards.is_empty() { fail PjrtError.InvalidFeed }
+    let kind = pjrt_storage(dtype)?.0
+    let plan = shard_plan(dims, layout, dtype)?
+    let host_layout = row_major_layout(dims.len())?
+    defer PjrtLib.free(host_layout)
+    let count = if layout.is_replicated() { 1u64 } else { shards.len() }
+    let total = count * plan.shard_bytes
+    let addr = raw_zeros(total)?
+    defer PjrtLib.free(addr)
+    let _ = staging
+    for d in 0..count {
+        validate_shard(api, shards[d], plan, kind)?
+        let copy = RawBufferToHostBuffer {
+            src: shards[d], host_layout, dst: addr + d * plan.shard_bytes, dst_size: plan.shard_bytes
+        }
+        check_api_error(api, PjrtLib.api_buffer_to_host_buffer(api.api_buffer_to_host_buffer, mut copy))?
+        wait_event(api, copy.event)?
+    }
+    let out = Vec.filled<u8>(total, 0)
+    let _ = PjrtLib.copy_to_bytes(mut out, addr, total)
+    (move out, plan.shard_bytes)
+}
+
+/// Download only this host's local shards into a host buffer of size `local_count * plan.shard_bytes`,
+/// preserving row-major order over `(rows, local_count, tail_bytes)`.
+priv fn download_local_pjrt(api: RawApi, client: u64, shards: Vec<u64>, dims: Vec<u64>, layout: BufferLayout, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 || shards.is_empty() { fail PjrtError.InvalidFeed }
+    let kind = pjrt_storage(dtype)?.0
+    let plan = shard_plan(dims, layout, dtype)?
+    let count = if layout.is_replicated() { 1u64 } else { shards.len() }
+    let width = plan.tail_bytes
+    let host_layout = row_major_layout(dims.len())?
+    defer PjrtLib.free(host_layout)
+    let scratch = if plan.rows > 1 { raw_zeros(plan.shard_bytes)? } else { 0u64 }
+    defer PjrtLib.free(scratch)
+    let packed = if staging != 0 && !dims.is_empty() && layout.is_replicated() {
+        reserve_staging(api, client, staging, plan.shard_bytes)?
+    } else { scratch }
+    for d in 0..count {
+        validate_shard(api, shards[d], plan, kind)?
+        let start = data + d * width
+        let copy = RawBufferToHostBuffer {
+            src: shards[d], host_layout, dst: if packed == 0 { start } else { packed }, dst_size: plan.shard_bytes
+        }
+        check_api_error(api, PjrtLib.api_buffer_to_host_buffer(api.api_buffer_to_host_buffer, mut copy))?
+        wait_event(api, copy.event)?
+        if packed != 0 {
+            if layout.is_replicated() {
+                let _ = PjrtLib.memcpy(data, packed, plan.shard_bytes)
+            } else {
+                for row in 0..plan.rows {
+                    let _ = PjrtLib.memcpy(start + row * count * width, packed + row * width, width)
+                }
             }
         }
     }

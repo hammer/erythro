@@ -10,6 +10,7 @@ pub struct BytesSource {
     held: Vec<i32>
     train: Vec<i32>
     batch_size: u64
+    length: u64
     steps: u64
 }
 
@@ -54,7 +55,7 @@ pub fn open_source(m: hemax.Llama, t: hemax.NativeTrial) -> BatchSource needs { 
             std.sys.Stdio.eprintln("training and held-out files share a sequence")
             fail hemax.DataError.InvalidData
         }
-        return .Bytes(BytesSource { held: move held, train: move train, batch_size: size, steps: t.steps })
+        return .Bytes(BytesSource { held: move held, train: move train, batch_size: size, length: m.length, steps: t.steps })
     }
     .Synthetic(SyntheticSource { model: m.clone(), data_seed: t.data_seed, steps: t.steps })
 }
@@ -77,6 +78,29 @@ pub fn BatchSource.train_step(s: BatchSource, step: u64) -> corpus.TokenBatch ne
             corpus.TokenBatch { tokens: src.train.slice(start, start + src.batch_size) }
         }
         .Tokens(ts) => ts.train_batch(step)?
+    }
+}
+
+/// Materialize only this host's sharded rows for 1-indexed `step` (`1..=steps`),
+/// packed in `(microbatch, local_slot_index, per_slot_row)` order.
+pub fn BatchSource.train_step_local(s: BatchSource, step: u64, microbatches: u64, global_partitions: u64, slots: [u64]) -> corpus.TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, corpus.CorpusError } {
+    match s {
+        .Synthetic(src) => {
+            let rows = corpus.local_batch_rows(src.model.batch, microbatches, global_partitions, slots)
+            corpus.TokenBatch { tokens: hemax.native_tokens_rows(src.model, step, src.data_seed, rows) }
+        }
+        .Bytes(src) => {
+            let batch = src.batch_size / src.length
+            let rows = corpus.local_batch_rows(batch, microbatches, global_partitions, slots)
+            let base = (step - 1) * src.batch_size
+            let tokens = Vec.with_capacity<i32>(rows.len() * src.length)
+            for row in rows {
+                let start = base + row * src.length
+                for j in 0..src.length { tokens.push(src.train[start + j]) }
+            }
+            corpus.TokenBatch { tokens }
+        }
+        .Tokens(ts) => ts.train_batch_slots(step, microbatches, global_partitions, slots)?
     }
 }
 

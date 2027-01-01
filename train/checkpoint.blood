@@ -80,13 +80,24 @@ priv fn seal_state(mut out: Vec<u8>) {
 }
 
 /// Atomically replace a full training checkpoint after the completed update.
+/// On multi-host clusters with sharded weights (FSDP / 2D DPxEP), every host
+/// calls `save_state` so rank 0 can gather sharded tensors before writing disk.
 pub fn save_state(path: str, identity: str, step: u64, p: hemax.Pjrt, train: hemax.PjrtProgram, state: Map<str, u64>) needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
     let ports = state_ports(train.inputs)?
     if ports.len() != state.len() { fail StorageError.InvalidState }
+    if !p.is_primary() {
+        for idx in 0..ports.len() {
+            let port = ports[idx]
+            let .Some(id) = state.lookup(port.name) else { fail StorageError.InvalidState }
+            let _ = p.read_global_f32(id, port.shape, "ckpt-$step-$idx")?
+        }
+        return
+    }
     let out = state_header(identity, step, ports)?
-    for port in ports {
+    for idx in 0..ports.len() {
+        let port = ports[idx]
         let .Some(id) = state.lookup(port.name) else { fail StorageError.InvalidState }
-        let values = p.read_f32(id, port.shape)?
+        let values = p.read_global_f32(id, port.shape, "ckpt-$step-$idx")?
         add_slot(mut out, port, step, values)?
     }
     seal_state(mut out)
@@ -151,10 +162,7 @@ priv fn inspect_state(data: [u8], identity: str, ports: Vec<hemax.Port>) -> (u64
     (step, move offsets)
 }
 
-/// Restore every parameter and optimizer slot into fresh PJRT buffers.
-pub fn load_state(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProgram) -> (u64, Map<str, u64>) needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
-    let ports = state_ports(train.inputs)?
-    let data = read_checkpoint(path, checkpoint_size(identity, ports))?
+priv fn stage_checkpoint_bytes(data: [u8], identity: str, ports: Vec<hemax.Port>, p: hemax.Pjrt, train: hemax.PjrtProgram) -> (u64, Map<str, u64>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, hemax.PjrtError } {
     let (step, offsets) = inspect_state(data, identity, ports)?
     let state: Map<str, u64> = Map.new()
     for i in 0..ports.len() {
@@ -167,6 +175,72 @@ pub fn load_state(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProg
         state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
     }
     (step, move state)
+}
+
+/// Restore every parameter and optimizer slot into fresh PJRT buffers.
+pub fn load_state(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProgram) -> (u64, Map<str, u64>) needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
+    let ports = state_ports(train.inputs)?
+    let data = read_checkpoint(path, checkpoint_size(identity, ports))?
+    stage_checkpoint_bytes(data, identity, ports, p, train)?
+}
+
+priv fn primary_publish_checkpoint(path: str, identity: str, ports: Vec<hemax.Port>, p: hemax.Pjrt, any_peer_needs: bool) -> (Vec<u8>, u64) needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
+    let published = false
+    errdefer {
+        if !published {
+            let _ = try p.kv_put("hemax/ckpt/status", std.bytes.of_str("err"))
+        }
+    }
+    let data = read_checkpoint(path, checkpoint_size(identity, ports))?
+    let _ = inspect_state(data, identity, ports)?
+    let chunks = if any_peer_needs {
+        p.kv_put_blob("hemax/ckpt/blob", data)?
+    } else {
+        0u64
+    }
+    p.kv_put("hemax/ckpt/status", std.bytes.of_str("ok"))?
+    published = true
+    (move data, chunks)
+}
+
+/// Restore a training checkpoint across all hosts. Non-primary hosts read `path`
+/// locally when present (shared filesystem); otherwise rank 0 distributes verified
+/// checkpoint bytes through the KV coordinator and cleans them up after peer acks.
+pub fn load_state_cluster(path: str, identity: str, p: hemax.Pjrt, train: hemax.PjrtProgram) -> (u64, Map<str, u64>) needs { std.Unsafe, std.sys.Fs, hemax.PjrtLib, std.sys.Stdio } fails { StorageError, std.sys.IoError, hemax.PjrtError } {
+    if p.num_nodes() <= 1 { return load_state(path, identity, p, train)? }
+    let ports = state_ports(train.inputs)?
+    let expected = checkpoint_size(identity, ports)
+    if p.is_primary() {
+        let any_peer_needs = false
+        for rank in 1..p.num_nodes() {
+            let need_key = "hemax/ckpt/need/$rank"
+            let flag = p.kv_get(need_key, 300000)?
+            p.kv_del(need_key)
+            if std.bytes.eq(flag, "1") { any_peer_needs = true }
+        }
+        let (data, chunks) = primary_publish_checkpoint(path, identity, ports, p, any_peer_needs)?
+        for rank in 1..p.num_nodes() {
+            let ack_key = "hemax/ckpt/ack/$rank"
+            let _ = p.kv_get(ack_key, 300000)?
+            p.kv_del(ack_key)
+        }
+        p.kv_del("hemax/ckpt/status")
+        if any_peer_needs { p.kv_del_blob("hemax/ckpt/blob", chunks) }
+        return stage_checkpoint_bytes(data, identity, ports, p, train)?
+    }
+    let has_local = std.sys.Fs.exists(path)?
+    p.kv_put("hemax/ckpt/need/${p.node_id()}", std.bytes.of_str(if has_local { "0" } else { "1" }))?
+    let status = p.kv_get("hemax/ckpt/status", 300000)?
+    if !std.bytes.eq(status, "ok") { fail StorageError.Incompatible }
+    let data = if has_local {
+        read_checkpoint(path, expected)?
+    } else {
+        let (blob, _) = p.kv_get_blob("hemax/ckpt/blob", 300000)?
+        if blob.len() != expected { fail StorageError.Incompatible }
+        move blob
+    }
+    p.kv_put("hemax/ckpt/ack/${p.node_id()}", std.bytes.of_str("1"))?
+    stage_checkpoint_bytes(data, identity, ports, p, train)?
 }
 
 /// Load only model weights from a verified Hemax checkpoint into `prog` (unstacking scanned layers if needed).

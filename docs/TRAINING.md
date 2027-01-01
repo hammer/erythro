@@ -40,7 +40,7 @@ The check verifies the wheel and extracted plugin, probes the driver and shared 
 
 The default recipe requires one visible GPU. By default (`training.autotune: false`), Blood requests deterministic operations and disables GPU autotuning for reproducible research trials. Set `training.autotune: true` to enable XLA GPU autotuning and nondeterministic cuDNN FlashAttention kernels when measuring peak GPU throughput. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
 
-## Local data parallelism
+## Data, FSDP, and 2D expert meshes
 
 To split a single training batch across eight logical CPU devices, run
 
@@ -51,35 +51,39 @@ To split a single training batch across eight logical CPU devices, run
 
 The [recipe](../examples/recipes/mesh.json) trains an MoE on 16 sequences per update. Two microbatches of eight sequences give each partition one sequence at a time. Remove `training.axes` for a one-device control with the same data, seeds and schedule.
 
-- Set `training.axes` to `[{"name":"data","size":8}]` for eight partitions. The global batch must divide evenly by the microbatch count times the partition count. Both arms of a comparison must use the same partition count.
-- Every device holds the full model and optimizer state. The plan reports `resident_state_bytes` per device. Expert routing and balancing use the global microbatch. Route archives preserve the original batch order.
-- Validation runs on the first device with the full held-out batch. The runner currently copies this batch to all devices. A checkpoint saves one copy of the state. Resume with the same topology.
+- **Data parallelism**: set `training.axes` to `[{"name":"data","size":8}]` for eight batch partitions. The global batch must divide evenly by `microbatches × data_size`. Both arms of a comparison must use the same partition count.
+- **FSDP (`training.fsdp: true`)**: shards weights, gradients, and Adam optimizer state across `batch_axis` (`"data"` by default). Sharded checkpoints and `export_hf` gather full parameters automatically across local and remote devices. On 8×H100 NVLink (64M BF16 MoE, batch 64, length 1024, `ragged_experts: true`), enabling `fsdp: true` lowers peak memory from 8.72 GiB to 2.65 GiB (3.29× reduction) while improving step time from 28.47 ms to 27.18 ms (2.41M tok/s).
+- **2D `(data, expert)` meshes**: set `training.axes` to `[{"name":"data","size":4},{"name":"expert","size":2}]` (optionally with `fsdp: true`) to shard routed expert banks along `"expert"` while splitting the batch along `"data"`. The expert count must divide evenly by the `"expert"` axis size.
+- **Overlapped microbatch all-reduce**: when `microbatches > 1` on a mesh with a batch axis, Hemax accumulates microbatches `0..M-2` locally inside `sdy.manual_computation` with zero in-loop gradient collectives, then peels the final microbatch and emits per-parameter `stablehlo.all_reduce` at each gradient producer so XLA schedules async `all-reduce-start`/`all-reduce-done` collectives alongside earlier layers' backward compute. On 8×H100 NVLink, `microbatches: 2` runs at 29.12 ms/step versus 28.47 ms/step for `microbatches: 1` (2.3% overhead).
+- Validation executes on the partitioned mesh and reports the global held-out loss. Route archives preserve the original global batch order. Resume with the same topology.
 
 We checked the same MoE workload on one, two and eight H100s. The [results](https://github.com/hammer/hemax/issues/13) include expert choices and checkpoint restart. This small batch tests correctness. To train on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`.
 
-### Multi-host data parallelism
+### Multi-host training
 
-`train-cuda` and `compare-cuda` also run data-parallel meshes across multiple physical servers using OpenXLA's distributed PJRT client and Hemax's embedded TCP key-value coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)). Pass `--coordinator HOST:PORT --node-id N --num-nodes M` on each host (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID` and `HEMAX_NUM_NODES`) with `training.axes` set to the total global GPU count:
+`train-cuda`, `compare-cuda`, and `pipeline-cuda` (as well as their CPU counterparts) run across multiple physical servers using OpenXLA's distributed PJRT client and Hemax's embedded TCP key-value coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)). Pass `--coordinator HOST:PORT --node-id N --num-nodes M` on each host (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID` and `HEMAX_NUM_NODES`) with `training.axes` set to the total global GPU mesh (1D DP, 1D FSDP, or 2D `(data, expert)` with or without FSDP):
 
 ```sh
 # On rank 0 (binds the embedded TCP coordinator on 0.0.0.0:29500)
-./hemax train-cuda .pjrt recipe.json --allow-ffi --out rank0.json \
+./hemax train-cuda .pjrt recipe.json --out rank0.json \
   --coordinator 10.0.0.37:29500 --node-id 0 --num-nodes 4
 
 # On ranks 1..3 (connect to rank 0)
-./hemax train-cuda .pjrt recipe.json --allow-ffi --out rank1.json \
+./hemax train-cuda .pjrt recipe.json --out rank1.json \
   --coordinator 10.0.0.37:29500 --node-id 1 --num-nodes 4
 ```
 
 - Use `--out PATH` to write the JSON report to disk so NCCL diagnostics on stdout do not mix with the report.
 - Prefix the coordinator address with `external://HOST:PORT` to connect all ranks to an already running KV coordinator instead of binding one on rank 0.
-- Only rank 0 writes checkpoints and exported HF weights. Before resuming across multiple hosts, ensure the checkpoint file is readable at the configured path on every host (via shared storage or copying it from rank 0).
+- **Per-rank sharded host data loading**: each host reads, validates, and uploads only its unique local batch shard rows from `TokenStream`, byte, or synthetic sources rather than staging the full global batch on every node.
+- **Automatic checkpoint distribution**: rank 0 gathers sharded parameters and optimizer state and writes checkpoints and exported HF weights. On `resume`, peers load the checkpoint locally when it exists on shared storage; otherwise rank 0 streams the verified checkpoint bytes to peers in 16 MiB chunks over the KV coordinator and deletes the temporary keys after peer acknowledgment (no `scp` or shared filesystem required).
+- **Multi-host route tracing**: when `trace_routes: true` is set, peers gather their local batch slices onto rank 0 through the KV coordinator (deduplicating expert-parallel replicas) so rank 0 writes the same global-batch `step-XXXXXXXX.npz` archive as a single-host run.
 - On cloud VPC clusters without InfiniBand, set `NCCL_SOCKET_IFNAME` to the private interface (for example `eth0`) and tune multi-socket transfer (`NCCL_NSOCKS_PERTHREAD=4 NCCL_SOCKET_NTHREADS=4`).
-- `trace_routes`, `sample`, and `pipeline` currently support single-host execution only.
+- `sample` remains single-host CPU only. See [multi-host pipelines](PIPELINE.md#multi-host-pipelines) for multi-node staged DeepSeek runs.
 
 ## Measure GPU performance
 
-Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head widths divisible by 8 and at most 128, and at most one data axis. DeepSeek MLA on Hopper also accepts [192 query/key channels and 128 value channels](https://docs.nvidia.com/cudnn/operations/Attention/). Run `./hemax probe fmha-check-cuda .pjrt 192 128` on the target host first. It compares the forward output and all three gradients to materialized FP32 causal attention, using the query/key width for scaling. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, linked attention and parameter sharding are unsupported.
+Set `training.cudnn_attention` to `true` for [cuDNN FlashAttention](../core/fmha.blood) on CUDA. Both the forward and backward passes use native calls. Give each row one independent causal sequence. Use BF16, head widths divisible by 8 and at most 128, and a mesh containing at most the batch axis and an optional `expert` axis (with or without `fsdp: true`). DeepSeek MLA on Hopper also accepts [192 query/key channels and 128 value channels](https://docs.nvidia.com/cudnn/operations/Attention/). Run `./hemax probe fmha-check-cuda .pjrt 192 128` on the target host first. It compares the forward output and all three gradients to materialized FP32 causal attention, using the query/key width for scaling. Grouped-query attention expands the key and value heads and sums their gradients. Packed segments, sliding windows, and linked attention are unsupported.
 
 The following checks require a dedicated host. The optional Python drivers use the standard library, select GPUs from index zero and start a fresh Blood process per run. The first two checks need one H100. The last checks one, two and eight GPUs, including a restart on each topology.
 
@@ -244,4 +248,4 @@ Timing fields are monotonic nanoseconds. The update timer covers batch transfer,
 
 To use `hemax_train` in a separate workspace, copy `core/`, `ptx/`, `pjrt/` (including `pjrt/ptx_ffi.c`), `model/`, `tokenizer/`, `corpus/` and `train/` and list them as members in [workspace.blood](../workspace.blood) (add `cuda/` too if you also call the standalone CUDA Driver wrapper). The core, PJRT and model packages expose the `hemax` namespace; `ptx/` exposes `ptx`; `cuda/` exposes `cuda`; `tokenizer/` exposes `tokenizer`; `corpus/` exposes `corpus`; the trainer library uses `hemax_train`. The native trainer also needs a [PJRT installation](PJRT.md).
 
-Data-parallel CUDA training runs across local GPUs or multiple hosts with replicated model state. The [DeepSeek pipeline](PIPELINE.md) splits layers, routed experts and the output vocabulary across local devices on one host.
+Data-parallel, FSDP, and 2D `(data, expert)` CUDA training runs across local GPUs or multiple hosts with sharded host data loading, automatic rank-0 to peer KV checkpoint sync, and multi-host route tracing. The [DeepSeek pipeline](PIPELINE.md) splits layers, routed experts, and optionally the output vocabulary across devices on one host or multiple hosts.

@@ -89,6 +89,162 @@ pub fn kv_shutdown_barrier(kv_client: u64, kv_server: u64, node_id: u64, num_nod
     }
 }
 
+/// Maximum payload chunk transferred in a single KV coordinator frame (16 MiB).
+priv const KV_BLOB_CHUNK: u64 = 16777216u64
+
+pub fn kv_put_bytes(kv_client: u64, key: str, data: [u8]) needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    if kv_client == 0 { fail PjrtError.Runtime }
+    let key_bytes = std.bytes.of_str(key)
+    if PjrtLib.kv_client_put(kv_client, key_bytes, data) != 0 {
+        std.sys.Stdio.eprintln("coordinator put failed for $key")
+        fail PjrtError.Runtime
+    }
+}
+
+pub fn kv_get_bytes(kv_client: u64, key: str, timeout_ms: i32) -> Vec<u8> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if kv_client == 0 { fail PjrtError.Runtime }
+    let key_bytes = std.bytes.of_str(key)
+    let ptr = 0u64
+    let len = 0u64
+    let st = PjrtLib.kv_client_get(kv_client, key_bytes, timeout_ms, mut ptr, mut len)
+    if st != 0 {
+        if ptr != 0 { PjrtLib.free(ptr) }
+        std.sys.Stdio.eprintln("coordinator get failed or timed out for $key")
+        fail PjrtError.Runtime
+    }
+    let out = Vec.filled<u8>(len, 0)
+    if len > 0 && ptr != 0 {
+        let _ = PjrtLib.copy_to_bytes(mut out, ptr, len)
+    }
+    if ptr != 0 { PjrtLib.free(ptr) }
+    out
+}
+
+pub fn kv_del_key(kv_client: u64, key: str) needs { PjrtLib } {
+    if kv_client == 0 { return }
+    let key_bytes = std.bytes.of_str(key)
+    let _ = PjrtLib.kv_client_del(kv_client, key_bytes)
+}
+
+/// Store an arbitrarily large binary payload as 16 MiB chunks in the KV store.
+/// Returns the chunk count so callers can clean up with `kv_del_blob`.
+pub fn kv_put_blob(kv_client: u64, prefix: str, data: [u8]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    let total = data.len()
+    let chunks = if total == 0 { 0u64 } else { (total + KV_BLOB_CHUNK - 1) / KV_BLOB_CHUNK }
+    for i in 0..chunks {
+        let start = i * KV_BLOB_CHUNK
+        let end = std.num.min(total, start + KV_BLOB_CHUNK)
+        kv_put_bytes(kv_client, "$prefix/c/$i", data[start..end])?
+    }
+    let meta = Vec.with_capacity<u8>(16)
+    meta.push_u64_le(total)
+    meta.push_u64_le(chunks)
+    kv_put_bytes(kv_client, "$prefix/meta", meta)?
+    chunks
+}
+
+/// Receive a chunked binary payload written by `kv_put_blob` and return `(bytes, chunks)`.
+pub fn kv_get_blob(kv_client: u64, prefix: str, timeout_ms: i32) -> (Vec<u8>, u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let meta = kv_get_bytes(kv_client, "$prefix/meta", timeout_ms)?
+    if meta.len() != 16 { fail PjrtError.Runtime }
+    let total = std.bytes.load_u64_le(meta, 0)
+    let chunks = std.bytes.load_u64_le(meta, 8)
+    let out = Vec.with_capacity<u8>(total)
+    for i in 0..chunks {
+        let part = kv_get_bytes(kv_client, "$prefix/c/$i", timeout_ms)?
+        out.push_bytes(part)
+    }
+    if out.len() != total { fail PjrtError.Runtime }
+    (move out, chunks)
+}
+
+/// Delete a chunked payload written by `kv_put_blob` to release coordinator memory.
+pub fn kv_del_blob(kv_client: u64, prefix: str, chunks: u64) needs { PjrtLib } {
+    kv_del_key(kv_client, "$prefix/meta")
+    for i in 0..chunks { kv_del_key(kv_client, "$prefix/c/$i") }
+}
+
+/// Standalone linear TCP coordinator handle for multi-host pipelines and tests.
+pub linear struct KvSession {
+    priv server: u64
+    priv client: u64
+    priv node_id: u64
+    priv num_nodes: u64
+}
+
+pub fn open_kv_session(cluster: ClusterConfig) -> KvSession needs { PjrtLib, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if cluster.num_nodes == 0 || cluster.node_id >= cluster.num_nodes {
+        std.sys.Stdio.eprintln("expected 0 <= node_id < num_nodes")
+        fail PjrtError.InvalidTrial
+    }
+    if cluster.num_nodes == 1 {
+        return KvSession { server: 0, client: 0, node_id: 0, num_nodes: 1 }
+    }
+    let (external, host, port) = parse_coordinator_addr(cluster.coordinator)?
+    let server = 0u64
+    if cluster.node_id == 0 && !external {
+        let bound = 0u32
+        server = PjrtLib.kv_server_start(c"0.0.0.0", port, mut bound)
+        if server == 0 {
+            std.sys.Stdio.eprintln("could not bind coordinator on port $port")
+            fail PjrtError.Runtime
+        }
+    }
+    let client = PjrtLib.kv_client_new(std.ffi.CStr.from_str(host)?, port)
+    if client == 0 {
+        if server != 0 { PjrtLib.kv_server_stop(server) }
+        std.sys.Stdio.eprintln("could not create coordinator client for $host:$port")
+        fail PjrtError.Runtime
+    }
+    KvSession { server, client, node_id: cluster.node_id, num_nodes: cluster.num_nodes }
+}
+
+pub fn KvSession.node_id(s: KvSession) -> u64 { s.node_id }
+pub fn KvSession.num_nodes(s: KvSession) -> u64 { s.num_nodes }
+pub fn KvSession.is_primary(s: KvSession) -> bool { s.node_id == 0 }
+
+pub fn KvSession.barrier(s: KvSession, phase: str, timeout_ms: i32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_barrier(s.client, phase, s.node_id, s.num_nodes, timeout_ms)?
+}
+
+pub fn KvSession.put(s: KvSession, key: str, data: [u8]) needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    kv_put_bytes(s.client, key, data)?
+}
+
+pub fn KvSession.get(s: KvSession, key: str, timeout_ms: i32) -> Vec<u8> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_get_bytes(s.client, key, timeout_ms)?
+}
+
+pub fn KvSession.del(s: KvSession, key: str) needs { PjrtLib } {
+    kv_del_key(s.client, key)
+}
+
+pub fn KvSession.put_blob(s: KvSession, prefix: str, data: [u8]) -> u64 needs { PjrtLib, std.sys.Stdio } fails { PjrtError } {
+    kv_put_blob(s.client, prefix, data)?
+}
+
+pub fn KvSession.get_blob(s: KvSession, prefix: str, timeout_ms: i32) -> (Vec<u8>, u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_get_blob(s.client, prefix, timeout_ms)?
+}
+
+pub fn KvSession.del_blob(s: KvSession, prefix: str, chunks: u64) needs { PjrtLib } {
+    kv_del_blob(s.client, prefix, chunks)
+}
+
+pub fn close_kv_session(move s: KvSession) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
+    match s {
+        KvSession { server, client, node_id, num_nodes } => {
+            if client != 0 {
+                if (try kv_shutdown_barrier(client, server, node_id, num_nodes, 30000)) is .Err(_) {
+                    std.sys.Stdio.eprintln("coordinator shutdown barrier failed")
+                }
+                PjrtLib.kv_client_free(client)
+            }
+            if server != 0 { PjrtLib.kv_server_stop(server) }
+        }
+    }
+}
+
 /// Exercise the embedded TCP KV coordinator, binary payloads, timeouts, and barriers locally.
 pub fn check_kv_store_local() needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     let port = 0u32
@@ -140,4 +296,15 @@ pub fn check_kv_store_local() needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails
     assert PjrtLib.kv_client_put(c0, s0, one) == 0
     kv_shutdown_barrier(c1, 0, 1, 2, 2000)?
     kv_shutdown_barrier(c0, srv, 0, 2, 2000)?
+
+    // Delete removes keys and chunked blobs round-trip cleanly.
+    assert PjrtLib.kv_client_del(c0, bin_key) == 0
+    assert PjrtLib.kv_client_try_get(c1, bin_key, mut out_ptr, mut out_len) == 1
+    let blob: Vec<u8> = [1, 2, 3, 0, 255, 42, 99]
+    let chunks = kv_put_blob(c0, "test/blob", blob)?
+    let (got_blob, got_chunks) = kv_get_blob(c1, "test/blob", 2000)?
+    assert got_blob == blob && got_chunks == chunks
+    kv_del_blob(c0, "test/blob", chunks)
+    let meta_key = std.bytes.of_str("test/blob/meta")
+    assert PjrtLib.kv_client_try_get(c1, meta_key, mut out_ptr, mut out_len) == 1
 }

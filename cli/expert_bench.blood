@@ -80,7 +80,7 @@ priv fn expert_feed(p: Pjrt, program: PjrtProgram, c: ExpertProbe, load: str) ->
                 if id < 0 || id >= c.experts.to_i32() { fail PjrtError.InvalidFeed }
             }
         }
-        feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
+        feed.insert(port.name.clone(), p.put_bytes_layout(port.shape, data, program.input_layout(i), port.dtype)?)
     }
     feed
 }

@@ -42,7 +42,7 @@ priv fn arrays_main(dir: str) needs { std.sys.Stdio, std.mem.Arena, std.Unsafe, 
         for i in 0..program.inputs.len() {
             let port = program.inputs[i]
             let data = read_array(pjrt_byte_count(port.shape, port.dtype)?)?
-            feed.insert(port.name.clone(), p.put_bytes(port.shape, data, program.input_axis(i), port.dtype)?)
+            feed.insert(port.name.clone(), p.put_bytes_layout(port.shape, data, program.input_layout(i), port.dtype)?)
         }
         let results = p.execute(program, feed)?
         for port in program.outputs {

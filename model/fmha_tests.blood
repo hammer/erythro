@@ -9,7 +9,7 @@ test "cuDNN requires one BF16 causal row per example and at most one data axis" 
     t.axes = [Axis { name: "data", size: 2 }]
     assert t.validation_error() is .None
     t.fsdp = true
-    expect_error(t, "fsdp")
+    assert t.validation_error() is .None
     t.fsdp = false
     t.axes.push(Axis { name: "model", size: 2 })
     expect_error(t, "batch axis")
@@ -27,18 +27,28 @@ test "cuDNN requires one BF16 causal row per example and at most one data axis" 
 }
 
 test "cuDNN partitions each microbatch before constructing custom call metadata" {
+    let single = Training { cudnn_attention: true, microbatches: 1, batch_axis: "examples",
+        axes: [Axis { name: "examples", size: 2 }],
+        model: Llama { batch: 12, length: 128, layers: 1, width: 256, hidden: 256 }
+    }
+    let single_train = provide { Trace.Local } { single.compile() }
+    assert single_train.mlir.split("sdy.manual_computation(").len() == 3
+    assert single_train.mlir.contains(r#"manual_axes={"examples"}"#)
+    assert single_train.mlir.contains("tensor<6x4x128xf32>")
+    assert single_train.mlir.contains("tensor<12x4x128xf32>")
+
     let t = Training { cudnn_attention: true, microbatches: 2, batch_axis: "examples",
         axes: [Axis { name: "examples", size: 2 }],
         model: Llama { batch: 12, length: 128, layers: 1, width: 256, hidden: 256 }
     }
     let train = provide { Trace.Local } { t.compile() }
     let score = provide { Trace.Local } { t.score() }
-    assert train.mlir.split("sdy.manual_computation(").len() == 3
+    assert train.mlir.split("sdy.manual_computation(").len() == 2
     assert train.mlir.contains(r#"manual_axes={"examples"}"#)
     assert train.mlir.contains("tensor<3x4x128xf32>")
-    assert train.mlir.contains("tensor<6x4x128xf32>")
+    assert train.mlir.contains("stablehlo.all_reduce")
     let decoded = train.mlir.replace("\\22", "\"")
-    assert decoded.split(r#""dimensions":["3","4","128","128"]"#).len() == 3
+    assert decoded.split(r#""dimensions":["3","4","128","128"]"#).len() == 5
     assert !score.mlir.contains("sdy.manual_computation(")
     assert score.mlir.contains("tensor<12x4x128xf32>")
 }

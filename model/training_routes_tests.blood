@@ -19,8 +19,10 @@ test "route traces require real unrolled assignments for the complete training b
         }
     }
     c.fsdp = true
-    expect_error(c, "fsdp")
+    assert c.validation_error() is .None
     c.fsdp = false
+    c.axes.push(Axis { name: "model", size: 2 })
+    expect_error(c, "batch axis")
     c.axes = []
     c.microbatches = 2
     c.model.batch = 4

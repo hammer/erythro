@@ -41,7 +41,6 @@ pub enum Precision { Full, Mixed, MixedUpcast }
 @derive(Copy)
 priv enum OutputMode { Update, Sample }
 
-@derive(Copy)
 priv struct Vanilla {
     mult: Tensor
     backward: DType
@@ -52,14 +51,16 @@ priv struct Vanilla {
     linked_loss: bool
     linked_embedding: bool
     linked_experts: bool = false
+    ragged_experts: bool = false
     expert_parallel: u64 = 1
+    ep_batch_axis: str = ""
     audit: bool
     trace_routes: bool = false
     balance: f32 = 0.0
+    dp_size: u64 = 1
     output: OutputMode = .Update
 }
 
-@derive(Copy)
 priv enum Recipe { Llama, Vanilla(Vanilla) }
 
 priv struct Parameters {
@@ -208,9 +209,10 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
         }
         if config.balance > 0.0 {
             let objective = if deepseek {
-                sequence_balance(logits.softmax(), ids, c.batch)
+                let raw = sequence_balance(logits.softmax(), ids, c.batch)
+                if config.dp_size > 1 { raw.scale(1.0 / config.dp_size.to_f32()) } else { raw }
             } else {
-                balance_objective(logits.softmax(), ids)
+                balance_objective_dp(logits.softmax(), ids, config.dp_size)
             }
             bank.balance_terms.push(objective.scale(config.balance))
             if deepseek && config.trace_routes && config.audit {
@@ -219,14 +221,19 @@ priv fn feed_forward(c: Llama, mut bank: Parameters, index: u64, path: str, h: T
         }
     }
     let linked = match bank.recipe { .Vanilla(config) => config.linked_experts, .Llama => false }
+    let ragged = match bank.recipe { .Vanilla(config) => config.ragged_experts, .Llama => false }
     let owners = match bank.recipe { .Vanilla(config) => config.expert_parallel, .Llama => 1u64 }
+    let ep_dp = match bank.recipe { .Vanilla(config) => config.ep_batch_axis.clone(), .Llama => "" }
     let branch = if owners > 1 {
-        // Keep the shared MLP and residual reductions replicated across a
-        // pipeline stage. The standalone probe has sharded activation ports.
-        let original = x.constrain(["", ""])
-        tiled_swiglu(original, ids, scale, gate, up, down, linked, owners).constrain(["", ""])
+        // Keep the shared MLP and residual reductions replicated across expert
+        // ranks (and sharded on the batch axis for 2D DPxEP meshes).
+        let row_sh: Vec<str> = [ep_dp.clone(), ""]
+        let original = x.constrain(row_sh)
+        tiled_swiglu(original, ids, scale, gate, up, down, linked, owners, ep_dp).constrain(row_sh)
     } else if linked {
-        tiled_swiglu(x, ids, scale, gate, up, down, true, 1)
+        tiled_swiglu(x, ids, scale, gate, up, down, true, 1, "")
+    } else if ragged {
+        tiled_swiglu(x, ids, scale, gate, up, down, false, 1, "")
     } else {
         sparse_swiglu(x, ids, scale, gate, up, down)
     }
@@ -397,7 +404,8 @@ priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, token
             bank.trace_outputs.push(labels.named("labels"))
             bank.trace_outputs.push(scores.named("logits"))
         }
-        cross_entropy(scores, labels, weights, z_loss)
+        let dp_reduce = match recipe { .Vanilla(cfg) => cfg.dp_size > 1, .Llama => false }
+        cross_entropy_dp(scores, labels, weights, z_loss, dp_reduce)
     }
     (logits, loss)
 }
@@ -419,7 +427,7 @@ priv fn forward_pass(c: Llama, precision: Precision, recipe: Recipe, z_loss: f32
     let pos = iota(shape, 1)
     let compute: DType = if precision is .Full { .F32 } else { .BF16 }
     let scores: DType = if precision is .Mixed { .BF16 } else { .F32 }
-    let bank = Parameters { recipe, compute, scores, names: [], values: [] }
+    let bank = Parameters { recipe: recipe.clone(), compute, scores, names: [], values: [] }
     let sample = match recipe { .Vanilla(config) => config.output is .Sample, .Llama => false }
     if sample {
         bank.trace_outputs.push(weights.named("target_weights"))
@@ -480,8 +488,12 @@ priv fn score_program(c: Training) -> Program needs { Trace } {
 priv fn score_outputs(c: Training, examples: bool) -> Program needs { Trace } {
     assert c.validation_error() is .None
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let ep = if c.fsdp || c.axes.len() > 1 { c.expert_axis_size() } else { 1u64 }
+    let ep_dp = if ep > 1 { c.batch_axis.clone() } else { "" }
     let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
-        linked: false, cudnn: c.cudnn_attention, linked_loss: false, linked_embedding: false, audit: false }
+        linked: false, cudnn: c.cudnn_attention, ragged_experts: c.ragged_experts,
+        expert_parallel: ep, ep_batch_axis: ep_dp,
+        linked_loss: false, linked_embedding: false, audit: false }
     let forward = forward_pass(c.model, compute, .Vanilla(v), 0.0)
     let outputs: Vec<Output> = [forward.loss.named("loss")]
     if c.audit {
@@ -499,6 +511,7 @@ priv fn score_outputs(c: Training, examples: bool) -> Program needs { Trace } {
     }
     let p = freeze(outputs)
     p.precision = c.precision.clone()
+    p.ragged_experts = c.ragged_experts
     p
 }
 

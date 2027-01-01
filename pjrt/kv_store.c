@@ -28,6 +28,7 @@ enum {
   KV_OP_PUT = 1,
   KV_OP_GET = 2,
   KV_OP_TRY_GET = 3,
+  KV_OP_DEL = 4,
 };
 
 enum {
@@ -228,6 +229,21 @@ static int kv_put_locked(KvServer* srv, const uint8_t* key, size_t key_len,
   return 0;
 }
 
+static void kv_del_locked(KvServer* srv, const uint8_t* key, size_t key_len) {
+  KvEntry** link = &srv->head;
+  while (*link != NULL) {
+    KvEntry* e = *link;
+    if (e->key_len == key_len && (key_len == 0 || memcmp(e->key, key, key_len) == 0)) {
+      *link = e->next;
+      free(e->key);
+      free(e->val);
+      free(e);
+      return;
+    }
+    link = &e->next;
+  }
+}
+
 static void kv_send_reply(int fd, uint8_t status, const uint8_t* val, uint32_t val_len) {
   uint8_t hdr[5];
   hdr[0] = status;
@@ -326,6 +342,11 @@ static void* kv_handle_connection(void* arg) {
     pthread_mutex_unlock(&srv->mu);
     kv_send_reply(fd, status, copy, status == KV_STATUS_OK ? copy_len : 0);
     free(copy);
+  } else if (op == KV_OP_DEL) {
+    pthread_mutex_lock(&srv->mu);
+    kv_del_locked(srv, key, key_len);
+    pthread_mutex_unlock(&srv->mu);
+    kv_send_reply(fd, KV_STATUS_OK, NULL, 0);
   } else {
     kv_send_reply(fd, KV_STATUS_ERROR, NULL, 0);
   }
@@ -637,6 +658,11 @@ int32_t hemax_kv_client_try_get(uint64_t handle, const uint8_t* key, size_t key_
     if (out_len) *out_len = (uint64_t)len;
   }
   return (int32_t)st;
+}
+
+int32_t hemax_kv_client_del(uint64_t handle, const uint8_t* key, size_t key_len) {
+  KvClient* c = (KvClient*)(uintptr_t)handle;
+  return (int32_t)kv_rpc(c, KV_OP_DEL, 0, key, key_len, NULL, 0, NULL, NULL);
 }
 
 static void hemax_kv_value_deleter(char* value) {

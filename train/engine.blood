@@ -98,37 +98,160 @@ priv fn trace_path(directory: str, step: u64) -> str {
 
 // Read the graph's actual pre-update assignments. A dense prefix has no routes.
 priv fn dump_routes(p: hemax.Pjrt, m: hemax.Llama, count: u64, result: Map<str, u64>, path: str) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+    dump_routes_step(p, m, count, result, path, 0)?
+}
+
+priv fn scatter_route_packet(
+    slots: [u64],
+    local_ids: [i32],
+    local_gates: [f32],
+    num_layers: u64,
+    rows: u64,
+    global_parts: u64,
+    width_elems: u64,
+    allow_replicas: bool,
+    mut seen: Vec<bool>,
+    mut global_ids: Vec<i32>,
+    mut global_gates: Vec<f32>,
+) fails { StorageError } {
+    let local_count = slots.len()
+    let local_layer_elems = rows * local_count * width_elems
+    let global_layer_elems = rows * global_parts * width_elems
+    if local_ids.len() != num_layers * local_layer_elems || local_gates.len() != num_layers * local_layer_elems {
+        fail StorageError.InvalidRoutes
+    }
+    for d in 0..local_count {
+        let slot = slots[d]
+        if slot >= global_parts || (!allow_replicas && seen[slot]) { fail StorageError.InvalidRoutes }
+        seen[slot] = true
+    }
+    for l in 0..num_layers {
+        let src_layer = l * local_layer_elems
+        let dst_layer = l * global_layer_elems
+        for row in 0..rows {
+            for d in 0..local_count {
+                let slot = slots[d]
+                let src_base = src_layer + (row * local_count + d) * width_elems
+                let dst_base = dst_layer + (row * global_parts + slot) * width_elems
+                for off in 0..width_elems {
+                    global_ids[dst_base + off] = local_ids[src_base + off]
+                    global_gates[dst_base + off] = local_gates[src_base + off]
+                }
+            }
+        }
+    }
+}
+
+priv fn dump_routes_step(p: hemax.Pjrt, m: hemax.Llama, count: u64, result: Map<str, u64>, path: str, step: u64) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let k = m.variants.moe_top_k
     let first = m.variants.moe_dense_layers
+    let num_layers = m.layers - first
     let shape: Vec<u64> = [m.batch, m.length, k]
     if count > 1 { shape = [count, m.batch / count, m.length, k] }
-    let ids: Vec<i32> = []
-    let gates: Vec<f32> = []
+    if p.num_nodes() <= 1 {
+        let ids: Vec<i32> = []
+        let gates: Vec<f32> = []
+        for i in first..m.layers {
+            let layer = "model.layers.$i.mlp"
+            let experts = p.read_i32(hemax.get_buffer(result, "$layer.routes")?, shape)?
+            let weights = p.read_f32(hemax.get_buffer(result, "$layer.gates")?, shape)?
+            for id in experts {
+                if id < 0 || id.to_u64() >= m.variants.moe_experts { fail StorageError.InvalidRoutes }
+                ids.push(id)
+            }
+            for weight in weights { gates.push(weight) }
+        }
+        save_routes(path, [num_layers, m.batch, m.length, k], ids, gates)?
+        return
+    }
+    let first_buf = hemax.get_buffer(result, "model.layers.$first.mlp.routes")?
+    let layout = p.buffer_layout(first_buf)?
+    let (global_parts, unique_coords, slot_to_chunk) = layout.single_axis_chunks(p.local_slots())?
+    let allow_replicas = layout.total_partitions() > global_parts
+    let slots = [unique_coords[c] for c in slot_to_chunk]
+    let local_ids: Vec<i32> = []
+    let local_gates: Vec<f32> = []
     for i in first..m.layers {
         let layer = "model.layers.$i.mlp"
-        let experts = p.read_i32(hemax.get_buffer(result, "$layer.routes")?, shape)?
-        let weights = p.read_f32(hemax.get_buffer(result, "$layer.gates")?, shape)?
+        let experts = p.read_local_i32(hemax.get_buffer(result, "$layer.routes")?, shape)?
+        let weights = p.read_local_f32(hemax.get_buffer(result, "$layer.gates")?, shape)?
         for id in experts {
             if id < 0 || id.to_u64() >= m.variants.moe_experts { fail StorageError.InvalidRoutes }
-            ids.push(id)
+            local_ids.push(id)
         }
-        for weight in weights { gates.push(weight) }
+        for weight in weights { local_gates.push(weight) }
     }
-    save_routes(path, [m.layers - first, m.batch, m.length, k], ids, gates)?
+    if !p.is_primary() {
+        let packet = Vec.with_capacity<u8>(8 + slots.len() * 8 + local_ids.len() * 8)
+        packet.push_u64_le(slots.len())
+        for slot in slots { packet.push_u64_le(slot) }
+        for id in local_ids { packet.push_u32_le(id.to_u32()) }
+        for w in local_gates { packet.push_u32_le(w.to_bits()) }
+        let _ = p.kv_put_blob("hemax/routes/step-$step/rank-${p.node_id()}", packet)?
+        return
+    }
+    let rows = if count > 1 { count } else { 1u64 }
+    let layer_elems = m.batch * m.length * k
+    if layer_elems % (rows * global_parts) != 0 { fail StorageError.InvalidRoutes }
+    let width_elems = layer_elems / (rows * global_parts)
+    let global_ids = Vec.filled<i32>(num_layers * layer_elems, 0)
+    let global_gates = Vec.filled<f32>(num_layers * layer_elems, 0.0)
+    let seen = Vec.filled<bool>(global_parts, false)
+    scatter_route_packet(slots, local_ids, local_gates, num_layers, rows, global_parts, width_elems, allow_replicas, mut seen, mut global_ids, mut global_gates)?
+    for rank in 1..p.num_nodes() {
+        let prefix = "hemax/routes/step-$step/rank-$rank"
+        let (packet, chunks) = p.kv_get_blob(prefix, 60000)?
+        p.kv_del_blob(prefix, chunks)
+        let reader = std.bytes.Reader.new(packet)
+        let .Some(r_count) = reader.u64_le() else { fail StorageError.InvalidRoutes }
+        let r_slots = Vec.with_capacity<u64>(r_count)
+        for _ in 0..r_count {
+            let .Some(slot) = reader.u64_le() else { fail StorageError.InvalidRoutes }
+            r_slots.push(slot)
+        }
+        let n_elems = num_layers * rows * r_count * width_elems
+        let r_ids = Vec.with_capacity<i32>(n_elems)
+        for _ in 0..n_elems {
+            let .Some(raw) = reader.u32_le() else { fail StorageError.InvalidRoutes }
+            let id = raw.to_i32()
+            if id < 0 || id.to_u64() >= m.variants.moe_experts { fail StorageError.InvalidRoutes }
+            r_ids.push(id)
+        }
+        let r_gates = Vec.with_capacity<f32>(n_elems)
+        for _ in 0..n_elems {
+            let .Some(bits) = reader.u32_le() else { fail StorageError.InvalidRoutes }
+            r_gates.push(std.f32.from_bits(bits))
+        }
+        if reader.pos() != packet.len() { fail StorageError.InvalidRoutes }
+        scatter_route_packet(r_slots, r_ids, r_gates, num_layers, rows, global_parts, width_elems, allow_replicas, mut seen, mut global_ids, mut global_gates)?
+    }
+    for ok in seen {
+        if !ok { fail StorageError.InvalidRoutes }
+    }
+    save_routes(path, [num_layers, m.batch, m.length, k], global_ids, global_gates)?
+}
+
+priv struct LocalShardPlan {
+    local_only: bool = false
+    expected_rows: u64 = 0
+    layout: hemax.BufferLayout = hemax.BufferLayout {}
+    num_chunks: u64 = 1
+    slot_to_chunk: Vec<u64> = []
 }
 
 /// Run a synchronous update. Consume the returned state on the next call.
 /// Timing covers batch transfer, execution, and metric reads, excluding file I/O.
 pub fn Engine.advance(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let staged: Map<str, u64> = Map.new()
-    e.advance_staged(p, mut state, batch, step, routes, mut staged, .None)?
+    let plan = LocalShardPlan { expected_rows: e.training.model.batch }
+    e.advance_staged(p, mut state, batch, step, routes, mut staged, .None, plan)?
 }
 
 // At most one update is in flight. The next batch may upload while it runs,
 // but no donated state can be inspected until the completion event is ready.
-priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>, shard: LocalShardPlan) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let m = e.training.model
-    if batch.tokens.len() != m.batch * m.input_length() || e.training.trace_routes != !routes.is_empty() {
+    if batch.tokens.len() != shard.expected_rows * m.input_length() || e.training.trace_routes != !routes.is_empty() {
         fail hemax.PjrtError.InvalidFeed
     }
     for token in batch.tokens {
@@ -137,17 +260,30 @@ priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>
     let begin = std.sys.Clock.now()
     let feed = state.clone()
     if staged.is_empty() {
-        add_training_batch(p, mut feed, e.training, batch)?
+        if shard.local_only {
+            add_local_training_batch(p, mut feed, e.training, batch, shard.expected_rows, shard.layout, shard.num_chunks, shard.slot_to_chunk)?
+        } else {
+            add_training_batch(p, mut feed, e.training, batch)?
+        }
     } else {
         for key in staged.keys_view() { feed.insert(key.clone(), hemax.get_buffer(staged, key)?) }
         staged = Map.new()
     }
     let pending = p.submit(e.update, feed)?
     if following is .Some(next_batch) {
-        prefetch_native_batch(p, mut staged, feed, e.training, next_batch) catch {
-            err => {
-                let _ = p.finish(move pending)?
-                fail err
+        if shard.local_only {
+            prefetch_local_native_batch(p, mut staged, feed, e.training, next_batch, shard.expected_rows, shard.layout, shard.num_chunks, shard.slot_to_chunk) catch {
+                err => {
+                    let _ = p.finish(move pending)?
+                    fail err
+                }
+            }
+        } else {
+            prefetch_native_batch(p, mut staged, feed, e.training, next_batch) catch {
+                err => {
+                    let _ = p.finish(move pending)?
+                    fail err
+                }
             }
         }
     }
@@ -164,7 +300,7 @@ priv fn Engine.advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>
         let limit = e.training.optimizer.clip
         clip_scale = .Some(if norm > limit { limit / norm } else { 1.0 })
     }
-    if e.training.trace_routes { dump_routes(p, m, e.training.microbatches, result, trace_path(routes, step))? }
+    if e.training.trace_routes { dump_routes_step(p, m, e.training.microbatches, result, trace_path(routes, step), step)? }
     advance_with_batch(p, mut state, result, staged)?
     Step { step, train_loss, learning_rate, gradient_norm, clip_scale, update_ns }
 }
@@ -189,7 +325,7 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
         }
         (0u64, move fresh)
     } else {
-        load_state(r.resume, key, p, e.update) catch {
+        load_state_cluster(r.resume, key, p, e.update) catch {
             StorageError.Incompatible => {
                 std.sys.Stdio.eprintln("incompatible checkpoint: check the graph, kernel contents, trial settings and data")
                 fail StorageError.Incompatible
@@ -205,34 +341,58 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
     let steps: Vec<Step> = []
     let staged: Map<str, u64> = Map.new()
     let pending_batch: Option<corpus.TokenBatch> = .None
+    let tokens_layout = e.update.port_layout("tokens")?
+    let local_only = p.num_nodes() > 1 && !tokens_layout.is_replicated()
+    let (batch_parts, unique_coords, slot_to_chunk) = if local_only {
+        tokens_layout.single_axis_chunks(p.local_slots())?
+    } else {
+        (1u64, Vec.filled<u64>(1, 0), Vec.filled<u64>(1, 0))
+    }
+    let expected_rows = if local_only {
+        r.training.model.batch / batch_parts * unique_coords.len()
+    } else {
+        r.training.model.batch
+    }
+    let shard_plan = LocalShardPlan {
+        local_only, expected_rows, layout: tokens_layout,
+        num_chunks: unique_coords.len(), slot_to_chunk,
+    }
     for i in (start + 1)..=r.end() {
         let current = match std.mem.replace(mut pending_batch, .None) {
             .Some(b) => move b
-            .None => source.train_step(i)?
+            .None => if local_only {
+                source.train_step_local(i, r.training.microbatches, batch_parts, unique_coords)?
+            } else {
+                source.train_step(i)?
+            }
         }
         let validate = r.validate_every > 0 && i % r.validate_every == 0 && i < r.end()
         // Evaluation releases non-state buffers. Start the next pipeline after it.
         let following: Option<corpus.TokenBatch> = if r.prefetch && !validate && i < r.end() {
-            let next_b = source.train_step(i + 1)?
+            let next_b = if local_only {
+                source.train_step_local(i + 1, r.training.microbatches, batch_parts, unique_coords)?
+            } else {
+                source.train_step(i + 1)?
+            }
             pending_batch = .Some(next_b.clone())
             .Some(move next_b)
         } else {
             .None
         }
-        let item = e.advance_staged(p, mut state, current, i, r.routes, mut staged, following)?
+        let item = e.advance_staged(p, mut state, current, i, r.routes, mut staged, following, shard_plan)?
         if first == 0 { first = std.sys.Clock.now() }
         if validate {
             let (loss, _) = e.evaluate(p, state, held)?
             item.validation = .Some(loss)
         }
-        if p.is_primary() && !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
+        if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
             save_state(r.checkpoint, key, i, p, e.update, state)?
         }
         steps.push(item)
     }
     let (loss, expert_counts) = e.evaluate(p, state, held)?
     steps[steps.len() - 1].validation = .Some(loss)
-    if p.is_primary() && !r.export_hf.is_empty() { export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, e.update.inputs, r.training, state)? }
+    if !r.export_hf.is_empty() { export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, e.update.inputs, r.training, state)? }
     p.keep(Map.new())?
     Run { seed, start, initial_loss, loss, steps, expert_counts }
 }
@@ -240,10 +400,6 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
 /// Train one recipe across paired seeds, reusing both executables and streaming batches.
 pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
     check_recipe(r)?
-    if p.num_nodes() > 1 && r.training.trace_routes {
-        std.sys.Stdio.eprintln("trace_routes is not yet supported across multiple hosts")
-        fail hemax.PjrtError.InvalidTrial
-    }
     if p.is_primary() && !r.export_hf.is_empty() && std.sys.Fs.exists(r.export_hf)? {
         std.sys.Stdio.eprintln("export_hf requires a fresh directory")
         fail hemax.PjrtError.InvalidTrial

@@ -19,13 +19,37 @@ pub struct NativeTrial {
 }
 
 pub fn Training.local_partitions(c: Training) -> u64 {
-    if c.axes.is_empty() { 1 } else { c.axes[0].size }
+    let total = 1u64
+    for axis in c.axes { total *= axis.size }
+    total
+}
+
+pub fn Training.batch_axis_size(c: Training) -> u64 {
+    for axis in c.axes {
+        if axis.name == c.batch_axis { return axis.size }
+    }
+    1
+}
+
+pub fn Training.expert_axis_size(c: Training) -> u64 {
+    for axis in c.axes {
+        if axis.name == "expert" && c.batch_axis != "expert" { return axis.size }
+    }
+    1
+}
+
+pub fn Training.has_batch_or_expert_mesh(c: Training) -> bool {
+    if c.axes.len() > 2 { return false }
+    for axis in c.axes {
+        if axis.name != c.batch_axis && axis.name != "expert" { return false }
+    }
+    true
 }
 
 pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     if c.validation_error() is .Some(msg) { return .Some(msg.clone()) }
-    if c.axes.len() > 1 || c.fsdp {
-        return .Some("native training supports one batch axis with replicated model and optimizer state")
+    if !c.has_batch_or_expert_mesh() {
+        return .Some("native training supports at most a batch axis and an optional expert axis")
     }
     if c.runtime_scale { return .Some("native trials require fixed scaling") }
     if kernel_binding_error(c.kernels) is .Some(msg) { return .Some(msg.clone()) }

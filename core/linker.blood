@@ -112,7 +112,8 @@ pub fn link_artifact(a: Artifact, kernels: Vec<Kernel>) -> Result<Artifact, str>
             }
             .Ffi(_, target, options) => {
                 if !valid_symbol(target) { return .Err("invalid FFI target for @$name") }
-                if (name != "embedding_vjp" && !expert_kernel(name)) || a.mesh.is_empty() || (a.mesh.len() == 1 && a.mesh[0].size == 1) {
+                let manual_single = a.mesh.len() == 1 && a.manual_axes.contains(a.mesh[0].name)
+                if (name != "embedding_vjp" && !expert_kernel(name)) || a.mesh.is_empty() || (a.mesh.len() == 1 && a.mesh[0].size == 1) || manual_single {
                     ffi_wrapper(k, target, options)?
                 } else {
                     if !options.layouts.is_empty() || !options.attributes.is_empty() || options.alias is .Some(_) {

@@ -60,7 +60,26 @@ The report separates compilation by stage, synchronized forward and backward gro
 
 ## Use GPUs and save results
 
-Set `CUDA_VISIBLE_DEVICES` to exactly `stages × owners` devices. Use `pipeline-cuda` with the [CUDA plugin](PJRT.md). To enable the optional linked projections, first generate the inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), then wrap that recipe in the outer layout. Review the library and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences and a single seed. It currently uses local expert kernels and one host.
+Set `CUDA_VISIBLE_DEVICES` to the local device count (`(stages / num_nodes) × owners`). Use `pipeline-cuda` with the [CUDA plugin](PJRT.md). Set `training.ragged_experts: true` for zero-FFI `chlo.ragged_dot` expert projections on CUDA, or generate an inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), wrap it in the outer layout, review the library, and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences, and a single seed across one host or multiple hosts.
+
+## Multi-host pipelines
+
+Pass `--coordinator HOST:PORT --node-id N --num-nodes M` (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID`, and `HEMAX_NUM_NODES`) to split pipeline stages across multiple hosts with `hemax pipeline` or `hemax pipeline-cuda`:
+
+```sh
+# Node 0 owns stages 0..1 (4 GPUs with owners=2)
+CUDA_VISIBLE_DEVICES=0,1,2,3 ./hemax pipeline-cuda .pjrt staged.json --out node0.json \
+  --coordinator 10.0.0.37:29500 --node-id 0 --num-nodes 2
+
+# Node 1 owns stages 2..3 (4 GPUs with owners=2)
+CUDA_VISIBLE_DEVICES=0,1,2,3 ./hemax pipeline-cuda .pjrt staged.json --out node1.json \
+  --coordinator 10.0.0.37:29500 --node-id 1 --num-nodes 2
+```
+
+- `stages` must divide evenly by `num_nodes`. Each host opens a local PJRT client with `(stages / num_nodes) × owners` devices and owns contiguous stages `[node × per_node, (node + 1) × per_node)`.
+- Stage hops within a host use zero-copy PJRT device transfers. Boundary activations (`hidden`) and cotangents (`dx`) crossing host boundaries transfer in native compute dtype (`bf16` or `f32`) through Hemax's embedded TCP KV coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)) and are deleted immediately upon receipt.
+- Hosts exchange stage graph fingerprints so checkpoints keep the same global identity across single-host and multi-host runs, and reduce per-step losses and rank-ordered global gradient norms across hosts for exact parity with single-host execution.
+- Each host saves and resumes the checkpoint files (`stage-N.bin`) for its local stages. Verified bit-for-bit on 2-host × 4×H100 (4 stages × 2 EP owners, DeepSeek MLA with `ragged_experts: true` and `cudnn_attention: true`).
 
 For `recipe.checkpoint` and `recipe.resume` supply directories. Each contains a file per stage. Keep the entire set together. Restore verifies the graph, initial weights, prepared batches, schedule and stage number, and rejects inconsistent completed steps. Saving materializes a stage's optimizer state in host memory. Use `recipe.export_hf` with a fresh directory to stream one Hugging Face model from the trained stage owners. Hemax writes the model configuration and parameter file. Retain the matching tokenizer from the original source.
 

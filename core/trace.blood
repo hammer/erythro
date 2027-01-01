@@ -56,6 +56,7 @@ pub enum Primitive {
     Gather(Tensor, Tensor, DType)
     Reorder(Tensor, Tensor, Tensor)
     Scatter(Tensor, Tensor)
+    AllReduceSum(Tensor)
 }
 
 pub struct Equation {
@@ -182,6 +183,11 @@ priv fn unary(op: Unary, x: Tensor) -> Tensor needs { Trace } {
 }
 
 pub fn Tensor.stop(x: Tensor) -> Tensor needs { Trace } { unary(.Stop, x) }
+
+pub fn Tensor.all_reduce_sum(x: Tensor) -> Tensor needs { Trace } {
+    assert x.is_float()
+    bind(.AllReduceSum(x), x.shape(), x.dtype())
+}
 pub fn Tensor.neg(x: Tensor) -> Tensor needs { Trace } { unary(.Neg, x) }
 pub fn Tensor.exp(x: Tensor) -> Tensor needs { Trace } { unary(.Exp, x) }
 pub fn Tensor.log(x: Tensor) -> Tensor needs { Trace } { unary(.Log, x) }

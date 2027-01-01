@@ -66,6 +66,10 @@ priv fn reduction(id: u64, x: Tensor, dims: Vec<u64>, name: str, init: str, dtyp
 }
 
 priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
+    instruction_at(p, id, types, 0)
+}
+
+priv fn instruction_at(p: Program, id: u64, types: Vec<str>, ch_offset: u64) -> str {
     let eq = p.equations[id]
     let elem = spelling(eq.dtype)
     let result = types[id]
@@ -168,17 +172,31 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let sizes: Vec<str> = Vec.filled(axis + 1, "1")
             sizes.push("${eq.shape[k]}")
             let gather_attrs = "dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>"
-            if eq.op is .Reorder(_, _, _) && p.data_axis is .Some(dp) && dp.size > 1 && eq.shape.len() == 2 && eq.shape[0] % dp.size == 0 {
-                let local_n = eq.shape[0] / dp.size
-                let local_x = "tensor<${local_n}x${eq.shape[1]}x$elem>"
-                let local_i = "tensor<${local_n}xi32>"
-                let sh_x = layout_text([dp.name.clone(), ""])
-                let sh_i = layout_text([dp.name.clone()])
-                let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${ids.id}) in_shardings=[$sh_x, $sh_i] out_shardings=[$sh_x] "
-                s.push("manual_axes={${std.json.encode(dp.name)}} (%dp_gx$id: $local_x, %dp_gi$id: $local_i) {\n")
-                s.push("      %dp_gr$id = \"stablehlo.gather\"(%dp_gx$id, %dp_gi$id) <{$gather_attrs}> : ($local_x, $local_i) -> $local_x\n")
-                s.push("      sdy.return %dp_gr$id : $local_x\n    } : (${types[x.id]}, ${types[ids.id]}) -> ($result)")
-                return s
+            if eq.op is .Reorder(_, _, _) && p.data_axis is .Some(dp) && dp.size > 1 {
+                if eq.shape.len() == 2 && eq.shape[0] % dp.size == 0 {
+                    let local_n = eq.shape[0] / dp.size
+                    let local_x = "tensor<${local_n}x${eq.shape[1]}x$elem>"
+                    let local_i = "tensor<${local_n}xi32>"
+                    let sh_x = layout_text([dp.name.clone(), ""])
+                    let sh_i = layout_text([dp.name.clone()])
+                    let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${ids.id}) in_shardings=[$sh_x, $sh_i] out_shardings=[$sh_x] "
+                    s.push("manual_axes={${std.json.encode(dp.name)}} (%dp_gx$id: $local_x, %dp_gi$id: $local_i) {\n")
+                    s.push("      %dp_gr$id = \"stablehlo.gather\"(%dp_gx$id, %dp_gi$id) <{$gather_attrs}> : ($local_x, $local_i) -> $local_x\n")
+                    s.push("      sdy.return %dp_gr$id : $local_x\n    } : (${types[x.id]}, ${types[ids.id]}) -> ($result)")
+                    return s
+                }
+                if eq.shape.len() == 3 && eq.shape[1] % dp.size == 0 {
+                    let local_n = eq.shape[1] / dp.size
+                    let local_x = "tensor<1x${local_n}x${eq.shape[2]}x$elem>"
+                    let local_i = "tensor<1x${local_n}xi32>"
+                    let sh_x = layout_text(["expert", dp.name.clone(), ""])
+                    let sh_i = layout_text(["expert", dp.name.clone()])
+                    let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${ids.id}) in_shardings=[$sh_x, $sh_i] out_shardings=[$sh_x] "
+                    s.push("manual_axes={\"expert\", ${std.json.encode(dp.name)}} (%dp_gx$id: $local_x, %dp_gi$id: $local_i) {\n")
+                    s.push("      %dp_gr$id = \"stablehlo.gather\"(%dp_gx$id, %dp_gi$id) <{$gather_attrs}> : ($local_x, $local_i) -> $local_x\n")
+                    s.push("      sdy.return %dp_gr$id : $local_x\n    } : (${types[x.id]}, ${types[ids.id]}) -> ($result)")
+                    return s
+                }
             }
             return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{$gather_attrs}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
@@ -204,6 +222,17 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             s.push("    }) : ($result, ${types[ids.id]}, ${types[g.id]}) -> $result")
             return s
         }
+        .AllReduceSum(x) => {
+            let .Some(dp) = p.manual_dp else { assert false }
+            let groups = replica_groups_text(dp.groups)
+            let ch = ch_offset + id + 1
+            let s = "%v$id = \"stablehlo.all_reduce\"(%v${x.id}) <{channel_handle = #stablehlo.channel_handle<handle = $ch, type = 1>, replica_groups = $groups, use_global_device_ids}> ({\n"
+            s.push("    ^bb0(%ar_a$id: tensor<$elem>, %ar_b$id: tensor<$elem>):\n")
+            s.push("      %ar_s$id = stablehlo.add %ar_a$id, %ar_b$id : tensor<$elem>\n")
+            s.push("      stablehlo.return %ar_s$id : tensor<$elem>\n")
+            s.push("    }) : ($result) -> $result")
+            return s
+        }
     }
     "%v$id = stablehlo.$body"
 }
@@ -219,6 +248,8 @@ pub struct Artifact {
     mesh: Vec<Axis> = []
     @std.Json(omit_empty)
     declarations: Vec<KernelSignature> = []
+    @std.Json(omit_empty)
+    manual_axes: Vec<str> = []
 }
 
 priv fn port(name: str, eq: Equation) -> Port {
@@ -249,9 +280,13 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
             let symbol = "%v$i"
             if p.accumulation is .Some(fold) {
                 if name is "tokens" | "segments" | "weights" {
-                    symbol = "%arg$i"
-                    arg.shape = prepend(fold.count, eq.shape)
-                    slice_row(mut slices, i, port(name, eq), arg, "%v$i")
+                    symbol = if p.manual_dp is .Some(_) { "%g$i" } else { "%arg$i" }
+                    let local_arg = stacked(port(name, eq), fold.count)
+                    slice_row(mut slices, i, port(name, eq), local_arg, "%v$i")
+                    arg.shape = local_arg.shape.clone()
+                    if p.manual_dp is .Some(dp) { arg.shape[1] *= dp.axis.size }
+                } else if p.manual_dp is .Some(_) && i < fold.end {
+                    symbol = "%g$i"
                 }
             }
             let attrs = if layout is .Some(mesh) { annotate(mut arg, mesh.inputs, mesh) } else { "" }
@@ -281,7 +316,20 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
         let symbol = "%v$i"
         if p.accumulation is .Some(fold) {
             for j in 0..fold.observations.len() {
-                if fold.observations[j].id == i { symbol = "%loop#${fold.sums.len() + 1 + j}" }
+                if fold.observations[j].id == i {
+                    if p.manual_dp is .Some(dp) {
+                        symbol = "%mc#${fold.sums.len() + j}"
+                        if layout is .Some(mesh) {
+                            if mesh.outputs.lookup(out.name) is .Some(obs_axes) {
+                                for k in 0..obs_axes.len() {
+                                    if obs_axes[k] == dp.axis.name { result.shape[k] *= dp.axis.size }
+                                }
+                            }
+                        }
+                    } else {
+                        symbol = "%loop#${fold.sums.len() + 1 + j}"
+                    }
+                }
             }
         }
         let attrs = if layout is .Some(mesh) { annotate(mut result, mesh.outputs, mesh) } else { "" }
@@ -316,10 +364,11 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     }
     let mlir = ""
     for k in declarations { mlir.push(k.declaration()) }
+    mlir.push(ragged_stubs(p))
     mlir.push("  func.func $signature_name($signature) -> ($results) {\n")
     let start: u64 = 0
     if p.accumulation is .Some(fold) {
-        accumulate_batches(mut mlir, p, fold, types, slices)
+        accumulate_batches(mut mlir, p, fold, types, slices, layout)
         start = fold.end
     }
     if call is .Some(kernel) {
@@ -331,7 +380,8 @@ priv fn function_body(p: Program, signature_name: str, layout: Option<Mesh>, cal
     emit_range(mut mlir, p, types, start, p.equations.len())
     if !probes.is_empty() { finite_status(mut mlir, p, types, probes) }
     mlir.push("    return ${std.text.join(names, ", ")} : ${std.text.join(bare, ", ")}\n  }\n")
-    Artifact { inputs, outputs, mlir, declarations }
+    let manual_axes: Vec<str> = if p.manual_dp is .Some(dp) && p.accumulation is .Some(_) { [dp.axis.name.clone()] } else { [] }
+    Artifact { inputs, outputs, mlir, declarations, manual_axes }
 }
 
 pub fn Program.lower(p: Program) -> Artifact {

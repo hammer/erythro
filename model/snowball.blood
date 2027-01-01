@@ -88,18 +88,29 @@ pub fn linked_swiglu(rows: Tensor, ids: Tensor, gate: Tensor, up: Tensor, down: 
     project.apply([a.silu().mul(b), down, ids], rows.shape(), rows.dtype())
 }
 
-priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor, linked: bool, owners: u64) -> Tensor needs { Trace } {
+priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, up: Tensor, down: Tensor, linked: bool, owners: u64, dp_axis: str) -> Tensor needs { Trace } {
     let n = x.shape()[0]
     let width = x.shape()[1]
     let k = selected.shape()[1]
     let assignments = selected.reshape([n * k])
-    // Every owner sorts the same IDs. Replicating this small vector once
-    // lets the lookup below reuse the input to the sort.
-    let ids = if owners > 1 { assignments.constrain([""]) } else { assignments }
+    // Every owner sorts the same IDs (per data shard on 2D meshes). Replicating
+    // across expert lets the lookup below reuse the input to the sort.
+    let ids = if !dp_axis.is_empty() {
+        assignments.constrain([dp_axis.clone()])
+    } else if owners > 1 {
+        assignments.constrain([""])
+    } else {
+        assignments
+    }
     let order = ids.argsort()
     if owners > 1 {
-        let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
-        return owner_swiglu(x, sorted, scale, order, gate, up, down, owners, linked)
+        let sorted = if !dp_axis.is_empty() {
+            let inverse = order.argsort()
+            ids.reshape([n * k, 1]).reorder(order, inverse).reshape([n * k])
+        } else {
+            ids.reshape([n * k, 1]).rows(order).reshape([n * k])
+        }
+        return owner_swiglu(x, sorted, scale, order, gate, up, down, owners, linked, dp_axis)
     }
     let inverse = order.argsort()
     let sorted = ids.reshape([n * k, 1]).reorder(order, inverse).reshape([n * k])
@@ -126,7 +137,7 @@ priv fn sparse_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, 
     if gather_experts(volume(selected.shape()), gate.shape()[1], gate.shape()[2]) {
         return gathered_swiglu(x, selected, scale, gate, up, down)
     }
-    tiled_swiglu(x, selected, scale, gate, up, down, false, 1)
+    tiled_swiglu(x, selected, scale, gate, up, down, false, 1, "")
 }
 
 @derive(Copy, std.Json)
@@ -157,7 +168,7 @@ pub fn ExpertProbe.program(c: ExpertProbe) -> Program needs { Trace } {
     let y = if c.gather {
         gathered_swiglu(x, ids, scale, gate, up, down)
     } else {
-        tiled_swiglu(x, ids, scale, gate, up, down, c.linked, c.expert_parallel)
+        tiled_swiglu(x, ids, scale, gate, up, down, c.linked, c.expert_parallel, "")
     }
     let g = vjp(y, cot, [x, scale, gate, up, down])
     freeze([y.cast(.F32).named("y"), g[0].cast(.F32).named("dx"), g[1].named("ds"),

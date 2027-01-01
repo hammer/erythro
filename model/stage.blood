@@ -70,7 +70,7 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
     let config = Vanilla {
         mult: scalar(1.0), backward, scan: false, remat: false, expert_parallel: s.expert_parallel,
         linked: false, linked_loss: false, linked_embedding: false, linked_experts: c.linked_experts,
-        cudnn: c.cudnn_attention,
+        ragged_experts: c.ragged_experts, cudnn: c.cudnn_attention,
         audit: s.observe, trace_routes: s.observe || s.routes,
         balance: if s.mode == "score" { 0.0 } else { c.balance }
     }
@@ -125,6 +125,7 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
     let p = freeze(outputs)
     p.donate = fuse
     p.precision = c.precision.clone()
+    p.ragged_experts = c.ragged_experts
     p
 }
 

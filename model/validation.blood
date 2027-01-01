@@ -1,11 +1,22 @@
 namespace hemax
 
-/// A held-out DeepSeek pass uses the local training microbatch. Validation
-/// runs without gradients, optimizer slots, data axes or routing traces.
+/// A held-out DeepSeek pass uses the local training microbatch. When model
+/// parameters are sharded (FSDP or 2D DPxEP), validation executes on the same
+/// mesh so sharded weights are scored in place without gathering.
 pub fn Training.validation_batch(c: Training) -> Training {
     let sample = c.clone()
+    let sharded_weights = c.fsdp || c.axes.len() > 1
+    if sharded_weights {
+        sample.microbatches = 1
+        sample.balance = 0.0
+        sample.trace_routes = false
+        if c.model.deepseek is .Some(_) {
+            sample.model.batch = c.model.batch / c.microbatches
+        }
+        return sample
+    }
     if c.model.deepseek is .Some(_) {
-        sample.model.batch = c.model.batch / c.microbatches / c.local_partitions()
+        sample.model.batch = c.model.batch / c.microbatches / c.batch_axis_size()
         sample.microbatches = 1
         sample.axes = []
         sample.fsdp = false
@@ -15,10 +26,33 @@ pub fn Training.validation_batch(c: Training) -> Training {
     sample
 }
 
+priv fn lower_score(c: Training, move p: Program) -> Artifact {
+    p.deterministic = !c.autotune
+    let sharded_weights = c.fsdp || c.axes.len() > 1
+    if !sharded_weights || c.axes.is_empty() { return p.lower() }
+    let layout_cfg = c.clone()
+    layout_cfg.scan_layers = false
+    layout_cfg.microbatches = 1
+    if layout_cfg.batch_axis_spec() is .Some(dp) {
+        if layout_cfg.cudnn_attention && dp.size > 1 { p.fmha_axis = .Some(dp.clone()) }
+        if dp.size > 1 { p.data_axis = .Some(dp) }
+    }
+    let inputs: Map<str, Vec<str>> = Map.new()
+    let outputs: Map<str, Vec<str>> = Map.new()
+    let (args, results) = p.ports()
+    for a in args { inputs.insert(a.name.clone(), layout_cfg.placement(a.name, a.shape.len())) }
+    for r in results {
+        let sh: Vec<str> = if r.name == "loss" { [] } else if r.name.ends_with(".counts") { [""] } else { layout_cfg.placement(r.name, r.shape.len()) }
+        outputs.insert(r.name.clone(), sh)
+    }
+    p.partition(Mesh { axes: layout_cfg.axes.clone(), inputs, outputs })
+}
+
 /// Native validation only consumes scalar loss and optional expert counts.
 /// Keep full logits and route IDs available to the explicit score command.
 pub fn Training.native_score(c: Training, checked: bool) -> (Artifact, Vec<str>) needs { Trace } {
-    let p = score_outputs(c.validation_batch(), false)
+    let sample = c.validation_batch()
+    let p = score_outputs(sample, false)
     if checked { return checked_program(p) }
-    (p.lower(), [])
+    (lower_score(sample, move p), [])
 }

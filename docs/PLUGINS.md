@@ -21,7 +21,7 @@ The CPU install runs `./scripts/pjrt/build_native.sh .pjrt`. It checks the CPU a
 
 `list` reports plugins, visibility hints and paths. It checks device files, visibility variables and, for NVIDIA, optionally `nvidia-smi`. It does not open a PJRT client. `auto` prefers one visible accelerator backend and otherwise chooses CPU. If multiple accelerator backends look available, choose one explicitly. For scheduled jobs, name the backend so missing devices fail the job. Once selected, a backend failure stops the trial.
 
-The launcher writes the selection to stderr and leaves stdout for Hemax's JSON. Pass a recipe path or inline JSON as the last argument. Expose exactly as many accelerator devices as the recipe has [local partitions](TRAINING.md#local-data-parallelism). The example uses one.
+The launcher writes the selection to stderr and leaves stdout for Hemax's JSON. Pass a recipe path or inline JSON as the last argument. Expose exactly as many accelerator devices as the recipe has [local partitions](TRAINING.md#data-fsdp-and-2d-expert-meshes). The example uses one.
 
 ## NVIDIA
 

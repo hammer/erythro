@@ -1,6 +1,6 @@
 # Run Hemax from Blood through PJRT
 
-Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Data-parallel training](TRAINING.md#local-data-parallelism) can split a batch across local devices. The `hemax` binary calls the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Hemax C++ runtime.
+Blood traces a decoder, initializes its parameters, trains it and scores a held-out batch. [Partitioned training](TRAINING.md#data-fsdp-and-2d-expert-meshes) can split batches, parameters (FSDP), and routed experts across local or multi-host devices. The `hemax` binary calls the plugin’s [OpenXLA PJRT C API](https://github.com/openxla/xla/blob/571b44e57674194ab441648fa3feb3f43e43ef2a/xla/pjrt/c/pjrt_c_api.h) through [generated Blood bindings](../pjrt/pjrt_bindings.blood). The plugin supplies XLA. The training path needs no Python, JAX, Grug or Hemax C++ runtime.
 
 ## Build and run on Linux x86-64
 
@@ -87,7 +87,7 @@ Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` for local devices, or `o
 
 For multi-host sessions, [the embedded TCP KV coordinator](../pjrt/kv_store.c) implements OpenXLA's PJRT key-value callbacks (`kv_get`, `kv_try_get`, `kv_put`), synchronizes compilation and teardown with a two-phase shutdown barrier, and maps each host's local addressable devices to their global partition slots.
 
-For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per local addressable device, waits for all local completions, and assembles split outputs in global order on read. [The training runner](../train/native.blood) handles this for single-host and [multi-host data-parallel](TRAINING.md#multi-host-data-parallelism) recipes.
+For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis` (or a multi-axis `BufferLayout` via `p.put_f32_layout` / `p.put_local_f32_layout`). Ordinary puts replicate the value. The runtime dispatches one input list per local addressable device, waits for all local completions, and assembles split outputs in global order on read. [The training runner](../train/native.blood) handles this for single-host and [multi-host](TRAINING.md#multi-host-training) recipes.
 
 ## Submit an update and wait later
 
@@ -95,6 +95,6 @@ For a split input, pass the global shape, contiguous data and zero-based split d
 
 ## Runtime boundaries
 
-- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA (single-host and [multi-host data parallelism](TRAINING.md#multi-host-data-parallelism)) and has experimental ROCm and TPU loaders; on NVIDIA GPUs, `hemax probe ptx-cuda` runs standalone PTX through the CUDA Driver API without PJRT and `hemax probe native-ptx-cuda .pjrt` exercises in-process XLA FFI PTX kernels ([PTX guide](PTX.md)). `hemax doctor` probes CUDA and ROCm plugins with `preallocate = false` so diagnostics do not reserve GPU memory. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups on one host.
+- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA (single-host and [multi-host](TRAINING.md#multi-host-training)) and has experimental ROCm and TPU loaders; on NVIDIA GPUs, `hemax probe ptx-cuda` runs standalone PTX through the CUDA Driver API without PJRT and `hemax probe native-ptx-cuda .pjrt` exercises in-process XLA FFI PTX kernels ([PTX guide](PTX.md)). `hemax doctor` probes CUDA and ROCm plugins with `preallocate = false` so diagnostics do not reserve GPU memory. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across device groups on one or multiple hosts.
 - The [optional reference suite](../integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

@@ -315,12 +315,39 @@ pub fn TokenStream.held_batch(s: TokenStream) -> TokenBatch needs { std.sys.Fs }
     s.build_batch(s.validation, rows)?
 }
 
+/// Compute ordered batch-local row offsets for this host's `slots` out of `global_partitions`,
+/// laid out as `(microbatch, local_slot_index, per_slot_row)` to match `upload_local_pjrt`.
+pub fn local_batch_rows(batch: u64, microbatches: u64, global_partitions: u64, slots: [u64]) -> Vec<u64> {
+    assert microbatches > 0 && global_partitions > 0
+    assert batch % (microbatches * global_partitions) == 0
+    let per_slot = batch / (microbatches * global_partitions)
+    let rows = Vec.with_capacity<u64>(microbatches * slots.len() * per_slot)
+    for m in 0..microbatches {
+        for slot in slots {
+            assert slot < global_partitions
+            let base = (m * global_partitions + slot) * per_slot
+            for j in 0..per_slot { rows.push(base + j) }
+        }
+    }
+    rows
+}
+
 /// Read training batch for 1-indexed `step` (`1..=steps`).
 pub fn TokenStream.train_batch(s: TokenStream, step: u64) -> TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
     assert step >= 1 && step <= s.steps
     let base = (step - 1) * s.batch
     let rows = Vec.with_capacity<u64>(s.batch)
     for i in 0..s.batch { rows.push(s.train_row_index(base + i)) }
+    s.build_batch(s.train, rows)?
+}
+
+/// Read only this host's sharded rows for 1-indexed `step` (`1..=steps`).
+pub fn TokenStream.train_batch_slots(s: TokenStream, step: u64, microbatches: u64, global_partitions: u64, slots: [u64]) -> TokenBatch needs { std.sys.Fs } fails { std.sys.IoError, CorpusError } {
+    assert step >= 1 && step <= s.steps
+    let base = (step - 1) * s.batch
+    let offsets = local_batch_rows(s.batch, microbatches, global_partitions, slots)
+    let rows = Vec.with_capacity<u64>(offsets.len())
+    for offset in offsets { rows.push(s.train_row_index(base + offset)) }
     s.build_batch(s.train, rows)?
 }
 
