@@ -38,7 +38,7 @@ export XLA_FLAGS="--xla_gpu_cuda_data_dir=/usr/local/cuda"
 
 The check verifies the wheel and extracted plugin, probes the driver and shared libraries, and looks for `ptxas` and `libdevice`. Run it on the training host. See [installation and caching](PJRT.md#build-and-run-on-linux-x86-64) for offline use.
 
-The default recipe requires one visible GPU. Blood requests deterministic operations and disables GPU autotuning. These are reproducibility settings for research trials. Measure throughput with this cost included. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
+The default recipe requires one visible GPU. By default (`training.autotune: false`), Blood requests deterministic operations and disables GPU autotuning for reproducible research trials. Set `training.autotune: true` to enable XLA GPU autotuning and nondeterministic cuDNN FlashAttention kernels when measuring peak GPU throughput. The CUDA runtime can reserve most of the GPU's memory, so use a dedicated device. For cross-device FP32 checks set `training.precision` to `"HIGHEST"`. Tiny arithmetic differences can change hard top-k decisions. A local checkpoint is intended for the same backend, compiler and hardware.
 
 ## Local data parallelism
 
@@ -56,6 +56,26 @@ The [recipe](../examples/recipes/mesh.json) trains an MoE on 16 sequences per up
 - Validation runs on the first device with the full held-out batch. The runner currently copies this batch to all devices. A checkpoint saves one copy of the state. Resume with the same topology.
 
 We checked the same MoE workload on one, two and eight H100s. The [results](https://github.com/hammer/hemax/issues/13) include expert choices and checkpoint restart. This small batch tests correctness. To train on a dedicated host, expose exactly as many GPUs as partitions with `CUDA_VISIBLE_DEVICES`, rerun the installation check and use `train-cuda`.
+
+### Multi-host data parallelism
+
+`train-cuda` and `compare-cuda` also run data-parallel meshes across multiple physical servers using OpenXLA's distributed PJRT client and Hemax's embedded TCP key-value coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)). Pass `--coordinator HOST:PORT --node-id N --num-nodes M` on each host (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID` and `HEMAX_NUM_NODES`) with `training.axes` set to the total global GPU count:
+
+```sh
+# On rank 0 (binds the embedded TCP coordinator on 0.0.0.0:29500)
+./hemax train-cuda .pjrt recipe.json --allow-ffi --out rank0.json \
+  --coordinator 10.0.0.37:29500 --node-id 0 --num-nodes 4
+
+# On ranks 1..3 (connect to rank 0)
+./hemax train-cuda .pjrt recipe.json --allow-ffi --out rank1.json \
+  --coordinator 10.0.0.37:29500 --node-id 1 --num-nodes 4
+```
+
+- Use `--out PATH` to write the JSON report to disk so NCCL diagnostics on stdout do not mix with the report.
+- Prefix the coordinator address with `external://HOST:PORT` to connect all ranks to an already running KV coordinator instead of binding one on rank 0.
+- Only rank 0 writes checkpoints and exported HF weights. Before resuming across multiple hosts, ensure the checkpoint file is readable at the configured path on every host (via shared storage or copying it from rank 0).
+- On cloud VPC clusters without InfiniBand, set `NCCL_SOCKET_IFNAME` to the private interface (for example `eth0`) and tune multi-socket transfer (`NCCL_NSOCKS_PERTHREAD=4 NCCL_SOCKET_NTHREADS=4`).
+- `trace_routes`, `sample`, and `pipeline` currently support single-host execution only.
 
 ## Measure GPU performance
 
@@ -224,4 +244,4 @@ Timing fields are monotonic nanoseconds. The update timer covers batch transfer,
 
 To use `hemax_train` in a separate workspace, copy `core/`, `ptx/`, `pjrt/` (including `pjrt/ptx_ffi.c`), `model/`, `tokenizer/`, `corpus/` and `train/` and list them as members in [workspace.blood](../workspace.blood) (add `cuda/` too if you also call the standalone CUDA Driver wrapper). The core, PJRT and model packages expose the `hemax` namespace; `ptx/` exposes `ptx`; `cuda/` exposes `cuda`; `tokenizer/` exposes `tokenizer`; `corpus/` exposes `corpus`; the trainer library uses `hemax_train`. The native trainer also needs a [PJRT installation](PJRT.md).
 
-Hemax runs on one host. The data-parallel trainer replicates model state. The [DeepSeek pipeline](PIPELINE.md) can split layers, routed experts and the output vocabulary across local devices.
+Data-parallel CUDA training runs across local GPUs or multiple hosts with replicated model state. The [DeepSeek pipeline](PIPELINE.md) splits layers, routed experts and the output vocabulary across local devices on one host.

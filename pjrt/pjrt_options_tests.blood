@@ -5,11 +5,11 @@ namespace hemax
 // and DeviceAssignment.create. Byte order also determines the v1 cache key.
 test "PJRT CPU options explicitly disable excess precision and Shardy" {
     let expected = std.text.from_hex("1a142001280130014a09080110011a030a01009801003a200a1a786c615f616c6c6f775f6578636573735f707265636973696f6e12021000")?
-    assert compile_options([0], false, strict_options("cpu"))? == expected
+    assert compile_options([0], false, strict_options("cpu", false))? == expected
 }
 
 test "PJRT Shardy preserves physical order, zero, false and typed overrides across varint boundaries" {
-    let overrides = strict_options("cuda")
+    let overrides = strict_options("cuda", false)
     overrides.insert("precision", .Double(0.125))
     overrides.insert("bias", .Integer(-400))
     let text = std.text.join(Vec.filled(256, "x"), "")
@@ -24,9 +24,26 @@ test "PJRT Shardy preserves physical order, zero, false and typed overrides acro
     assert compile_options([129, 3, 0], true, overrides)? == expected
 }
 
+test "PJRT GPU autotune omits determinism and autotune-zero overrides" {
+    let strict = strict_options("cuda", false)
+    let tuned = strict_options("cuda", true)
+    assert strict.contains("xla_gpu_autotune_level") && strict.contains("xla_gpu_deterministic_ops")
+    assert !tuned.contains("xla_gpu_autotune_level") && !tuned.contains("xla_gpu_deterministic_ops")
+}
+
 test "PJRT rejects duplicate, empty and invalid device assignments before compiling" {
-    let opts = strict_options("cpu")
+    let opts = strict_options("cpu", false)
     assert (try compile_options([3, 1, 3], true, opts)) is .Err(.InvalidFeed)
     assert (try compile_options([], true, opts)) is .Err(.InvalidFeed)
     assert (try compile_options([0, -1], true, opts)) is .Err(.InvalidFeed)
+}
+
+test "coordinator address parser validates host, port and external prefix" {
+    assert parse_coordinator_addr("10.0.0.1:29500")? == (false, "10.0.0.1", 29500u32)
+    assert parse_coordinator_addr("external://coord.local:12345")? == (true, "coord.local", 12345u32)
+    assert parse_coordinator_addr("[::1]:29500")? == (false, "::1", 29500u32)
+    assert (try parse_coordinator_addr("")) is .Err(.InvalidTrial)
+    assert (try parse_coordinator_addr("10.0.0.1")) is .Err(.InvalidTrial)
+    assert (try parse_coordinator_addr("10.0.0.1:0")) is .Err(.InvalidTrial)
+    assert (try parse_coordinator_addr("10.0.0.1:70000")) is .Err(.InvalidTrial)
 }

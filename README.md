@@ -29,7 +29,7 @@ Hemax traces tensor operations in Blood, differentiates the graph, lowers it to 
 | [Benchmarks](benchmarks/) | Experiments on [expert load balancing](benchmarks/balance/README.md) and [coding agent effort](benchmarks/ate/SUITE.md). |
 | [Marin comparisons](integrations/levanter/README.md) | Optional Python comparisons with NumPy, JAX, Levanter and Grug, including [Belay architecture experiments](integrations/levanter/BELAY.md). |
 
-Hemax supports two ways to train across devices on one host. [Data parallelism](docs/TRAINING.md#local-data-parallelism) splits the batch and keeps a full copy of the model on each device. For models that exceed one GPU’s memory, the [DeepSeek pipeline](docs/PIPELINE.md) splits layers across stages. Two GPUs in a stage can divide its routed experts between them. The last pair can also [split the output vocabulary](docs/PIPELINE.md#split-the-output-vocabulary).
+Hemax supports two ways to train across devices. [Data parallelism](docs/TRAINING.md#local-data-parallelism) splits the batch across GPUs on one host or [multiple hosts](docs/TRAINING.md#multi-host-data-parallelism) and keeps a full copy of the model on each device. For models that exceed one GPU’s memory, the [DeepSeek pipeline](docs/PIPELINE.md) splits layers across stages on one host. Two GPUs in a stage can divide its routed experts between them. The last pair can also [split the output vocabulary](docs/PIPELINE.md#split-the-output-vocabulary).
 
 ## What we’re investigating
 

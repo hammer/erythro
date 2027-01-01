@@ -239,8 +239,31 @@ priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { Pjr
     entry.dma_mapping = api.api_client_dma_map != 0 && api.api_client_dma_unmap != 0
 
     let create = RawClientCreate {}
+    let opt = if backend is "cuda" | "rocm" { PjrtLib.allocate(1, std.mem.size_of<RawNamedValue>()) } else { 0u64 }
+    defer { if opt != 0 { PjrtLib.free(opt) } }
+    if opt != 0 {
+        std.ffi.MutPtr.from_raw<RawNamedValue>(opt).write(RawNamedValue {
+            name: c"preallocate".as_ptr(), name_size: 11, kind: PJRT_NAMED_BOOL,
+            int64_value: 0, value_size: 1
+        })
+        create.create_options = opt
+        create.num_options = 1
+    }
     let create_err = PjrtLib.api_client_create(api.api_client_create, mut create)
-    if create_err != 0 {
+    if create_err != 0 && opt != 0 {
+        let first_err = take_api_error(api, create_err)
+        if first_err.contains("preallocate") {
+            create = RawClientCreate {}
+            create_err = PjrtLib.api_client_create(api.api_client_create, mut create)
+            if create_err != 0 {
+                entry.error = take_api_error(api, create_err)
+                return entry
+            }
+        } else {
+            entry.error = first_err
+            return entry
+        }
+    } else if create_err != 0 {
         entry.error = take_api_error(api, create_err)
         return entry
     }

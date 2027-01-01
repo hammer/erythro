@@ -5,6 +5,7 @@ priv struct PendingStep {
     buffers: Vec<Vec<u64>>
     ports: Vec<Port>
     axes: Vec<i64>
+    global_partitions: u64
 }
 
 pub linear struct Launch {
@@ -33,23 +34,37 @@ pub fn PjrtProgram.input_axis(program: PjrtProgram, i: u64) -> i64 {
 }
 
 pub fn Pjrt.prepare(p: Pjrt, a: Artifact) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    p.prepare_at(a, 0)?
+    p.prepare_at_with(a, 0, false)?
+}
+
+pub fn Pjrt.prepare_with(p: Pjrt, a: Artifact, autotune: bool) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    p.prepare_at_with(a, 0, autotune)?
 }
 
 pub fn Pjrt.prepare_at(p: Pjrt, a: Artifact, first: u64) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    p.prepare_at_with(a, first, false)?
+}
+
+pub fn Pjrt.prepare_at_with(p: Pjrt, a: Artifact, first: u64, autotune: bool) -> PjrtProgram needs { PjrtLib, std.mem.Arena, std.Unsafe, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     if !a.declarations.is_empty() {
         std.sys.Stdio.eprintln("unresolved kernel @${a.declarations[0].symbol} before PJRT compilation")
         fail PjrtError.InvalidTrial
     }
     let input_axes = pjrt_axes(a.inputs, a.mesh)?
     let output_axes = pjrt_axes(a.outputs, a.mesh)?
-    let partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
+    let global_partitions = if a.mesh.is_empty() { 1u64 } else { a.mesh[0].size }
     let custom = p.pool.with { mut state => state.external_ffi }
-    if first >= p.devices.len() || partitions == 0 || partitions > p.devices.len() - first { fail PjrtError.InvalidFeed }
-    let devices = p.devices.slice(first, first + partitions)
-    let executable = compile_pjrt(p.api, p.client, devices, p.platform, p.plugin, a, custom)?
+    let (devices, global_devices, partitions) = if p.num_nodes > 1 && !a.mesh.is_empty() {
+        if first != 0 || global_partitions != p.global_devices.len() { fail PjrtError.InvalidFeed }
+        (p.devices.clone(), p.global_devices.clone(), p.devices.len())
+    } else {
+        if first >= p.devices.len() || global_partitions == 0 || global_partitions > p.devices.len() - first { fail PjrtError.InvalidFeed }
+        let local = p.devices.slice(first, first + global_partitions)
+        (local.clone(), local, global_partitions)
+    }
+    let executable = compile_pjrt(p.api, p.client, devices, global_devices, p.node_id, p.num_nodes, p.platform, p.plugin, a, custom, autotune)?
     p.pool.with { mut state => state.programs.push(executable) }
-    PjrtProgram { owner: p.session, executable, devices, partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
+    PjrtProgram { owner: p.session, executable, devices, partitions, global_partitions, input_axes, output_axes, inputs: a.inputs.clone(), outputs: a.outputs.clone() }
 }
 
 priv fn release_outputs(api: RawApi, buffers: Vec<Vec<u64>>) needs { PjrtLib, std.sys.Stdio } {
@@ -102,11 +117,11 @@ priv fn launch_step(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Pendi
         let port = program.inputs[i]
         let id = get_buffer(feed, port.name)?
         let b = device_buffer(p, id)?
-        if b.axis != program.input_axes[i] || b.shards.len() < n || (b.axis >= 0 && b.shards.len() != n) {
+        if b.axis != program.input_axes[i] || b.shards.len() < n || (b.axis >= 0 && (b.shards.len() != n || b.global_partitions != program.global_partitions)) {
             std.sys.Stdio.eprintln("wrong sharding for ${port.name}")
             fail PjrtError.InvalidFeed
         }
-        validate_pjrt(p.api, b.shards, port.shape, b.axis, port.dtype)?
+        validate_pjrt(p.api, b.shards, b.global_partitions, port.shape, b.axis, port.dtype)?
         for d in 0..n {
             if p.devices.len() > n && shard_device(p.api, b.shards[d])? != program.devices[d] {
                 std.sys.Stdio.eprintln("wrong device group for ${port.name}")
@@ -140,7 +155,7 @@ priv fn launch_step(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Pendi
     check_api_error(p.api, PjrtLib.api_loaded_executable_execute(p.api.api_loaded_executable_execute, mut a))?
     let buffers: Vec<Vec<u64>> = []
     for i in 0..no { buffers.push([results.add(n + d * no + i).read() for d in 0..n]) }
-    PendingStep { events: [done.add(d).read() for d in 0..n], buffers, ports: program.outputs.clone(), axes: program.output_axes.clone() }
+    PendingStep { events: [done.add(d).read() for d in 0..n], buffers, ports: program.outputs.clone(), axes: program.output_axes.clone(), global_partitions: program.global_partitions }
 }
 
 pub fn Pjrt.submit(p: Pjrt, program: PjrtProgram, feed: Map<str, u64>) -> Launch needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
@@ -159,7 +174,7 @@ priv fn check_step(api: RawApi, step: PendingStep) needs { PjrtLib, std.Unsafe, 
     wait_all(api, step.events)?
     for i in 0..step.ports.len() {
         let port = step.ports[i]
-        validate_pjrt(api, step.buffers[i], port.shape, step.axes[i], port.dtype)?
+        validate_pjrt(api, step.buffers[i], step.global_partitions, port.shape, step.axes[i], port.dtype)?
     }
 }
 
@@ -173,7 +188,7 @@ pub fn Pjrt.finish(p: Pjrt, move pending: Launch) -> Map<str, u64> needs { PjrtL
             check_step(p.api, step)?
             let outputs: Map<str, u64> = Map.new()
             for i in 0..step.ports.len() {
-                outputs.insert(step.ports[i].name.clone(), save_device_buffer(p, step.buffers[i].clone(), step.axes[i]))
+                outputs.insert(step.ports[i].name.clone(), save_device_buffer(p, step.buffers[i].clone(), step.axes[i], step.global_partitions))
             }
             outputs
         }

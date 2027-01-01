@@ -102,3 +102,53 @@ test "scanning keeps expert indices intact when sharding input and output projec
         assert banks == 9
     }
 }
+
+test "data-parallel MoE shards argsort, reorder and grouped_dot per local batch" {
+    let c = Training {
+        compute: "bf16",
+        axes: [Axis { name: "data", size: 2 }],
+        model: Llama {
+            batch: 4, length: 128, vocab: 64, width: 32, hidden: 32, layers: 1, heads: 4, kv_heads: 2,
+            variants: Variants { moe_experts: 4, moe_top_k: 2, moe_shared_hidden: 32 }
+        }
+    }
+    assert c.validation_error() is .None
+    provide { Trace.Local } {
+        let a = c.compile()
+        // Local row count = (batch / 2) * length * top_k = 2 * 128 * 2 = 512 (global = 1024).
+        assert a.mlir.contains(r#"manual_axes={"data"}"#)
+        assert a.mlir.contains("tensor<512xi32>")
+        assert a.mlir.contains("tensor<512x32xbf16>")
+        assert a.mlir.contains("tensor<2x4x32x32xf32>")
+        assert !a.mlir.contains("stablehlo.iota dim = 0 : tensor<1024xi32>")
+    }
+}
+
+test "data-parallel linked experts keep BF16 weight-gradient reductions in compute dtype" {
+    let c = Training {
+        compute: "bf16",
+        linked_experts: true,
+        axes: [Axis { name: "data", size: 2 }],
+        model: Llama {
+            batch: 4, length: 128, vocab: 64, width: 32, hidden: 32, layers: 1, heads: 4, kv_heads: 2,
+            variants: Variants { moe_experts: 4, moe_top_k: 2, moe_shared_hidden: 32 }
+        }
+    }
+    assert c.validation_error() is .None
+    provide { Trace.Local } {
+        let a = c.compile()
+        let kernels: Vec<Kernel> = [
+            .Ffi("expert_expand", "hemax_group", FfiOptions {}),
+            .Ffi("expert_expand_vjp", "hemax_group_vjp", FfiOptions {}),
+            .Ffi("expert_contract", "hemax_group", FfiOptions {}),
+            .Ffi("expert_contract_vjp", "hemax_group_vjp", FfiOptions {}),
+        ]
+        let .Ok(linked) = link_artifact(a, kernels) else { assert false; return }
+        assert linked.mlir.contains("stablehlo.custom_call @hemax_group(")
+        assert linked.mlir.contains("stablehlo.custom_call @hemax_group_vjp(")
+        assert linked.mlir.contains("tensor<512x32xbf16>")
+        // Stacked expert bank gradient stays BF16 so XLA all-reduces in BF16 like dense layers.
+        assert linked.mlir.contains("tensor<2x4x32x32xbf16>")
+        assert !linked.mlir.contains("tensor<2x4x32x32xf32>")
+    }
+}

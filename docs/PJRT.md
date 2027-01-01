@@ -83,9 +83,11 @@ Blood checks names, shapes and dtypes at dispatch. [Host transfers](../pjrt/pjrt
 
 ### Compile and run on several devices
 
-Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` with an artifact that declares one mesh axis of size `n`. The [shared encoder](../pjrt/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../pjrt/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
+Use `open_cpu_mesh(dir, n)` or `open_cuda_mesh(dir, n)` for local devices, or `open_cluster_mesh(dir, backend, partitions, cluster)` for multi-host CUDA meshes, with an artifact that declares one mesh axis of size `n`. The [shared encoder](../pjrt/pjrt_options.blood) follows [go-xla’s Shardy example](https://github.com/gomlx/go-xla/blob/main/pjrt/shardy_test.go). It writes a single replica, the partition count, the ordered global PJRT device IDs and typed compiler overrides into XLA’s compile options. [The wire-format test](../pjrt/pjrt_options_tests.blood) checks the serialized bytes against independent fixtures.
 
-For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per partition, waits for all devices, and assembles split outputs in global order on read. [The training runner](../train/native.blood) handles this for a [data-parallel recipe](../examples/recipes/mesh.json).
+For multi-host sessions, [the embedded TCP KV coordinator](../pjrt/kv_store.c) implements OpenXLA's PJRT key-value callbacks (`kv_get`, `kv_try_get`, `kv_put`), synchronizes compilation and teardown with a two-phase shutdown barrier, and maps each host's local addressable devices to their global partition slots.
+
+For a split input, pass the global shape, contiguous data and zero-based split dimension to `p.put_i32_axis` or `p.put_f32_axis`. Ordinary puts replicate the value. The runtime dispatches one input list per local addressable device, waits for all local completions, and assembles split outputs in global order on read. [The training runner](../train/native.blood) handles this for single-host and [multi-host data-parallel](TRAINING.md#multi-host-data-parallelism) recipes.
 
 ## Submit an update and wait later
 
@@ -93,6 +95,6 @@ For a split input, pass the global shape, contiguous data and zero-based split d
 
 ## Runtime boundaries
 
-- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders; on NVIDIA GPUs, `hemax probe ptx-cuda` runs standalone PTX through the CUDA Driver API without PJRT and `hemax probe native-ptx-cuda .pjrt` exercises in-process XLA FFI PTX kernels ([PTX guide](PTX.md)). [Data-parallel training](TRAINING.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
+- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA (single-host and [multi-host data parallelism](TRAINING.md#multi-host-data-parallelism)) and has experimental ROCm and TPU loaders; on NVIDIA GPUs, `hemax probe ptx-cuda` runs standalone PTX through the CUDA Driver API without PJRT and `hemax probe native-ptx-cuda .pjrt` exercises in-process XLA FFI PTX kernels ([PTX guide](PTX.md)). `hemax doctor` probes CUDA and ROCm plugins with `preallocate = false` so diagnostics do not reserve GPU memory. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups on one host.
 - The [optional reference suite](../integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.

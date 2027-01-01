@@ -97,11 +97,12 @@ priv fn tiled_swiglu(x: Tensor, selected: Tensor, scale: Tensor, gate: Tensor, u
     // lets the lookup below reuse the input to the sort.
     let ids = if owners > 1 { assignments.constrain([""]) } else { assignments }
     let order = ids.argsort()
-    let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
     if owners > 1 {
+        let sorted = ids.reshape([n * k, 1]).rows(order).reshape([n * k])
         return owner_swiglu(x, sorted, scale, order, gate, up, down, owners, linked)
     }
     let inverse = order.argsort()
+    let sorted = ids.reshape([n * k, 1]).reorder(order, inverse).reshape([n * k])
     let expanded = x.cast(.F32).expand([n, k, width], [0, 2])
     let rows = expanded.reshape([n * k, width]).reorder(order, inverse).cast(x.dtype())
     let values = if linked {

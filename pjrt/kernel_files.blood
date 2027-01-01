@@ -149,10 +149,18 @@ priv fn check_versions(p: Pjrt, files: Map<str, u64>) needs { std.sys.Stdio, std
 }
 
 pub fn Pjrt.prepare_linked(p: Pjrt, program: LinkedProgram) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
-    p.prepare_linked_at(program, 0)?
+    p.prepare_linked_at_with(program, 0, false)?
+}
+
+pub fn Pjrt.prepare_linked_with(p: Pjrt, program: LinkedProgram, autotune: bool) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    p.prepare_linked_at_with(program, 0, autotune)?
 }
 
 pub fn Pjrt.prepare_linked_at(p: Pjrt, program: LinkedProgram, first: u64) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
+    p.prepare_linked_at_with(program, first, false)?
+}
+
+pub fn Pjrt.prepare_linked_at_with(p: Pjrt, program: LinkedProgram, first: u64, autotune: bool) -> PjrtProgram needs { PjrtLib, PtxFfiLib, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { PjrtError, std.Malformed, std.sys.IoError } {
     for h in program.handlers {
         if h.symbol != "embedding_vjp" && !expert_kernel(h.symbol) {
             for axis in program.graph.mesh {
@@ -189,5 +197,5 @@ pub fn Pjrt.prepare_linked_at(p: Pjrt, program: LinkedProgram, first: u64) -> Pj
     for h in program.ptx_handlers {
         p.register_ptx(h.target, h.spec)?
     }
-    p.prepare_at(program.graph, first)?
+    p.prepare_at_with(program.graph, first, autotune)?
 }

@@ -77,8 +77,9 @@ priv fn cache_cpu_fields(mut target: str) needs { PjrtLib, std.Unsafe } fails { 
 }
 
 // Keep the v1 key and payload format shared with existing PJRT installations.
-priv fn cache_key(api: RawApi, args: RawClientCompile, devices: Vec<u64>, plugin: str, sha: u64) -> str needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+priv fn cache_key(api: RawApi, args: RawClientCompile, devices: Vec<u64>, node_id: u64, num_nodes: u64, plugin: str, sha: u64) -> str needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     let target = "hemax-pjrt-v1"
+    if num_nodes > 1 { cache_field(mut target, "cluster:$node_id/$num_nodes") }
     cache_field(mut target, plugin_identity(plugin)?)
     let version = RawClientPlatformVersion { client: args.client }
     check_api_error(api, PjrtLib.api_client_platform_version(api.api_client_platform_version, mut version))?
@@ -215,7 +216,7 @@ priv fn compile_fresh(api: RawApi, mut args: RawClientCompile) -> u64 needs { Pj
     args.executable
 }
 
-priv fn compile_cached(api: RawApi, mut args: RawClientCompile, devices: Vec<u64>, plugin: str, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+priv fn compile_cached(api: RawApi, mut args: RawClientCompile, devices: Vec<u64>, node_id: u64, num_nodes: u64, plugin: str, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
     // A registered handler may change independently of the plugin and graph.
     if custom { return compile_fresh(api, mut args)? }
     let .Some(dir) = PjrtLib.env(c"HEMAX_PJRT_CACHE_DIR") else { return compile_fresh(api, mut args)? }
@@ -227,7 +228,7 @@ priv fn compile_cached(api: RawApi, mut args: RawClientCompile, devices: Vec<u64
     }
     defer PjrtLib.unload(lib)
     let sha = symbol(lib, c"SHA256")?
-    let key = cache_key(api, args, devices, plugin, sha)?
+    let key = cache_key(api, args, devices, node_id, num_nodes, plugin, sha)?
     let path = "${dir.to_str()?}/$key.pjrt"
     let file = std.ffi.CStr.from_str(path)?
     let lock = cache_lock(dir, std.ffi.CStr.from_str("$path.lock")?)?

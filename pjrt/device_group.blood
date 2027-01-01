@@ -15,12 +15,14 @@ pub fn Pjrt.stage_f32(p: Pjrt, program: PjrtProgram, port: Port, data: [f32]) ->
         if split != -1 { fail PjrtError.InvalidFeed }
         split = i.to_i64()
     }
-    group_upload_f32(p, program.devices, port.shape, data, split)?
+    let slots = [i for i in 0..program.devices.len()]
+    group_upload_f32(p, program.devices, slots, program.devices.len(), port.shape, data, split)?
 }
 
 pub fn Pjrt.stage_tokens(p: Pjrt, program: PjrtProgram, shape: Vec<u64>, data: [i32]) -> u64 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if program.owner != p.session { fail PjrtError.InvalidFeed }
-    group_upload_i32(p, program.devices, shape, data, -1)?
+    let slots = [i for i in 0..program.devices.len()]
+    group_upload_i32(p, program.devices, slots, program.devices.len(), shape, data, -1)?
 }
 
 /// Copy across disjoint groups using PJRT's device transfer path. Each owner
@@ -38,5 +40,5 @@ pub fn Pjrt.transfer(p: Pjrt, id: u64, to: PjrtProgram) -> u64 needs { PjrtLib, 
         check_api_error(p.api, PjrtLib.api_buffer_copy_to_device(p.api.api_buffer_copy_to_device, mut args))?
         result.push(args.dst_buffer)
     }
-    save_device_buffer(p, move result, b.axis)
+    save_device_buffer(p, move result, b.axis, b.global_partitions)
 }

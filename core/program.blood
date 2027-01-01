@@ -16,6 +16,8 @@ priv struct Accumulation {
 
 pub struct Program {
     fmha_axis: Option<Axis> = .None
+    data_axis: Option<Axis> = .None
+    deterministic: bool = true
     priv layers: Option<LayerLoop> = .None
     priv accumulation: Option<Accumulation> = .None
     priv equations: Vec<Equation>

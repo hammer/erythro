@@ -24,7 +24,7 @@ pub fn pjrt_derivative(path: str) needs { std.mem.Arena, std.Unsafe, PjrtLib, st
         let dx = grad(x.mul(x).mul(x), [x])[0]
         freeze([dx.named("gradient")]).lower()
     }
-    let p = open_plugin_path(path, .None, 1)?
+    let p = open_plugin_path(path, .None, 1, ClusterConfig {})?
     defer close_pjrt(move p)
     let program = p.prepare(graph)?
     let outputs = p.execute(program, Map.new())?

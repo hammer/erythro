@@ -25,10 +25,10 @@ priv fn proto_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
 
 priv enum PjrtOverride { Text(str), Flag(bool), Integer(i64), Double(f64) }
 
-priv fn strict_options(platform: str) -> Map<str, PjrtOverride> {
+priv fn strict_options(platform: str, autotune: bool) -> Map<str, PjrtOverride> {
     let options: Map<str, PjrtOverride> = Map.new()
     options.insert("xla_allow_excess_precision", .Flag(false))
-    if platform is "cuda" | "gpu" {
+    if !autotune && (platform is "cuda" | "gpu") {
         options.insert("xla_gpu_autotune_level", .Integer(0))
         options.insert("xla_gpu_deterministic_ops", .Flag(true))
     }
@@ -144,8 +144,8 @@ priv fn pjrt_bytes(data: [u8]) -> u64 needs { PjrtLib } fails { PjrtError } {
     ptr
 }
 
-priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, platform: str, plugin: str, a: Artifact, custom: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
-    if devices.is_empty() || a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size != devices.len()) {
+priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, global_devices: Vec<u64>, node_id: u64, num_nodes: u64, platform: str, plugin: str, a: Artifact, custom: bool, autotune: bool) -> u64 needs { PjrtLib, std.Unsafe, std.mem.Arena, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    if devices.is_empty() || global_devices.is_empty() || a.mesh.len() > 1 || (!a.mesh.is_empty() && a.mesh[0].size != global_devices.len()) {
         std.sys.Stdio.eprintln("PJRT program mesh does not match client")
         fail PjrtError.InvalidFeed
     }
@@ -153,16 +153,17 @@ priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, platform: str,
         std.sys.Stdio.eprintln("cuDNN FMHA requires the CUDA PJRT plugin")
         fail PjrtError.InvalidFeed
     }
-    // The unsharded scorer runs on the first device of a data-parallel client.
+    // The unsharded scorer runs on the first local device of a data-parallel client.
     let shardy = !a.mesh.is_empty()
-    let count = if shardy { devices.len() } else { 1 }
+    let assign_devs: Vec<u64> = if shardy { global_devices.clone() } else { [devices[0]] }
+    let local_count = if shardy { devices.len() } else { 1u64 }
     let ids: Vec<i32> = []
-    for i in 0..count {
-        let id = RawDeviceDescriptionId { device_description: device_description(api, devices[i])? }
+    for d in assign_devs {
+        let id = RawDeviceDescriptionId { device_description: device_description(api, d)? }
         check_api_error(api, PjrtLib.api_device_description_id(api.api_device_description_id, mut id))?
         ids.push(id.id)
     }
-    let options = compile_options(ids, shardy, strict_options(platform))?
+    let options = compile_options(ids, shardy, strict_options(platform, autotune))?
     let code = pjrt_bytes(a.mlir)?
     defer PjrtLib.free(code)
     let encoded = pjrt_bytes(options)?
@@ -173,8 +174,8 @@ priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, platform: str,
         code, code_size: a.mlir.len(), format: c"mlir".as_ptr(), format_size: 4
     })
     let args = RawClientCompile { client, program, compile_options: encoded, compile_options_size: options.len() }
-    let loaded = compile_cached(api, mut args, devices, plugin, custom)?
+    let loaded = compile_cached(api, mut args, assign_devs, node_id, num_nodes, plugin, custom)?
     errdefer destroy_loaded(api, loaded)
-    check_executable(api, loaded, devices, count, a.outputs.len())?
+    check_executable(api, loaded, devices, local_count, a.outputs.len())?
     loaded
 }

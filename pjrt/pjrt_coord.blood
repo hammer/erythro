@@ -1,0 +1,143 @@
+namespace hemax
+
+/// Multi-host cluster coordinates for distributed PJRT initialization.
+@derive(std.Json)
+pub struct ClusterConfig {
+    coordinator: str = ""
+    node_id: u64 = 0
+    num_nodes: u64 = 1
+}
+
+/// Parse `[external://]HOST:PORT` into `(external, host, port)`.
+pub fn parse_coordinator_addr(raw: str) -> (bool, str, u32) fails { PjrtError } {
+    let external = raw.starts_with("external://")
+    let addr = if external { raw[11..raw.len()].clone() } else { raw.clone() }
+    if addr.is_empty() { fail PjrtError.InvalidTrial }
+    let colon = addr.len()
+    let i = addr.len()
+    while i > 0 {
+        i -= 1
+        if addr.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+    }
+    if colon == addr.len() || colon == 0 || colon + 1 >= addr.len() {
+        fail PjrtError.InvalidTrial
+    }
+    let host_raw = addr[0..colon].clone()
+    let host = if host_raw.starts_with("[") && host_raw.ends_with("]") && host_raw.len() > 2 {
+        host_raw[1..(host_raw.len() - 1)].clone()
+    } else {
+        move host_raw
+    }
+    let port_str = addr[(colon + 1)..addr.len()].clone()
+    let port_u64 = std.num.parse_u64(port_str) catch { _ => fail PjrtError.InvalidTrial }
+    if host.is_empty() || port_u64 == 0 || port_u64 > 65535 {
+        fail PjrtError.InvalidTrial
+    }
+    (external, move host, port_u64.to_u32())
+}
+
+/// Synchronize all cluster ranks through the distributed KV store.
+pub fn kv_barrier(kv_client: u64, phase: str, node_id: u64, num_nodes: u64, timeout_ms: i32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if kv_client == 0 || num_nodes <= 1 { return }
+    let own_key = std.bytes.of_str("hemax/barrier/$phase/$node_id")
+    let own_val = std.bytes.of_str("1")
+    if PjrtLib.kv_client_put(kv_client, own_key, own_val) != 0 {
+        std.sys.Stdio.eprintln("coordinator barrier put failed for $phase rank $node_id")
+        fail PjrtError.Runtime
+    }
+    for rank in 0..num_nodes {
+        if rank == node_id { continue }
+        let key = std.bytes.of_str("hemax/barrier/$phase/$rank")
+        let ptr = 0u64
+        let len = 0u64
+        let st = PjrtLib.kv_client_get(kv_client, key, timeout_ms, mut ptr, mut len)
+        if ptr != 0 { PjrtLib.free(ptr) }
+        if st != 0 {
+            std.sys.Stdio.eprintln("coordinator barrier timed out waiting for $phase rank $rank")
+            fail PjrtError.Runtime
+        }
+    }
+}
+
+/// Two-phase shutdown barrier so rank 0 does not close the embedded KV server
+/// while non-zero ranks are still reading the final barrier keys.
+pub fn kv_shutdown_barrier(kv_client: u64, kv_server: u64, node_id: u64, num_nodes: u64, timeout_ms: i32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if kv_client == 0 || num_nodes <= 1 { return }
+    kv_barrier(kv_client, "shutdown", node_id, num_nodes, timeout_ms)?
+    if node_id != 0 {
+        let ack_key = std.bytes.of_str("hemax/barrier/shutdown_ack/$node_id")
+        let ack_val = std.bytes.of_str("1")
+        if PjrtLib.kv_client_put(kv_client, ack_key, ack_val) != 0 {
+            std.sys.Stdio.eprintln("coordinator shutdown ack failed for rank $node_id")
+            fail PjrtError.Runtime
+        }
+    } else if kv_server != 0 {
+        for rank in 1..num_nodes {
+            let ack_key = std.bytes.of_str("hemax/barrier/shutdown_ack/$rank")
+            let ptr = 0u64
+            let len = 0u64
+            let st = PjrtLib.kv_client_get(kv_client, ack_key, timeout_ms, mut ptr, mut len)
+            if ptr != 0 { PjrtLib.free(ptr) }
+            if st != 0 {
+                std.sys.Stdio.eprintln("coordinator timed out waiting for shutdown ack from rank $rank")
+                fail PjrtError.Runtime
+            }
+        }
+    }
+}
+
+/// Exercise the embedded TCP KV coordinator, binary payloads, timeouts, and barriers locally.
+pub fn check_kv_store_local() needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let port = 0u32
+    let srv = PjrtLib.kv_server_start(c"127.0.0.1", 0, mut port)
+    if srv == 0 || port == 0 {
+        std.sys.Stdio.eprintln("failed to start local KV coordinator")
+        fail PjrtError.Runtime
+    }
+    defer PjrtLib.kv_server_stop(srv)
+
+    let c0 = PjrtLib.kv_client_new(c"127.0.0.1", port)
+    let c1 = PjrtLib.kv_client_new(c"127.0.0.1", port)
+    if c0 == 0 || c1 == 0 {
+        if c0 != 0 { PjrtLib.kv_client_free(c0) }
+        if c1 != 0 { PjrtLib.kv_client_free(c1) }
+        fail PjrtError.Runtime
+    }
+    defer PjrtLib.kv_client_free(c0)
+    defer PjrtLib.kv_client_free(c1)
+
+    // Missing key returns NOT_FOUND (1) on try_get and TIMEOUT (2) on short get.
+    let miss_key = std.bytes.of_str("missing")
+    let out_ptr = 0u64
+    let out_len = 0u64
+    assert PjrtLib.kv_client_try_get(c0, miss_key, mut out_ptr, mut out_len) == 1
+    assert PjrtLib.kv_client_get(c0, miss_key, 80, mut out_ptr, mut out_len) == 2
+
+    // Binary key and value with embedded NUL bytes round-trip across separate clients.
+    let bin_key: Vec<u8> = [107, 0, 1, 255]
+    let bin_val: Vec<u8> = [0, 42, 0, 99, 254]
+    assert PjrtLib.kv_client_put(c0, bin_key, bin_val) == 0
+    assert PjrtLib.kv_client_try_get(c1, bin_key, mut out_ptr, mut out_len) == 0
+    assert out_len == bin_val.len() && out_ptr != 0
+    let got = Vec.filled<u8>(out_len, 0)
+    let _ = PjrtLib.copy_to_bytes(mut got, out_ptr, out_len)
+    PjrtLib.free(out_ptr)
+    assert got == bin_val
+
+    // Barrier and two-phase shutdown ack succeed across two ranks via separate client handles.
+    let k0 = std.bytes.of_str("hemax/barrier/test/0")
+    let k1 = std.bytes.of_str("hemax/barrier/test/1")
+    let one = std.bytes.of_str("1")
+    assert PjrtLib.kv_client_put(c0, k0, one) == 0
+    assert PjrtLib.kv_client_put(c1, k1, one) == 0
+    kv_barrier(c0, "test", 0, 2, 2000)?
+    kv_barrier(c1, "test", 1, 2, 2000)?
+
+    let s0 = std.bytes.of_str("hemax/barrier/shutdown/0")
+    assert PjrtLib.kv_client_put(c0, s0, one) == 0
+    kv_shutdown_barrier(c1, 0, 1, 2, 2000)?
+    kv_shutdown_barrier(c0, srv, 0, 2, 2000)?
+}

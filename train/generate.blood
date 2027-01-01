@@ -223,6 +223,11 @@ priv fn generate(p: hemax.Pjrt, req: GenerateRequest) -> GenerateReport needs { 
         t.trace_routes = false
         t.balance = 0.0f32
         t.cudnn_attention = false
+        t.linked_attention = false
+        t.linked_experts = false
+        t.linked_loss = false
+        t.linked_embedding = false
+        t.kernels = []
         if req.length > 0u64 { t.model.length = req.length }
         t
     } else {

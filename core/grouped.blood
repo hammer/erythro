@@ -6,15 +6,29 @@ pub fn Tensor.argsort(ids: Tensor) -> Tensor needs { Trace } {
     bind(.Argsort(ids), ids.shape(), .I32)
 }
 
-priv fn argsort_text(id: u64, ids: Tensor, ty: str) -> str {
+priv fn argsort_body(id: u64, src: str, ty: str, dest: str) -> str {
     let s = "%grp_ord$id = stablehlo.iota dim = 0 : $ty\n    "
-    s.push("%grp_sort$id:2 = \"stablehlo.sort\"(%v${ids.id}, %grp_ord$id) <{dimension = 0 : i64, is_stable = true}> ({\n")
+    s.push("%grp_sort$id:2 = \"stablehlo.sort\"($src, %grp_ord$id) <{dimension = 0 : i64, is_stable = true}> ({\n")
     s.push("    ^bb0(%grp_a: tensor<i32>, %grp_b: tensor<i32>, %grp_u: tensor<i32>, %grp_v: tensor<i32>):\n")
     s.push("      %grp_lt = stablehlo.compare LT, %grp_a, %grp_b, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n")
     s.push("      stablehlo.return %grp_lt : tensor<i1>\n")
     s.push("    }) : ($ty, $ty) -> ($ty, $ty)\n")
-    s.push("    %v$id = stablehlo.reshape %grp_sort$id#1 : ($ty) -> $ty")
+    s.push("    $dest = stablehlo.reshape %grp_sort$id#1 : ($ty) -> $ty")
     s
+}
+
+priv fn argsort_text(p: Program, id: u64, ids: Tensor, ty: str) -> str {
+    let n = p.equations[ids.id].shape[0]
+    if p.data_axis is .Some(axis) && axis.size > 1 && n % axis.size == 0 {
+        let local = "tensor<${n / axis.size}xi32>"
+        let sh = layout_text([axis.name.clone()])
+        let s = "%v$id = sdy.manual_computation(%v${ids.id}) in_shardings=[$sh] out_shardings=[$sh] "
+        s.push("manual_axes={${std.json.encode(axis.name)}} (%arg_ids$id: $local) {\n      ")
+        s.push(argsort_body(id, "%arg_ids$id", local, "%loc_ord$id"))
+        s.push("\n      sdy.return %loc_ord$id : $local\n    } : ($ty) -> ($ty)")
+        return s
+    }
+    argsort_body(id, "%v${ids.id}", ty, "%v$id")
 }
 
 @derive(Copy)
@@ -80,6 +94,42 @@ priv fn group_text(p: Program, id: u64, op: GroupProduct, x: Tensor, w: Tensor, 
     let b = p.equations[w.id].clone()
     let c = p.equations[id].clone()
     if a.shape.len() == 2 {
+        if p.data_axis is .Some(axis) && axis.size > 1 && a.shape[0] % axis.size == 0 {
+            let parts = axis.size
+            let rows_sh = layout_text([axis.name.clone(), ""])
+            let labels_sh = layout_text([axis.name.clone()])
+            let bank_sh = layout_text(["", "", ""])
+            let inputs = "${mlir_type(a)}, ${mlir_type(b)}, ${mlir_type(p.equations[ids.id])}"
+            let output = mlir_type(c)
+            let la = a.clone()
+            la.shape[0] /= parts
+            let lb = b.clone()
+            if op is .Outer { lb.shape[0] /= parts }
+            let lc = c.clone()
+            if !(op is .Outer) { lc.shape[0] /= parts }
+            let li = "tensor<${la.shape[0]}xi32>"
+            if op is .Outer {
+                let stack_sh = layout_text([axis.name.clone(), "", "", ""])
+                let piece = "tensor<1x${c.shape[0]}x${c.shape[1]}x${c.shape[2]}x${spelling(c.dtype)}>"
+                let stacked = "tensor<${parts}x${c.shape[0]}x${c.shape[1]}x${c.shape[2]}x${spelling(c.dtype)}>"
+                let s = "%grp_pieces$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
+                s.push("in_shardings=[$rows_sh, $rows_sh, $labels_sh] out_shardings=[$stack_sh] ")
+                s.push("manual_axes={${std.json.encode(axis.name)}} (%dp_x$id: ${mlir_type(la)}, %dp_w$id: ${mlir_type(lb)}, %dp_ids$id: $li) {\n      ")
+                s.push(group_loop(id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_dw$id" }, false))
+                s.push("\n      %dp_piece$id = stablehlo.reshape %dp_dw$id : ($output) -> $piece\n")
+                s.push("      sdy.return %dp_piece$id : $piece\n    } : ($inputs) -> ($stacked)\n")
+                let elem = "tensor<${spelling(c.dtype)}>"
+                s.push("    %grp_zero$id = stablehlo.constant dense<0.0> : $elem\n")
+                s.push("    %v$id = stablehlo.reduce(%grp_pieces$id init: %grp_zero$id) applies stablehlo.add across dimensions = [0] : ($stacked, $elem) -> $output")
+                return s
+            }
+            let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${w.id}, %v${ids.id}) "
+            s.push("in_shardings=[$rows_sh, $bank_sh, $labels_sh] out_shardings=[$rows_sh] ")
+            s.push("manual_axes={${std.json.encode(axis.name)}} (%dp_x$id: ${mlir_type(la)}, %dp_w$id: ${mlir_type(lb)}, %dp_ids$id: $li) {\n      ")
+            s.push(group_loop(id, op, p.precision, la, lb, lc, GroupNames { x: "%dp_x$id", w: "%dp_w$id", ids: "%dp_ids$id", dest: "%dp_out$id" }, false))
+            s.push("\n      sdy.return %dp_out$id : ${mlir_type(lc)}\n    } : ($inputs) -> ($output)")
+            return s
+        }
         return group_loop(id, op, p.precision, a, b, c, GroupNames { x: "%v${x.id}", w: "%v${w.id}", ids: "%v${ids.id}", dest: "%v$id" }, false)
     }
     let owners = a.shape[0]

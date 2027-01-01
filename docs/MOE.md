@@ -79,7 +79,7 @@ python benchmarks/experts/bindings.py .pjrt/experts.so benchmarks/experts/train.
 CUDA_VISIBLE_DEVICES=0 ./hemax train-cuda .pjrt .pjrt/linked.json --allow-ffi
 ```
 
-The recipe helper sets `training.linked_experts` and binds `expert_expand` for the gate and up projections, `expert_contract` for the down projection and their two `_vjp` functions. The benchmark’s `--library` option loads that library to run native code. Use trusted files only. A single-device training run still uses the built-in validation graph. Pipeline stages use the linked projections in both forward and backward passes.
+The recipe helper sets `training.linked_experts` and binds `expert_expand` for the gate and up projections, `expert_contract` for the down projection and their two `_vjp` functions. The benchmark’s `--library` option loads that library to run native code. Use trusted files only. A single-device or data-parallel training run still uses the built-in validation graph. On a data-parallel mesh (`training.axes` without FSDP), [the expert FFI wrapper](../core/expert_ffi.blood) shards sorted rows per device inside `sdy.manual_computation` and reduces bank gradients in compute dtype (`bf16` or `f32`) across ranks to match dense projections. Pipeline stages use the linked projections in both forward and backward passes.
 
 ### Use grouped GEMM on Hopper
 

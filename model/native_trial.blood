@@ -34,8 +34,8 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     }
     if c.local_partitions() > 1 {
         for b in c.kernels {
-            if b.ffi is .Some(_) && (b.symbol != "embedding_vjp" || c.compute != "fp32") {
-                return .Some("multi-device FFI requires FP32 embedding_vjp")
+            if b.ffi is .Some(_) && !expert_kernel(b.symbol) && (b.symbol != "embedding_vjp" || c.compute != "fp32") {
+                return .Some("multi-device FFI requires FP32 embedding_vjp or expert projections")
             }
         }
     }

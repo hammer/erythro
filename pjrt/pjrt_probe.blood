@@ -68,17 +68,46 @@ priv fn plugin_api(path: str) -> RawApi needs { std.mem.Arena, std.Unsafe, PjrtL
 }
 
 priv fn raw_client(path: str, logical: u64) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
+    raw_client_cluster(path, logical, ClusterConfig {}, 0)?
+}
+
+priv fn raw_client_cluster(path: str, logical: u64, cluster: ClusterConfig, kv_client: u64) -> (RawApi, u64) needs { std.mem.Arena, std.Unsafe, PjrtLib, std.sys.Stdio } fails { std.Malformed, PjrtError } {
     let api = plugin_api(path)?
     let create = RawClientCreate {}
-    let option = if logical > 1 { raw_zeros(std.mem.size_of<RawNamedValue>())? } else { 0u64 }
-    defer PjrtLib.free(option)
-    if logical > 1 {
-        std.ffi.MutPtr.from_raw<RawNamedValue>(option).write(RawNamedValue {
-            name: c"cpu_device_count".as_ptr(), name_size: 16, kind: PJRT_NAMED_INT64,
-            int64_value: logical.to_i64(), value_size: 1
-        })
-        create.create_options = option
-        create.num_options = 1
+    let opt_count = (if logical > 1 { 1u64 } else { 0u64 }) + (if cluster.num_nodes > 1 { 2u64 } else { 0u64 })
+    let options = if opt_count > 0 { raw_zeros(opt_count * std.mem.size_of<RawNamedValue>())? } else { 0u64 }
+    defer PjrtLib.free(options)
+    if opt_count > 0 {
+        let slots = std.ffi.MutPtr.from_raw<RawNamedValue>(options)
+        let idx = 0u64
+        if logical > 1 {
+            slots.add(idx).write(RawNamedValue {
+                name: c"cpu_device_count".as_ptr(), name_size: 16, kind: PJRT_NAMED_INT64,
+                int64_value: logical.to_i64(), value_size: 1
+            })
+            idx += 1
+        }
+        if cluster.num_nodes > 1 {
+            slots.add(idx).write(RawNamedValue {
+                name: c"node_id".as_ptr(), name_size: 7, kind: PJRT_NAMED_INT64,
+                int64_value: cluster.node_id.to_i64(), value_size: 1
+            })
+            idx += 1
+            slots.add(idx).write(RawNamedValue {
+                name: c"num_nodes".as_ptr(), name_size: 9, kind: PJRT_NAMED_INT64,
+                int64_value: cluster.num_nodes.to_i64(), value_size: 1
+            })
+        }
+        create.create_options = options
+        create.num_options = opt_count
+    }
+    if cluster.num_nodes > 1 {
+        create.kv_get_callback = PjrtLib.kv_get_callback_ptr()
+        create.kv_get_user_arg = kv_client
+        create.kv_put_callback = PjrtLib.kv_put_callback_ptr()
+        create.kv_put_user_arg = kv_client
+        create.kv_try_get_callback = PjrtLib.kv_try_get_callback_ptr()
+        create.kv_try_get_user_arg = kv_client
     }
     check_api_error(api, PjrtLib.api_client_create(api.api_client_create, mut create))?
     if create.client == 0 { fail PjrtError.Runtime }

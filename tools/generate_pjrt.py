@@ -14,7 +14,9 @@ CALLS = (
     "Client_Create",
     "Client_Destroy",
     "Client_PlatformName",
+    "Client_ProcessIndex",
     "Client_PlatformVersion",
+    "Client_Devices",
     "Client_AddressableDevices",
     "Client_Compile",
     "Client_BufferFromHostBuffer",
@@ -105,6 +107,7 @@ SIZES = {
 }
 ENUMS = {
     "PJRT_NAMED_INT64": "PJRT_NamedValue_kInt64",
+    "PJRT_NAMED_BOOL": "PJRT_NamedValue_kBool",
     "PJRT_HOST_DURING_CALL": "PJRT_HostBufferSemantics_kImmutableOnlyDuringCall",
     "PJRT_HOST_UNTIL_COMPLETE": "PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes",
     "PJRT_LAYOUT_TILED": "PJRT_Buffer_MemoryLayout_Type_Tiled",
@@ -141,6 +144,16 @@ LOADER = """extern service PjrtLib {
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
     fn errno_location() -> u64 = "__errno_location"
+    fn kv_server_start(bind_host: std.ffi.CStr, port: u32, mut actual_port: u32) -> u64 = "hemax_kv_server_start"
+    fn kv_server_stop(handle: u64) = "hemax_kv_server_stop"
+    fn kv_client_new(host: std.ffi.CStr, port: u32) -> u64 = "hemax_kv_client_new"
+    fn kv_client_free(handle: u64) = "hemax_kv_client_free"
+    fn kv_client_put(handle: u64, key: [u8], val: [u8]) -> i32 = "hemax_kv_client_put"
+    fn kv_client_get(handle: u64, key: [u8], timeout_ms: i32, mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_get"
+    fn kv_client_try_get(handle: u64, key: [u8], mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_try_get"
+    fn kv_get_callback_ptr() -> u64 = "hemax_kv_get_callback_ptr"
+    fn kv_try_get_callback_ptr() -> u64 = "hemax_kv_try_get_callback_ptr"
+    fn kv_put_callback_ptr() -> u64 = "hemax_kv_put_callback_ptr"
     @indirect fn get_api(fp: u64) -> u64
     @indirect fn delete_serialized(fp: u64, payload: u64)
     @indirect fn sha256(fp: u64, ptr: u64, size: u64, @ptr mut out: [u8]) -> u64

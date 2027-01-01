@@ -87,13 +87,57 @@ pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfi
         return
     }
     let paired = command is "compare" | "compare-cuda" | "compare-rocm" | "compare-tpu"
-    let gpu = command is "pipeline-cuda" | "train-cuda" | "compare-cuda"
-    let allow_ffi = command != "sample" && std.sys.Env.arg(3) is .Some("--allow-ffi")
-    if (!paired && !(command is "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu")) || dir.is_empty() || std.sys.Env.arg(4) is .Some(_) || (!allow_ffi && std.sys.Env.arg(3) is .Some(_)) {
-        std.sys.Stdio.eprintln("usage: hemax resolve|plan [RECIPE [--explain]] or hemax sample PJRT_DIR RECIPE or hemax train|train-cuda PJRT_DIR [RECIPE [--allow-ffi]] or hemax compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
+    let valid_cmd = paired || (command is "pipeline" | "pipeline-cuda" | "sample" | "train" | "train-cuda" | "train-rocm" | "train-tpu")
+    if !valid_cmd || dir.is_empty() {
+        std.sys.Stdio.eprintln("usage: hemax resolve|plan [RECIPE [--explain]] or hemax sample PJRT_DIR RECIPE or hemax train|train-cuda PJRT_DIR [RECIPE [--allow-ffi] [--coordinator HOST:PORT --node-id N --num-nodes M]] or hemax compare|compare-cuda PJRT_DIR COMPARISON [--allow-ffi]")
         fail hemax.PjrtError.InvalidTrial
     }
-    let path = std.sys.Env.arg(2) ?? "{}"
+    let args = std.os.args()
+    let path = "{}"
+    let has_path = false
+    let allow_ffi = false
+    let out_file = ""
+    let cluster = hemax.ClusterConfig {}
+    if std.sys.Env.var("HEMAX_COORDINATOR") is .Some(v) && !v.is_empty() { cluster.coordinator = v }
+    if std.sys.Env.var("HEMAX_NODE_ID") is .Some(v) && !v.is_empty() { cluster.node_id = parse_u64_flag(v, "HEMAX_NODE_ID")? }
+    if std.sys.Env.var("HEMAX_NUM_NODES") is .Some(v) && !v.is_empty() { cluster.num_nodes = parse_u64_flag(v, "HEMAX_NUM_NODES")? }
+    let i = 2u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--allow-ffi" && command != "sample" {
+            allow_ffi = true
+            i += 1u64
+        } else if arg == "--out" {
+            out_file = next_flag_value(args, i, arg)?
+            i += 2u64
+        } else if arg == "--coordinator" {
+            cluster.coordinator = next_flag_value(args, i, arg)?
+            i += 2u64
+        } else if arg == "--node-id" {
+            cluster.node_id = parse_u64_flag(next_flag_value(args, i, arg)?, arg)?
+            i += 2u64
+        } else if arg == "--num-nodes" {
+            cluster.num_nodes = parse_u64_flag(next_flag_value(args, i, arg)?, arg)?
+            i += 2u64
+        } else if !arg.starts_with("-") && !has_path {
+            path = arg.clone()
+            has_path = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("usage: hemax train|train-cuda PJRT_DIR [RECIPE [--allow-ffi] [--out PATH] [--coordinator HOST:PORT --node-id N --num-nodes M]]")
+            fail hemax.PjrtError.InvalidTrial
+        }
+    }
+    if cluster.num_nodes > 1 {
+        if command is "pipeline" | "pipeline-cuda" | "sample" {
+            std.sys.Stdio.eprintln("$command supports single-host execution only")
+            fail hemax.PjrtError.InvalidTrial
+        }
+        if cluster.coordinator.is_empty() {
+            std.sys.Stdio.eprintln("multi-node execution requires --coordinator HOST:PORT or HEMAX_COORDINATOR")
+            fail hemax.PjrtError.InvalidTrial
+        }
+    }
     let job: Job = if command is "pipeline" | "pipeline-cuda" {
         .Pipeline(std.json.decode<Pipeline>(read_input(path)?)?)
     } else if command == "sample" {
@@ -104,17 +148,18 @@ pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfi
         .Train(std.json.decode<Recipe>(read_input(path)?)?)
     }
     let partitions = job.partitions(allow_ffi)?
+    let backend = if command.ends_with("-cuda") {
+        "cuda"
+    } else if command.ends_with("-rocm") {
+        "rocm"
+    } else if command.ends_with("-tpu") {
+        "tpu"
+    } else {
+        "cpu"
+    }
     provide { std.mem.Arena } {
         let opened_at = std.sys.Clock.now()
-        let p = if gpu {
-            hemax.open_cuda_mesh(dir, partitions)?
-        } else if command.ends_with("-rocm") {
-            hemax.open_rocm_mesh(dir, partitions)?
-        } else if command.ends_with("-tpu") {
-            hemax.open_tpu_mesh(dir, partitions)?
-        } else {
-            hemax.open_cpu_mesh(dir, partitions)?
-        }
+        let p = hemax.open_cluster_mesh(dir, backend, partitions, cluster)?
         defer hemax.close_pjrt(move p)
         let output = match job {
             .Train(recipe) => std.json.encode(train(p, recipe, opened_at)?)
@@ -122,6 +167,11 @@ pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfi
             .Sample(recipe) => sample(p, recipe)?
             .Pipeline(plan) => std.json.encode(pipeline(p, plan)?)
         }
-        std.sys.Stdio.write_out(output)?
+        if out_file.is_empty() {
+            std.sys.Stdio.write_out(output)?
+        } else {
+            let bytes = std.bytes.of_str(output)
+            std.sys.Fs.write(out_file, bytes)?
+        }
     }
 }

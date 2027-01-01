@@ -18,6 +18,7 @@ priv const STAT_SIZE: u64 = 48
 priv const STAT_CTIM_SEC: u64 = 104
 priv const STAT_CTIM_NSEC: u64 = 112
 priv const PJRT_NAMED_INT64: u32 = 1
+priv const PJRT_NAMED_BOOL: u32 = 4
 priv const PJRT_HOST_DURING_CALL: u32 = 0
 priv const PJRT_HOST_UNTIL_COMPLETE: u32 = 1
 priv const PJRT_LAYOUT_TILED: u32 = 0
@@ -138,12 +139,31 @@ priv struct RawClientPlatformName {
 
 @derive(Copy)
 @repr(C)
+priv struct RawClientProcessIndex {
+    struct_size: u64 = 28
+    extension_start: u64 = 0
+    client: u64 = 0
+    process_index: i32 = 0
+}
+
+@derive(Copy)
+@repr(C)
 priv struct RawClientPlatformVersion {
     struct_size: u64 = 40
     extension_start: u64 = 0
     client: u64 = 0
     platform_version: u64 = 0
     platform_version_size: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawClientDevices {
+    struct_size: u64 = 40
+    extension_start: u64 = 0
+    client: u64 = 0
+    devices: u64 = 0
+    num_devices: u64 = 0
 }
 
 @derive(Copy)
@@ -438,7 +458,9 @@ priv struct RawApi {
     api_client_create: u64
     api_client_destroy: u64
     api_client_platform_name: u64
+    api_client_process_index: u64
     api_client_platform_version: u64
+    api_client_devices: u64
     api_client_addressable_devices: u64
     api_client_compile: u64
     api_client_buffer_from_host_buffer: u64
@@ -498,7 +520,9 @@ priv fn api_table(ptr: u64) -> RawApi needs { std.Unsafe } fails { PjrtError } {
         api_client_create: api_slot(ptr, 120)?,
         api_client_destroy: api_slot(ptr, 128)?,
         api_client_platform_name: api_slot(ptr, 136)?,
+        api_client_process_index: api_slot(ptr, 144)?,
         api_client_platform_version: api_slot(ptr, 152)?,
+        api_client_devices: api_slot(ptr, 160)?,
         api_client_addressable_devices: api_slot(ptr, 168)?,
         api_client_compile: api_slot(ptr, 200)?,
         api_client_buffer_from_host_buffer: api_slot(ptr, 216)?,
@@ -556,6 +580,16 @@ extern service PjrtLib {
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
     fn errno_location() -> u64 = "__errno_location"
+    fn kv_server_start(bind_host: std.ffi.CStr, port: u32, mut actual_port: u32) -> u64 = "hemax_kv_server_start"
+    fn kv_server_stop(handle: u64) = "hemax_kv_server_stop"
+    fn kv_client_new(host: std.ffi.CStr, port: u32) -> u64 = "hemax_kv_client_new"
+    fn kv_client_free(handle: u64) = "hemax_kv_client_free"
+    fn kv_client_put(handle: u64, key: [u8], val: [u8]) -> i32 = "hemax_kv_client_put"
+    fn kv_client_get(handle: u64, key: [u8], timeout_ms: i32, mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_get"
+    fn kv_client_try_get(handle: u64, key: [u8], mut out_ptr: u64, mut out_len: u64) -> i32 = "hemax_kv_client_try_get"
+    fn kv_get_callback_ptr() -> u64 = "hemax_kv_get_callback_ptr"
+    fn kv_try_get_callback_ptr() -> u64 = "hemax_kv_try_get_callback_ptr"
+    fn kv_put_callback_ptr() -> u64 = "hemax_kv_put_callback_ptr"
     @indirect fn get_api(fp: u64) -> u64
     @indirect fn delete_serialized(fp: u64, payload: u64)
     @indirect fn sha256(fp: u64, ptr: u64, size: u64, @ptr mut out: [u8]) -> u64
@@ -566,7 +600,9 @@ extern service PjrtLib {
     @indirect fn api_client_create(fp: u64, mut args: RawClientCreate) -> u64
     @indirect fn api_client_destroy(fp: u64, mut args: RawClientDestroy) -> u64
     @indirect fn api_client_platform_name(fp: u64, mut args: RawClientPlatformName) -> u64
+    @indirect fn api_client_process_index(fp: u64, mut args: RawClientProcessIndex) -> u64
     @indirect fn api_client_platform_version(fp: u64, mut args: RawClientPlatformVersion) -> u64
+    @indirect fn api_client_devices(fp: u64, mut args: RawClientDevices) -> u64
     @indirect fn api_client_addressable_devices(fp: u64, mut args: RawClientAddressableDevices) -> u64
     @indirect fn api_client_compile(fp: u64, mut args: RawClientCompile) -> u64
     @indirect fn api_client_buffer_from_host_buffer(fp: u64, mut args: RawClientBufferFromHostBuffer) -> u64

@@ -75,7 +75,7 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             .Ffi(k) => return ffi_text(p, id, types, k, args, cot)
             .Linked(_) => return call_text(p, id, types)
         }
-        .Argsort(ids) => return argsort_text(id, ids, result)
+        .Argsort(ids) => return argsort_text(p, id, ids, result)
         .ExpertExchange(x) => return exchange_text(p, id, x)
         .GroupDot(op, x, w, ids) => return group_text(p, id, op, x, w, ids)
         .Fmha(_, _, _) => return fmha_text(p, id, id, .None)
@@ -167,7 +167,20 @@ priv fn instruction(p: Program, id: u64, types: Vec<str>) -> str {
             let dims = axes(axis)
             let sizes: Vec<str> = Vec.filled(axis + 1, "1")
             sizes.push("${eq.shape[k]}")
-            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
+            let gather_attrs = "dimension_numbers = #stablehlo.gather<offset_dims = [$k], collapsed_slice_dims = [$axis], operand_batching_dims = $dims, start_indices_batching_dims = $dims, start_index_map = [$axis], index_vector_dim = $k>, slice_sizes = array<i64: ${std.text.join(sizes, ", ")}>"
+            if eq.op is .Reorder(_, _, _) && p.data_axis is .Some(dp) && dp.size > 1 && eq.shape.len() == 2 && eq.shape[0] % dp.size == 0 {
+                let local_n = eq.shape[0] / dp.size
+                let local_x = "tensor<${local_n}x${eq.shape[1]}x$elem>"
+                let local_i = "tensor<${local_n}xi32>"
+                let sh_x = layout_text([dp.name.clone(), ""])
+                let sh_i = layout_text([dp.name.clone()])
+                let s = "%v$id = sdy.manual_computation(%v${x.id}, %v${ids.id}) in_shardings=[$sh_x, $sh_i] out_shardings=[$sh_x] "
+                s.push("manual_axes={${std.json.encode(dp.name)}} (%dp_gx$id: $local_x, %dp_gi$id: $local_i) {\n")
+                s.push("      %dp_gr$id = \"stablehlo.gather\"(%dp_gx$id, %dp_gi$id) <{$gather_attrs}> : ($local_x, $local_i) -> $local_x\n")
+                s.push("      sdy.return %dp_gr$id : $local_x\n    } : (${types[x.id]}, ${types[ids.id]}) -> ($result)")
+                return s
+            }
+            return "%v$id = \"stablehlo.gather\"(%v${x.id}, %v${ids.id}) <{$gather_attrs}> : (${types[x.id]}, ${types[ids.id]}) -> $result"
         }
         .Scatter(g, ids) | .Put(g, ids) | .TakeGrad(g, ids, _) => {
             let k = p.equations[ids.id].shape.len()

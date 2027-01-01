@@ -6,9 +6,9 @@ Package {
         symbols: ["dlopen", "dlsym", "dlerror", "dlclose", "@indirect", "calloc", "free",
             "aligned_alloc", "memcpy", "getenv", "realpath", "lstat", "geteuid", "mkdir",
             "open", "close", "flock", "read", "write", "rename", "unlink", "__errno_location",
-            "hemax_ptx_*"]
+            "hemax_ptx_*", "hemax_kv_*"]
         linux: Link {
-            c_sources: ["ptx_ffi.c"]
+            c_sources: ["ptx_ffi.c", "kv_store.c"]
             c_flags: ["-std=c11", "-O2", "-pthread"]
             libs: ["dl", "pthread"]
             ld_flags: ["-pthread"]

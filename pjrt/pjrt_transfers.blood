@@ -86,8 +86,8 @@ priv fn validate_shard(api: RawApi, buffer: u64, dims: [u64], split: PjrtSplit, 
     }
 }
 
-priv fn validate_pjrt(api: RawApi, shards: Vec<u64>, dims: Vec<u64>, axis: i64, dtype: str) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    let split = pjrt_split(dims, axis, shards.len(), dtype)?
+priv fn validate_pjrt(api: RawApi, shards: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, dtype: str) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let split = pjrt_split(dims, axis, global_partitions, dtype)?
     let kind = pjrt_storage(dtype)?.0
     for buffer in shards { validate_shard(api, buffer, dims, split, kind)? }
 }
@@ -138,11 +138,11 @@ priv fn reserve_staging(api: RawApi, client: u64, staging: u64, bytes: u64) -> u
     data
 }
 
-priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
-    if data == 0 { fail PjrtError.InvalidFeed }
+priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, slots: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) -> Vec<u64> needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    if data == 0 || devices.len() != slots.len() { fail PjrtError.InvalidFeed }
     let kind = pjrt_storage(dtype)?.0
     let count = devices.len()
-    let split = pjrt_split(dims, axis, count, dtype)?
+    let split = pjrt_split(dims, axis, global_partitions, dtype)?
     let width = split.bytes / split.rows
     let shape = if dims.is_empty() { 0u64 } else { raw_zeros(8 * dims.len())? }
     defer PjrtLib.free(shape)
@@ -156,10 +156,11 @@ priv fn upload_pjrt(api: RawApi, client: u64, devices: Vec<u64>, dims: Vec<u64>,
     let shards = Vec.with_capacity<u64>(count)
     errdefer destroy_shards(api, shards)
     for d in 0..count {
-        let start = if axis == -1 { data } else { data + d * width }
+        let slot = if axis == -1 { 0u64 } else { slots[d] }
+        let start = if axis == -1 { data } else { data + slot * width }
         if packed != 0 {
             for row in 0..split.rows {
-                let _ = PjrtLib.memcpy(packed + row * width, start + row * count * width, width)
+                let _ = PjrtLib.memcpy(packed + row * width, start + row * global_partitions * width, width)
             }
         }
         let put = RawClientBufferFromHostBuffer {
@@ -188,10 +189,14 @@ priv fn row_major_layout(rank: u64) -> u64 needs { PjrtLib, std.Unsafe } fails {
     layout
 }
 
-priv fn download_pjrt(api: RawApi, client: u64, shards: Vec<u64>, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+priv fn download_pjrt(api: RawApi, client: u64, shards: Vec<u64>, global_partitions: u64, dims: Vec<u64>, axis: i64, data: u64, dtype: str, staging: u64) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
     if data == 0 { fail PjrtError.InvalidFeed }
+    if axis >= 0 && shards.len() != global_partitions {
+        std.sys.Stdio.eprintln("cannot read globally sharded tensor locally across multiple hosts")
+        fail PjrtError.InvalidFeed
+    }
     let kind = pjrt_storage(dtype)?.0
-    let split = pjrt_split(dims, axis, shards.len(), dtype)?
+    let split = pjrt_split(dims, axis, global_partitions, dtype)?
     let count = if axis == -1 { 1u64 } else { shards.len() }
     let width = split.bytes / split.rows
     let layout = row_major_layout(dims.len())?

@@ -8,6 +8,7 @@ pub enum PjrtError { Loader, Runtime, InvalidFeed, InvalidTrial }
 priv struct DeviceBuffer {
     owner: u64
     axis: i64
+    global_partitions: u64
     shards: Vec<u64>
 }
 
@@ -26,6 +27,12 @@ pub linear struct Pjrt {
     priv client: u64
     priv session: u64
     priv devices: Vec<u64>
+    priv global_devices: Vec<u64>
+    priv local_slots: Vec<u64>
+    priv node_id: u64
+    priv num_nodes: u64
+    priv kv_server: u64
+    priv kv_client: u64
     priv platform: str
     priv plugin: str
     priv staging: u64
@@ -37,6 +44,7 @@ pub struct PjrtProgram {
     priv executable: u64
     priv devices: Vec<u64>
     priv partitions: u64
+    priv global_partitions: u64
     priv input_axes: Vec<i64>
     priv output_axes: Vec<i64>
     inputs: Vec<Port>
@@ -66,22 +74,83 @@ priv fn release_client(api: RawApi, client: u64) needs { PjrtLib, std.Unsafe, st
     if (try raw_close(api, client)) is .Err(_) { std.sys.Stdio.eprintln("PJRT client destruction failed") }
 }
 
-priv fn open_plugin(dir: str, backend: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+priv fn device_id(api: RawApi, device: u64) -> i32 needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let q = RawDeviceDescriptionId { device_description: device_description(api, device)? }
+    check_api_error(api, PjrtLib.api_device_description_id(api.api_device_description_id, mut q))?
+    q.id
+}
+
+// Order devices by their PJRT global ID so every host encodes the same
+// DeviceAssignmentProto regardless of local enumeration order.
+priv fn sort_by_device_id(api: RawApi, raw: Vec<u64>) -> (Vec<u64>, Vec<i32>) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    let devs = raw.clone()
+    let ids: Vec<i32> = []
+    for d in devs { ids.push(device_id(api, d)?) }
+    let n = devs.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            if ids[j] < ids[best] { best = j }
+        }
+        if best != i {
+            let td = devs[i]
+            devs[i] = devs[best]
+            devs[best] = td
+            let ti = ids[i]
+            ids[i] = ids[best]
+            ids[best] = ti
+        }
+    }
+    (devs, ids)
+}
+
+priv fn open_plugin(dir: str, backend: str, partitions: u64, cluster: ClusterConfig) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
     if dir.is_empty() { fail PjrtError.Loader }
-    open_plugin_path("$dir/pjrt_$backend.so", .Some(backend.clone()), partitions)?
+    open_plugin_path("$dir/pjrt_$backend.so", .Some(backend.clone()), partitions, cluster)?
 }
 
 // A probe accepts an arbitrary plugin filename and runs on its first device.
 // Training additionally checks the requested backend and visible topology.
-priv fn open_plugin_path(plugin: str, expected: Option<str>, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+priv fn open_plugin_path(plugin: str, expected: Option<str>, partitions: u64, cluster: ClusterConfig) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
     if plugin.is_empty() || partitions == 0 || partitions > 1024 { fail PjrtError.Loader }
+    if cluster.num_nodes == 0 || cluster.node_id >= cluster.num_nodes {
+        std.sys.Stdio.eprintln("expected 0 <= node_id < num_nodes")
+        fail PjrtError.InvalidTrial
+    }
+    if cluster.num_nodes > 1 && partitions % cluster.num_nodes != 0 {
+        std.sys.Stdio.eprintln("total partitions ($partitions) must be divisible by num_nodes (${cluster.num_nodes})")
+        fail PjrtError.InvalidTrial
+    }
     let mode = if PjrtLib.env(c"HEMAX_PJRT_TRANSFER") is .Some(value) { value.to_str()? } else { "copy" }
     if !(mode is "pinned" | "copy" | "") {
         std.sys.Stdio.eprintln("HEMAX_PJRT_TRANSFER must be pinned or copy")
         fail PjrtError.InvalidTrial
     }
-    let logical = if expected is .Some("cpu") { partitions } else { 1u64 }
-    let (api, client) = raw_client(plugin, logical)?
+    let kv_server = 0u64
+    let kv_client = 0u64
+    if cluster.num_nodes > 1 {
+        let (external, host, port) = parse_coordinator_addr(cluster.coordinator)?
+        if cluster.node_id == 0 && !external {
+            let bound = 0u32
+            kv_server = PjrtLib.kv_server_start(c"0.0.0.0", port, mut bound)
+            if kv_server == 0 {
+                std.sys.Stdio.eprintln("could not bind coordinator on port $port")
+                fail PjrtError.Runtime
+            }
+        }
+        kv_client = PjrtLib.kv_client_new(std.ffi.CStr.from_str(host)?, port)
+        if kv_client == 0 {
+            if kv_server != 0 { PjrtLib.kv_server_stop(kv_server) }
+            std.sys.Stdio.eprintln("could not create coordinator client for $host:$port")
+            fail PjrtError.Runtime
+        }
+    }
+    errdefer {
+        if kv_client != 0 { PjrtLib.kv_client_free(kv_client) }
+        if kv_server != 0 { PjrtLib.kv_server_stop(kv_server) }
+    }
+    let logical = if expected is .Some("cpu") { partitions / cluster.num_nodes } else { 1u64 }
+    let (api, client) = raw_client_cluster(plugin, logical, cluster, kv_client)?
     errdefer release_client(api, client)
     let info = inspect_client(api, client)?
     if expected is .Some(backend) {
@@ -90,33 +159,85 @@ priv fn open_plugin_path(plugin: str, expected: Option<str>, partitions: u64) ->
             fail PjrtError.Loader
         }
     }
-    if info.devices < partitions || (expected is .Some(_) && info.platform != "cpu" && info.devices != partitions) {
-        std.sys.Stdio.eprintln("select exactly as many visible devices as training partitions")
-        fail PjrtError.InvalidTrial
-    }
     let a = RawClientAddressableDevices { client }
     check_api_error(api, PjrtLib.api_client_addressable_devices(api.api_client_addressable_devices, mut a))?
-    let addresses = std.ffi.Ptr.from_raw<u64>(a.addressable_devices)
-    let devices = [addresses.read_at(i) for i in 0..partitions]
+    let local_addrs = std.ffi.Ptr.from_raw<u64>(a.addressable_devices)
+    let (devices, global_devices, local_slots) = if cluster.num_nodes == 1 {
+        if info.devices < partitions || (expected is .Some(_) && info.platform != "cpu" && info.devices != partitions) {
+            std.sys.Stdio.eprintln("select exactly as many visible devices as training partitions")
+            fail PjrtError.InvalidTrial
+        }
+        let devs = [local_addrs.read_at(i) for i in 0..partitions]
+        let slots = [i for i in 0..partitions]
+        (devs.clone(), devs, slots)
+    } else {
+        let g = RawClientDevices { client }
+        check_api_error(api, PjrtLib.api_client_devices(api.api_client_devices, mut g))?
+        if g.num_devices != partitions || g.devices == 0 {
+            std.sys.Stdio.eprintln("expected $partitions global devices across ${cluster.num_nodes} nodes, got ${g.num_devices}")
+            fail PjrtError.InvalidTrial
+        }
+        let local_expected = partitions / cluster.num_nodes
+        if a.num_addressable_devices != local_expected || a.addressable_devices == 0 {
+            std.sys.Stdio.eprintln("expected $local_expected local addressable devices on node ${cluster.node_id}, got ${a.num_addressable_devices}")
+            fail PjrtError.InvalidTrial
+        }
+        let global_addrs = std.ffi.Ptr.from_raw<u64>(g.devices)
+        let raw_global = [global_addrs.read_at(i) for i in 0..g.num_devices]
+        let raw_local = [local_addrs.read_at(i) for i in 0..a.num_addressable_devices]
+        let (sorted_global, global_ids) = sort_by_device_id(api, raw_global)?
+        let (sorted_local, local_ids) = sort_by_device_id(api, raw_local)?
+        let slots: Vec<u64> = []
+        for lid in local_ids {
+            let slot = for idx in 0..global_ids.len() {
+                if global_ids[idx] == lid { break idx }
+            } else {
+                std.sys.Stdio.eprintln("local addressable device id $lid missing from global device list")
+                fail PjrtError.Runtime
+            }
+            slots.push(slot)
+        }
+        (sorted_local, sorted_global, slots)
+    }
     let staging = if mode == "pinned" { raw_zeros(16)? } else { 0u64 }
     let session = std.hot.box_new(client)
-    Pjrt { api, client, session, devices, platform: info.platform, plugin: plugin.clone(), staging, pool: std.sync.Mutex.new(Pool {}) }
+    Pjrt {
+        api, client, session, devices, global_devices, local_slots,
+        node_id: cluster.node_id, num_nodes: cluster.num_nodes,
+        kv_server, kv_client,
+        platform: info.platform, plugin: plugin.clone(), staging,
+        pool: std.sync.Mutex.new(Pool {})
+    }
+}
+
+pub fn open_cluster_mesh(dir: str, backend: str, partitions: u64, cluster: ClusterConfig) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
+    open_plugin(dir, backend, partitions, cluster)?
 }
 
 pub fn open_cpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, "cpu", partitions)?
+    open_plugin(dir, "cpu", partitions, ClusterConfig {})?
 }
 
 pub fn open_cuda_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, "cuda", partitions)?
+    open_plugin(dir, "cuda", partitions, ClusterConfig {})?
 }
 
 pub fn open_rocm_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, "rocm", partitions)?
+    open_plugin(dir, "rocm", partitions, ClusterConfig {})?
 }
 
 pub fn open_tpu_mesh(dir: str, partitions: u64) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
-    open_plugin(dir, "tpu", partitions)?
+    open_plugin(dir, "tpu", partitions, ClusterConfig {})?
+}
+
+pub fn Pjrt.node_id(p: Pjrt) -> u64 { p.node_id }
+pub fn Pjrt.num_nodes(p: Pjrt) -> u64 { p.num_nodes }
+pub fn Pjrt.is_primary(p: Pjrt) -> bool { p.node_id == 0 }
+pub fn Pjrt.local_devices(p: Pjrt) -> u64 { p.devices.len() }
+pub fn Pjrt.global_devices_count(p: Pjrt) -> u64 { p.global_devices.len() }
+
+pub fn Pjrt.barrier(p: Pjrt, phase: str, timeout_ms: i32) needs { PjrtLib, std.Unsafe, std.sys.Stdio } fails { PjrtError } {
+    kv_barrier(p.kv_client, phase, p.node_id, p.num_nodes, timeout_ms)?
 }
 
 pub fn open_pjrt(dir: str) -> Pjrt needs { PjrtLib, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { PjrtError, std.Malformed } {
@@ -135,7 +256,7 @@ priv fn release_buffer(api: RawApi, id: u64) needs { PjrtLib, std.sys.Stdio } {
 /// Release in-flight work before its executable, client and host staging area.
 pub fn close_pjrt(move p: Pjrt) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
     match p {
-        Pjrt { api, client, session, pool, staging, .. } => {
+        Pjrt { api, client, session, pool, staging, node_id, num_nodes, kv_server, kv_client, .. } => {
             let state = pool.into_inner()
             for step in state.pending.values_view() { discard_step(api, step) }
             for id in state.buffers { release_buffer(api, id) }
@@ -145,6 +266,13 @@ pub fn close_pjrt(move p: Pjrt) needs { PjrtLib, std.Unsafe, std.sys.Stdio } {
                 PjrtLib.free(staging)
             }
             release_client(api, client)
+            if kv_client != 0 {
+                if (try kv_shutdown_barrier(kv_client, kv_server, node_id, num_nodes, 30000)) is .Err(_) {
+                    std.sys.Stdio.eprintln("coordinator shutdown barrier failed")
+                }
+                PjrtLib.kv_client_free(kv_client)
+            }
+            if kv_server != 0 { PjrtLib.kv_server_stop(kv_server) }
             std.hot.box_drop<u64>(session)
         }
     }

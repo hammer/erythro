@@ -72,3 +72,16 @@ test "DeepSeek MLA stages use their own QK and value widths for cuDNN attention"
     t.model.deepseek = .Some(DeepSeek { qk_nope: 128, qk_rope: 64, value: 127 })
     expect_error(t, "QK")
 }
+
+test "cuDNN attention requests determinism only when autotune is disabled" {
+    let strict = Training {
+        cudnn_attention: true, autotune: false,
+        model: Llama { batch: 2, length: 64, layers: 1, width: 128, hidden: 128 }
+    }
+    let tuned = strict.clone()
+    tuned.autotune = true
+    let a = provide { Trace.Local } { strict.compile() }
+    let b = provide { Trace.Local } { tuned.compile() }
+    assert a.mlir.replace("\\22", "\"").contains(r#""force_deterministic":true"#)
+    assert !b.mlir.replace("\\22", "\"").contains("force_deterministic")
+}

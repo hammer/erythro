@@ -18,6 +18,8 @@ pub struct Training {
     linked_experts: bool = false
     /// Fused causal attention on CUDA. Each row holds one sequence.
     cudnn_attention: bool = false
+    /// Allow GPU autotuning and fast nondeterministic kernels on CUDA.
+    autotune: bool = false
     audit: bool = false
     trace_routes: bool = false
     balance: f32 = 0.0
@@ -111,8 +113,10 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
 }
 
 pub fn lower_training(c: Training, move p: Program) -> Artifact {
+    p.deterministic = !c.autotune
     if c.axes.is_empty() { return p.lower() }
     if c.cudnn_attention { p.fmha_axis = .Some(c.axes[0].clone()) }
+    if c.axes.len() == 1 && !c.fsdp { p.data_axis = .Some(c.axes[0].clone()) }
     p.partition(training_layout(c, p))
 }
 

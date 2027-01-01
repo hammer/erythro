@@ -4,11 +4,78 @@ pub fn expert_kernel(name: str) -> bool {
     name is "expert_expand" | "expert_contract" | "expert_expand_vjp" | "expert_contract_vjp"
 }
 
+priv fn mesh_expert_data(k: KernelSignature, target: str, axis: Axis) -> Result<str, str> {
+    let reverse = k.symbol.ends_with("_vjp")
+    let extra = if reverse { 1u64 } else { 0u64 }
+    let p = axis.size
+    if p < 2 || k.inputs.len() != 3 + extra || k.outputs.len() != 1 + extra {
+        return .Err("expected a sorted expert projection on one data axis")
+    }
+    let a = k.inputs[0].split("x")
+    let b = k.inputs[1].split("x")
+    if a.len() != 3 || b.len() != 4 || a[0].len() <= 7 || b[0].len() <= 7 {
+        return .Err("expected rank-two rows and rank-three expert bank on data axis")
+    }
+    let n = embedding_dim(a[0][7..a[0].len()])
+    let d = embedding_dim(a[1])
+    let e = embedding_dim(b[0][7..b[0].len()])
+    let h = embedding_dim(b[1])
+    let dt = if a[2] == "bf16>" { "bf16" } else { "f32" }
+    let x = "tensor<${n}x${d}x$dt>"
+    let w = "tensor<${e}x${h}x${d}x$dt>"
+    let ids = "tensor<${n}xi32>"
+    let y = "tensor<${n}x${h}x$dt>"
+    if n == 0 || d == 0 || e == 0 || h == 0 || n % p != 0 ||
+       k.inputs[0] != x || k.inputs[1] != w || k.inputs[2] != ids ||
+       (reverse && (k.inputs[3] != y || k.outputs[0] != x || k.outputs[1] != w)) ||
+       (!reverse && k.outputs[0] != y) {
+        return .Err("incompatible data-parallel expert bank and activation shapes")
+    }
+    let ln = n / p
+    let rows_sh = layout_text([axis.name.clone(), ""])
+    let bank_sh = layout_text(["", "", ""])
+    let labels_sh = layout_text([axis.name.clone()])
+    let stack_sh = layout_text([axis.name.clone(), "", "", ""])
+    let lx = "tensor<${ln}x${d}x$dt>"
+    let li = "tensor<${ln}xi32>"
+    let ly = "tensor<${ln}x${h}x$dt>"
+    let m = ffi_layout([1, 0])
+    let t = ffi_layout([2, 1, 0])
+    let opts = "api_version = 4 : i32, backend_config = {}"
+    let attrs = "operand_layouts = [$m, $t, ${ffi_layout([0])}"
+    let outputs = std.text.join(k.outputs, ", ")
+    if !reverse {
+        let body = "  func.func private @${k.symbol}(%a: $x, %w: $w, %i: $ids) -> ($outputs) {\n"
+        body.push("    %z = sdy.manual_computation(%a, %w, %i) in_shardings=[$rows_sh, $bank_sh, $labels_sh] out_shardings=[$rows_sh] ")
+        body.push("manual_axes={${std.json.encode(axis.name)}} (%xx: $lx, %ww: $w, %ii: $li) {\n")
+        body.push("      %r = stablehlo.custom_call @$target(%xx, %ww, %ii) {$opts, $attrs], result_layouts = [$m]} : ($lx, $w, $li) -> $ly\n")
+        body.push("      sdy.return %r : $ly\n    } : ($x, $w, $ids) -> ($y)\n")
+        body.push("    return %z : $outputs\n  }")
+        return .Ok(move body)
+    }
+    let piece = "tensor<1x${e}x${h}x${d}x$dt>"
+    let stacked = "tensor<${p}x${e}x${h}x${d}x$dt>"
+    let elem = "tensor<$dt>"
+    let body = "  func.func private @${k.symbol}(%a: $x, %w: $w, %i: $ids, %g: $y) -> ($outputs) {\n"
+    body.push("    %z:2 = sdy.manual_computation(%a, %w, %i, %g) in_shardings=[$rows_sh, $bank_sh, $labels_sh, $rows_sh] out_shardings=[$rows_sh, $stack_sh] ")
+    body.push("manual_axes={${std.json.encode(axis.name)}} (%xx: $lx, %ww: $w, %ii: $li, %gg: $ly) {\n")
+    body.push("      %r:2 = stablehlo.custom_call @$target(%xx, %ww, %ii, %gg) {$opts, $attrs, $m], result_layouts = [$m, $t]} : ($lx, $w, $li, $ly) -> ($lx, $w)\n")
+    body.push("      %piece = stablehlo.reshape %r#1 : ($w) -> $piece\n")
+    body.push("      sdy.return %r#0, %piece : $lx, $piece\n    } : ($x, $w, $ids, $y) -> ($x, $stacked)\n")
+    body.push("    %zero = stablehlo.constant dense<0.0> : $elem\n")
+    body.push("    %sum = stablehlo.reduce(%z#1 init: %zero) applies stablehlo.add across dimensions = [0] : ($stacked, $elem) -> $w\n")
+    body.push("    return %z#0, %sum : $outputs\n  }")
+    .Ok(move body)
+}
+
 // Global row tensors have a leading owner axis. A rank sees one copy of
 // each row, sorted IDs rebased to its own bank, and only its local weights.
 // Drop the size-one owner axis at the FFI boundary so EP1 and EP2 use the
 // same handler. The VJP keeps the bank gradient in the same local layout.
 priv fn mesh_expert(k: KernelSignature, target: str, mesh: Vec<Axis>) -> Result<str, str> {
+    if mesh.len() == 1 && mesh[0].name != "expert" {
+        return mesh_expert_data(k, target, mesh[0])
+    }
     let reverse = k.symbol.ends_with("_vjp")
     let extra = if reverse { 1u64 } else { 0u64 }
     if mesh.len() != 1 || mesh[0].name != "expert" || mesh[0].size < 2 ||

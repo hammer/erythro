@@ -48,7 +48,7 @@ priv fn fmha_dot(name: str, left: u64, right: u64, heads: u64) -> str {
 // CudnnfMHABackendConfig from xla/service/gpu/backend_configs.proto.
 // Wire convention follows gomlx/go-xla (ad7f91d), compute/xla/flash.go.
 // The intermediate shape describes the logical scores, never an allocation.
-priv fn fmha_config(dims: Vec<u64>, backward: bool) -> str {
+priv fn fmha_config(dims: Vec<u64>, backward: bool, deterministic: bool) -> str {
     let scale = std.f32.pow(dims[3].to_f32(), -0.5)
     let scores: Vec<str> = ["${dims[0]}", "${dims[2]}", "${dims[1]}", "${dims[1]}"]
     let shape = std.json.encode(scores)
@@ -61,7 +61,7 @@ priv fn fmha_config(dims: Vec<u64>, backward: bool) -> str {
     // Match strict_options before XLA fingerprints repeated calls. Otherwise
     // cuDNN sets this bit only on the first backward call it compiles and a
     // later layer reuses the workspace with a different graph fingerprint.
-    if backward { s.push(r#""force_deterministic":true,"#) }
+    if backward && deterministic { s.push(r#""force_deterministic":true,"#) }
     let dots: Vec<str> = if backward {
         [
             fmha_dot("bmm1_grad_gemm1", 2, 1, 1), fmha_dot("bmm1_grad_gemm2", 3, 1, 1),
@@ -134,7 +134,7 @@ priv fn fmha_text(p: Program, id: u64, forward: u64, cot: Option<Tensor>) -> str
         suffix = "\n      sdy.return ${components(symbol, outputs.len(), 0)} : ${std.text.join(local_out, ", ")}\n    }"
         suffix.push(" : (${std.text.join(inputs, ", ")}) -> (${std.text.join(outputs, ", ")})")
     }
-    let config = fmha_config(dims, backward)
+    let config = fmha_config(dims, backward, p.deterministic)
     let (params, results) = fmha_types(dims, value, backward)
     let attrs = "api_version = 2 : i32, backend_config = \"$config\", operand_layouts = [$layouts], result_layouts = [$result_layouts, ${ffi_layout([0])}]"
     let call = "$symbol:${results.len()+1} = stablehlo.custom_call @$target($args) {$attrs}"

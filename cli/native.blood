@@ -119,6 +119,7 @@ priv fn check_kv_cache(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.
 }
 
 priv fn native_check(p: Pjrt) needs { std.Unsafe, std.mem.Arena, PjrtLib, std.sys.Stdio } fails { PjrtError, std.Malformed } {
+    check_kv_store_local()?
     check_linked_product(p)?
     assert p.live_buffers() == 0
     check_linked_training(p)?
