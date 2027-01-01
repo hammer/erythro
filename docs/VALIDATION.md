@@ -30,9 +30,9 @@ The [example](../examples/recipes/compare.json) varies one setting. Check the lo
 ./scripts/checks/check_native.sh .pjrt
 ```
 
-This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or reuses the verified CPU plugin. It runs the Blood tests, checks offline installation and plugin selection, executes a standalone derivative, trains on eight logical devices and runs the README comparison. A five-step run must reproduce the same checkpoint bytes after interruption at step two and recovery from a warm executable cache. This suite also needs Git, `cmp` and OpenSSL 3’s `libcrypto.so.3`.
+This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or reuses the verified CPU plugin. It runs the Blood tests, verifies offline PTX emission, checks offline installation and plugin selection, executes a standalone derivative, verifies StableHLO and PTX kernel binding guardrails, trains on eight logical devices and runs the README comparison. A five-step run must reproduce the same checkpoint bytes after interruption at step two and recovery from a warm executable cache. This suite also needs Git, `cmp` and OpenSSL 3’s `libcrypto.so.3`.
 
-[CI](../.github/workflows/cpu.yml) builds this suite from a source archive containing Blood, shell, JSON, the StableHLO examples and the CUDA lockfile. It launches the built programs with an empty environment and a nonexistent search path. A different job installs Python and exercises the [independent references](../integrations/levanter/README.md).
+[CI](../.github/workflows/cpu.yml) builds this suite from a source archive containing Blood, C (`pjrt/ptx_ffi.c`), shell, JSON, the StableHLO examples and the CUDA lockfile. It launches the built programs with an empty environment and a nonexistent search path. Separate jobs install NumPy or JAX to exercise training checks, diagnostics, ATE-Bench and the [independent references](../integrations/levanter/README.md).
 
 ## Where to test a change
 
@@ -41,6 +41,8 @@ This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or 
 | Shape rules, trace, gradient or lowering | A Blood `*_tests.blood` case near the implementation. Use [seeded tests](../core/properties_tests.blood) for shape families. |
 | PJRT ownership or execution | [Native checks](../cli/native.blood) with actual inputs, donation and a real plugin |
 | Kernel substitution | [Paired training and a zero-gradient control](../examples/kernels/README.md) with `./scripts/checks/check_kernels.sh .pjrt` |
+| PTX emission, CUDA Driver or PTX FFI | `ptx/`, `cuda/` and `pjrt/ptx_ffi_tests.blood` tests, `./scripts/checks/check_kernels.sh --check-spills --ptx all`, and GPU probes `hemax probe ptx-cuda` / `native-ptx-cuda` ([PTX guide](PTX.md)) |
+| Tokenizer, corpus, generation or `doctor` | `tokenizer/` and `corpus/` Blood tests plus `scripts/train/check_{tokenizer,parquet,generate,doctor}.py` |
 | Training or state recovery | [Example recipes](../examples/recipes/) and the uninterrupted versus resumed comparison above |
 | New mathematical behavior | An independent numerical expectation. See the [reference suite](../integrations/levanter/VALIDATION.md#where-to-test-a-change) for finite differences and comparisons. |
 | Device-specific behavior | [GPU checks](TRAINING.md#measure-gpu-performance) on the intended backend |
@@ -52,7 +54,7 @@ This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or 
 ./scripts/checks/check_core.sh .pjrt
 ```
 
-[This example](../scripts/checks/check_core.sh) creates an independent workspace with `core/` and `pjrt/`. It verifies that a pure `hemax_core` package traces and lowers with no FFI capability, then builds a small `hemax_pjrt` application that differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
+[This example](../scripts/checks/check_core.sh) creates an independent workspace with `core/`, `ptx/` and `pjrt/` (including `pjrt/ptx_ffi.c`). It verifies that a pure `hemax_core` package traces and lowers with no FFI capability, then builds a small `hemax_pjrt` application that differentiates a sum of squares, compiles the result, transfers `[3, -2]` and checks that the gradient is `[6, -4]`. It also checks the supported element types and a partitioned program. Use its manifests and `main.blood` as a starting point.
 
 ## How a training step reaches XLA
 

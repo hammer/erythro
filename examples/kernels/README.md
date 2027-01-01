@@ -64,6 +64,18 @@ Use a matching platform. The gate accepts a single device. See the sharding rule
 
 List minor-to-major permutations for each input and then each result. Attributes use F32 and I64. An alias requires one result of the same shape, dtype and layout as the specified input. Declare the backward handler separately. For this gate the pullback uses the same attributes, layouts `[[0,1],[0],[0],[0,1],[0,1],[0]]` and no alias. It takes the three original inputs and a matrix cotangent, then returns the matrix and weight gradients. Run [the FFI checks](../../docs/FFI.md#register-a-kernel-through-pjrt) to exercise the gate through both call paths.
 
+## Try a zero-`nvcc` Blood-PTX kernel
+
+On NVIDIA GPUs, Hemax can also emit PTX directly in Blood and register it in-process without `nvcc`, XLA headers or an external `.so` ([PTX guide](../../docs/PTX.md)). Built-in PTX bindings need no `--allow-ffi` flag and keep `HEMAX_PJRT_CACHE_DIR` executable caching enabled:
+
+```sh
+./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_90
+model='{"compute":"fp32","donate":true,"linked_embedding":true,"kernels":[{"symbol":"embedding_vjp","ptx":{"builtin":"embedding_vjp"}}]}'
+CUDA_VISIBLE_DEVICES=0 ./hemax train-cuda .pjrt "{\"training\":$model}"
+```
+
+Custom PTX loaded from `"file"` or `"source"` requires `--allow-ffi` plus a declarative `entry`, `block`, `grid` and `params` spec.
+
 ## Reuse after a rebuild
 
 For a dynamically linked handler, list each dependency that can change the calculation. Use the actual file paths the loader resolves on this host. For example, this binding fingerprints a wrapper and its embedding implementation.
@@ -88,7 +100,7 @@ To measure restart costs on CPU, build Hemax, then run the following with the sa
 ./scripts/checks/check_linker.sh .pjrt "$include"
 ```
 
-This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Hemax’s combined trace and compile time in milliseconds. Linked StableHLO can reuse the executable cache. Registering an FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
+This check resumes a six-update run from step three in three fresh processes per binding. It prints wall time and Hemax’s combined trace and compile time in milliseconds. Linked StableHLO and Blood-owned [PTX bindings](../../docs/PTX.md) can reuse the executable cache. Registering an external shared-library FFI handler disables executable caching for the whole client. Compare end-to-end restart time when choosing a kernel for short trials. The check also replaces just the dependency at the same path, verifies that training changes and the old checkpoint fails, then restores the original file and verifies an identical final checkpoint.
 
 ## Use the linker from Blood
 
@@ -122,6 +134,7 @@ The timing command starts with the paired recipe, tests the MoE mesh and forces 
 | Operation | Supported layout | Limits |
 |---|---|---|
 | Built-in or linked StableHLO embedding | One device or a data mesh | Specialize to global microbatch shapes. |
+| Built-in Blood-PTX embedding / gate ([PTX guide](../../docs/PTX.md)) | One CUDA device with FP32 or BF16 | Zero `nvcc` or external `.so`; no `--allow-ffi` required for built-ins; preserves PJRT executable caching. |
 | Example CUDA embedding FFI | One device with FP32 or BF16, data mesh with FP32 | The CPU example accepts FP32. No explicit layouts, aliases or attributes on the mesh. |
 | Linked gate and pullback | One device | Explicit layouts and attributes, forward alias. |
 | [Linked expert projections](../../docs/MOE.md) | Local or two owners per DeepSeek stage | Use the matching expert library. Ordinary replicated training binds the library on one device. |

@@ -23,7 +23,7 @@ Hemax follows the [DeepSeek-V2-Lite configuration](https://github.com/mlc-ai/pit
 
 ## Prepare local DCLM data
 
-Use local [DeepSeek-V2-Lite](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite) tokenizer files and DCLM shards whose JSON records contain a `text` field. The optional [packer](../scripts/train/prepare_dclm.py) accepts JSONL and Zstandard-compressed JSONL. It never fetches data or loads remote model code. In a separate Python 3.12 environment run
+Use local [DeepSeek-V2-Lite](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite) tokenizer files and DCLM shards whose JSON records contain a `text` field. You can pack `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz` or `.parquet` corpora directly in Blood with [`hemax prepare`](TRAINING.md#train-on-a-real-text-corpus) (zero Python), or use the optional Python [packer](../scripts/train/prepare_dclm.py) below. It never fetches data or loads remote model code. In a separate Python 3.12 environment run
 
 ```sh
 python -m pip install numpy==2.3.5 transformers==4.57.3 tokenizers==0.22.2 zstandard==0.25.0
@@ -55,7 +55,7 @@ The packer uses subsequent documents for validation, excludes exact training doc
 
 Set `trial.initial_weights` to a local directory containing `model.safetensors` or `model.safetensors.index.json` and its shards. Use one seed. Hemax [checks names, shapes, byte ranges and dtypes](../model/safetensors.blood) against the recipe, assembles the expert banks and starts Adam with zero moments and step zero. F32, BF16 and F16 are accepted. Verify model settings in the source configuration yourself. Identically shaped weights can use different rotary settings.
 
-For a Hugging Face export, set top-level `export_hf` to a fresh directory. It receives FP32 `model.safetensors` and `config.json`. Keep the tokenizer alongside these files separately. For an exact restart use the native [checkpoint and resume options](TRAINING.md#a-reproducible-edit) with the same data, initialization, backend and training schedule. Only a native checkpoint preserves the optimizer state and step.
+For a Hugging Face export, set top-level `export_hf` to a fresh directory (and optionally `export_tokenizer` to copy the matching `tokenizer.json`). It receives FP32 `model.safetensors` and `config.json`, which can be passed directly to `./hemax generate` / `./hemax generate-cuda --weights DIR` for KV-cached decoding. For an exact restart use the native [checkpoint and resume options](TRAINING.md#a-reproducible-edit) with the same data, initialization, backend and training schedule. Only a native checkpoint preserves the optimizer state and step.
 
 ## Verify an edit
 

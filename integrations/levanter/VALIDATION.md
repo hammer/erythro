@@ -92,9 +92,9 @@ For example, a Blood test traces repeated expert selection and inspects the accu
 
 ## Use Hemax without the decoder
 
-For a new model, depend on [`hemax_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`hemax_pjrt`](../../pjrt/package.blood) to compile and run through PJRT, and [`hemax_model`](../../model/package.blood) to reuse the pure decoder and optimizer. All three packages use the `hemax` namespace. Blood requires a direct dependency on each package you call.
+For a new model, depend on [`hemax_core`](../../core/package.blood). It contains the tensor operations, automatic differentiation and StableHLO lowering with no FFI capability. Add [`hemax_pjrt`](../../pjrt/package.blood) (along with its pure-Blood dependency [`hemax_ptx`](../../ptx/package.blood)) to compile and run through PJRT, and [`hemax_model`](../../model/package.blood) to reuse the pure decoder and optimizer. The `core/`, `pjrt/` and `model/` packages use the `hemax` namespace; `ptx/` uses `ptx` (and optional [`hemax_cuda`](../../cuda/package.blood) uses `cuda`). Blood requires a direct dependency on each package you call.
 
-After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing `core/` and `pjrt/`, checks pure tracing without FFI, then differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
+After [installing PJRT](../../docs/PJRT.md), run `./scripts/checks/check_core.sh .pjrt`. The [script](../../scripts/checks/check_core.sh) creates a separate workspace containing `core/`, `ptx/` and `pjrt/` (including `pjrt/ptx_ffi.c`), checks pure tracing without FFI, then differentiates the sum of squares, compiles the gradient on CPU and checks that the input `[3, -2]` produces `[6, -4]`.
 
 ## Inspect derivatives and loops
 

@@ -30,7 +30,10 @@ On any machine with `ptxas` installed, verify zero stack frames and zero registe
 
 ```sh
 ./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_80
+./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_89
 ./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_90
+./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_100a
+./scripts/checks/check_kernels.sh --check-spills --ptx all --arch sm_120a
 ```
 
 ## Run standalone CUDA Driver and XLA/PJRT probes on GPU
@@ -40,6 +43,7 @@ With an NVIDIA GPU and installed [CUDA PJRT plugin](PLUGINS.md#nvidia):
 ```sh
 # 1. Standalone CUDA Driver API probe (saxpy, square, row_sum, scale_bf16; no PJRT)
 CUDA_VISIBLE_DEVICES=0 ./hemax probe ptx-cuda
+CUDA_VISIBLE_DEVICES=0 compute-sanitizer --tool memcheck ./hemax probe ptx-cuda
 
 # 2. In-process XLA/PJRT PTX probe (gate + norm2 remat/alias + FP32/BF16 embedding_vjp training parity)
 CUDA_VISIBLE_DEVICES=0 ./hemax probe native-ptx-cuda .pjrt

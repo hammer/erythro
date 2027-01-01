@@ -38,7 +38,7 @@ Keep at least 8 GB free for a fresh install and its download cache. The [CUDA lo
 
 The launcher and `--check` set `PATH`, `LD_LIBRARY_PATH` and the XLA CUDA data directory for their own processes. Use an installation path without spaces or colons and remove any existing `--xla_gpu_cuda_data_dir` from `XLA_FLAGS`. Direct invocations of `./hemax` use your shell's environment. To return to system CUDA, unlink only the `.pjrt/cuda-runtime` symlink.
 
-The host still needs a [compatible NVIDIA driver and GPU](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu). Staging works on a CPU host. Run `--check` on the GPU host to verify the pinned plugin, bundled files, loader paths and driver access. It uses Git and Blood to build a temporary driver probe offline. The probe calls `cuInit` and `cuDeviceGetCount` without opening a PJRT client.
+The host still needs a [compatible NVIDIA driver and GPU](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu). Staging works on a CPU host. Run `--check` on the GPU host to verify the pinned plugin, bundled files, loader paths and driver access. It uses Git and Blood to build a temporary driver probe offline. The probe calls `cuInit` and `cuDeviceGetCount` without opening a PJRT client. With an NVIDIA driver present, you can also run standalone pure-Blood PTX kernels (`./hemax probe ptx-cuda`) or zero-`nvcc` XLA FFI PTX kernels (`./hemax probe native-ptx-cuda .pjrt`); see [PTX kernels](PTX.md).
 
 ## AMD and TPU
 

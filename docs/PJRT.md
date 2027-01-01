@@ -4,7 +4,7 @@ Blood traces a decoder, initializes its parameters, trains it and scores a held-
 
 ## Build and run on Linux x86-64
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18 for linking, Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its standard library, Clang 18 (which links Blood objects and compiles the self-contained C11 trampoline `pjrt/ptx_ffi.c` with no CUDA toolkit required on CPU), Bash, curl, GNU tar, coreutils and `flock` (util-linux). From the repository root run
 
 ```sh
 blood check && blood test && blood build hemax.main --release -o hemax
@@ -46,7 +46,7 @@ export HEMAX_PJRT_CACHE_DIR="$PWD/.pjrt/compiled"
 ./hemax train .pjrt examples/recipes/mesh.json
 ```
 
-Build Hemax first with `blood build hemax.main --release -o hemax`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. A [linked StableHLO function](../examples/kernels/README.md) becomes part of the graph. Registering custom handlers disables caching for that client.
+Build Hemax first with `blood build hemax.main --release -o hemax`. The first call stores the update and scorer under a file lock. The second prints two cache hits on stderr. The key includes the graph, compile options, device assignment, device kind, platform version, plugin file identity and selected environment settings. A [linked StableHLO function](../examples/kernels/README.md) becomes part of the graph. Registering external shared-library FFI handlers disables caching for that client; Blood-owned [PTX handlers](PTX.md) keep executable caching enabled because their PTX source and launch descriptor are hashed into the graph target.
 
 Executables contain native code. Use a trusted per-host directory owned by you with mode 0700. The runtime creates the last directory if missing. A damaged entry stops the run. Remove the named file and retry. Use a fresh directory after driver or runtime changes and prune old files yourself when idle. Unset the variable to disable caching.
 
@@ -93,6 +93,6 @@ For a split input, pass the global shape, contiguous data and zero-based split d
 
 ## Runtime boundaries
 
-- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders. [Data-parallel training](TRAINING.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
+- `hemax probe native` runs on CPU. [Hemax training](PLUGINS.md) also supports CUDA and has experimental ROCm and TPU loaders; on NVIDIA GPUs, `hemax probe ptx-cuda` runs standalone PTX through the CUDA Driver API without PJRT and `hemax probe native-ptx-cuda .pjrt` exercises in-process XLA FFI PTX kernels ([PTX guide](PTX.md)). [Data-parallel training](TRAINING.md#local-data-parallelism) replicates the state. The [DeepSeek pipeline](PIPELINE.md) splits layers and routed experts across local device groups. Both layouts have run on up to eight H100s on one host.
 - The [optional reference suite](../integrations/levanter/README.md) includes a NumPy worker, a second runtime, linked kernels and Levanter comparisons. The worker copies arrays back to the host on each call. Use the native runner for measurements of device-resident training.
 - Two plugins can ship different XLA builds. Record the plugin, hardware, graph, cache state, synchronization points and input shapes when comparing timings.
