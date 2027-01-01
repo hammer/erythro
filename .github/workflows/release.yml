@@ -1,0 +1,104 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag label for dry-run artifacts
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Clang 18 is available
+        run: |
+          if ! command -v /usr/lib/llvm-18/bin/clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang-18 lld-18
+          fi
+      - uses: ./.github/actions/blood
+      - name: Check, test, and build release hemax binary
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood test --engine native
+          blood build hemax.main --release -o hemax
+      - name: Smoke test release binary
+        run: |
+          ./hemax --help >/dev/null
+          ./hemax plan examples/recipes/moe.json >/dev/null
+          ./hemax plan examples/recipes/deepseek-v2-lite.json >/dev/null
+          ./hemax emit ptx sm_90 all >/dev/null
+      - name: Package tarball
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          stage="$RUNNER_TEMP/hemax-$TARGET"
+          mkdir -p "$stage/scripts"
+          cp hemax README.md "$stage/"
+          cp -R scripts/pjrt "$stage/scripts/pjrt"
+          mkdir -p dist
+          tar -czf "dist/hemax-$TARGET.tar.gz" -C "$RUNNER_TEMP" "hemax-$TARGET"
+          (cd dist && sha256sum "hemax-$TARGET.tar.gz" > "hemax-$TARGET.tar.gz.sha256")
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hemax-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Assemble checksums and publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify and combine SHA256SUMS.txt
+        run: |
+          cd dist
+          cat hemax-*.tar.gz.sha256 | sort > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          rm -f hemax-*.tar.gz.sha256
+          ls -lh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hemax-release-bundle
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release create "$tag" dist/hemax-*.tar.gz dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Hemax $tag" \
+            --generate-notes

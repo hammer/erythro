@@ -10,7 +10,7 @@ Training and data:
   resolve|plan [RECIPE [--explain]]
   tokenize TOKENIZER_PATH TEXT [--hf-default] [--skip-special]
   prepare CONFIG_JSON | --tokenizer PATH --data PATH --out DIR [...]
-  export-check HF_DIR [--spec SPEC_JSON] [--allow-missing-tokenizer] [--allow-missing-generation-config]
+  export-check HF_DIR [--spec SPEC_JSON] [--marin-upload] [--allow-missing-tokenizer] [--allow-missing-generation-config]
   train|train-cuda|train-rocm|train-tpu PJRT_DIR [RECIPE [--allow-ffi]]
   compare|compare-cuda|compare-rocm|compare-tpu PJRT_DIR COMPARISON [--allow-ffi]
   pipeline|pipeline-cuda PJRT_DIR PLAN [--allow-ffi]

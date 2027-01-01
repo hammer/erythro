@@ -192,3 +192,70 @@ test "export-check catches dropped legacy rope_theta, null torch_dtype, wrong qk
         assert !r3.passed && has_error(r3, "nonfinite")
     }
 }
+
+priv fn setup_valid_marin_upload(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    setup_valid_export(dir)?
+    write_text_file("$dir/generation_config.json", r#"{
+      "bos_token_id": 0,
+      "eos_token_id": [1, 2],
+      "do_sample": true,
+      "temperature": 0.6,
+      "top_p": 0.95
+    }"#)?
+    write_text_file("$dir/LICENSE", "OpenMDW License 1.1\nFull text of OpenMDW 1.1.\n")?
+    write_text_file("$dir/README.md", r#"---
+license: openmdw-1.1
+---
+
+# Marin Test Model
+
+Research artifact. This model has not been properly tested or evaluated and is not necessarily secure. Use at your own risk in production settings.
+
+We release our tools to the public with the intent that they are used safely, ethically, and responsibly. They are meant to contribute to the public's understanding of science, and aid in its advancement. By using this Marin model, you agree to comply with all applicable law.
+"#)?
+}
+
+test "export-check --marin-upload verifies OpenMDW license, model card disclaimers, sampling defaults, and Gemma/Llama turn markers" {
+    provide { std.sys.MemFs } {
+        setup_valid_marin_upload("marin_ok")?
+        let ok = check_export("marin_ok", ExportSpec { marin_upload: true })?
+        assert ok.passed
+        assert ok.errors.is_empty()
+
+        // Missing LICENSE and missing research-artifact warning
+        setup_valid_marin_upload("marin_bad_card")?
+        std.sys.Fs.remove("marin_bad_card/LICENSE")?
+        write_text_file("marin_bad_card/README.md", "---\nlicense: apache-2.0\n---\nNo warnings.\n")?
+        write_text_file("marin_bad_card/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": [1, 2], "do_sample": false}"#)?
+        let bad = check_export("marin_bad_card", ExportSpec { marin_upload: true })?
+        assert !bad.passed
+        assert has_error(bad, "missing LICENSE")
+        assert has_error(bad, "license: openmdw-1.1")
+        assert has_error(bad, "research-artifact warning")
+        assert has_error(bad, "responsible-use paragraph")
+        assert has_error(bad, "do_sample: true")
+        assert has_error(bad, "missing temperature")
+        assert has_error(bad, "missing top_p")
+
+        // Detect missing <end_of_turn> stop ID from chat_template (levanter END_OF_TURN_TOKENS)
+        setup_valid_export("gemma_stop")?
+        write_text_file("gemma_stop/tokenizer.json", r#"{
+          "version": "1.0",
+          "added_tokens": [
+            {"id": 0, "content": "<bos>", "special": true},
+            {"id": 1, "content": "<eos>", "special": true},
+            {"id": 2, "content": "<end_of_turn>", "special": true}
+          ],
+          "model": {
+            "type": "WordLevel",
+            "vocab": {"<bos>": 0, "<eos>": 1, "<end_of_turn>": 2, "hi": 3, "a": 4, "b": 5, "c": 6, "d": 7},
+            "unk_token": "a"
+          },
+          "pre_tokenizer": {"type": "WhitespaceSplit"}
+        }"#)?
+        write_text_file("gemma_stop/tokenizer_config.json", r#"{"chat_template": "{{ text }}<end_of_turn>"}"#)?
+        write_text_file("gemma_stop/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": [1]}"#)?
+        let r_stop = check_export("gemma_stop", ExportSpec {})?
+        assert !r_stop.passed && has_error(r_stop, "<end_of_turn>")
+    }
+}

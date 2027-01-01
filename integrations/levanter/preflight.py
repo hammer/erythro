@@ -233,7 +233,7 @@ def normalize_launch_config(raw: dict) -> tuple[dict, list[str], dict]:
 
     # Check optimizer inert weight_decay on Hyperball/MuonH (catches marin#7783).
     opt_type = str(opt_in.get("type", "")).lower()
-    use_hyperball = opt_in.get("hyperball") is not None or opt_type in ("hyperball", "muonh", "muon")
+    use_hyperball = opt_in.get("hyperball") is not None or opt_type in ("hyperball", "muonh", "adamh")
     decay = float(opt_in.get("decay", opt_in.get("weight_decay", 0.0 if use_hyperball else 0.1)))
     if use_hyperball and decay != 0.0:
         errors.append(

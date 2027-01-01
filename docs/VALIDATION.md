@@ -43,8 +43,8 @@ This [script](../scripts/checks/check_native.sh) builds `hemax` and installs or 
 | Kernel substitution | [Paired training and a zero-gradient control](../examples/kernels/README.md) with `./scripts/checks/check_kernels.sh .pjrt` |
 | PTX emission, CUDA Driver or PTX FFI | `ptx/`, `cuda/` and `pjrt/ptx_ffi_tests.blood` tests, `./scripts/checks/check_kernels.sh --check-spills --ptx all`, and GPU probes `hemax probe ptx-cuda` / `native-ptx-cuda` ([PTX guide](PTX.md)) |
 | Tokenizer, corpus, generation or `doctor` | `tokenizer/` and `corpus/` Blood tests plus `scripts/train/check_{tokenizer,parquet,generate,doctor}.py` |
-| HF export and serving configs | `./hemax export-check HF_DIR [--spec SPEC_JSON]` (pure Blood streaming `.safetensors`, `config.json`, `tokenizer.json`, and `generation_config.json` audit) |
-| Marin pre-launch CPU/1-GPU gates | `python integrations/levanter/preflight.py CONFIG`, `sft_rl_audit.py`, `replay_nvfp4.py`, `check_kernel_contracts.py [--cuda]`, and `test_remat.py` (MoE `save_moe` route preservation) |
+| HF export and serving configs | `./hemax export-check HF_DIR [--spec SPEC_JSON] [--marin-upload]` (pure Blood streaming `.safetensors`, `config.json`, `tokenizer.json`, `generation_config.json`, and Marin OpenMDW upload checks) |
+| Marin pre-launch CPU/1-GPU gates | `python integrations/levanter/marin_adapter.py CONFIG --run-preflight`, `preflight.py`, `sft_rl_audit.py`, `replay_nvfp4.py`, `check_kernel_contracts.py [--cuda]`, and `test_remat.py` (MoE `save_moe` route preservation) |
 | Training or state recovery | [Example recipes](../examples/recipes/) and the uninterrupted versus resumed comparison above |
 | New mathematical behavior | An independent numerical expectation. See the [reference suite](../integrations/levanter/VALIDATION.md#where-to-test-a-change) for finite differences and comparisons. |
 | Device-specific behavior | [GPU checks](TRAINING.md#measure-gpu-performance) on the intended backend |

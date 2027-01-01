@@ -5,9 +5,25 @@ runs:
   steps:
     - shell: bash
       run: |
-        mkdir "$RUNNER_TEMP/blood"
-        curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-        echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tgz" | sha256sum --check -
+        set -euo pipefail
+        arch="$(uname -m)"
+        case "$arch" in
+          x86_64|amd64)
+            tarball="blood-0.0.28-linux-x86_64.tar.gz"
+            sha256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+            ;;
+          aarch64|arm64)
+            tarball="blood-0.0.28-linux-arm64.tar.gz"
+            sha256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+            ;;
+          *)
+            echo "unsupported architecture: $arch" >&2
+            exit 1
+            ;;
+        esac
+        mkdir -p "$RUNNER_TEMP/blood"
+        curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.28/$tarball" -o "$RUNNER_TEMP/blood.tgz"
+        echo "$sha256  $RUNNER_TEMP/blood.tgz" | sha256sum --check -
         tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
         echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
         echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
