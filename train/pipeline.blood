@@ -64,12 +64,12 @@ priv fn compile_block(p: hemax.Pjrt, job: Pipeline, global_index: u64, local_ind
     s.shard_head = job.shard_head
     let f = provide { hemax.Trace.Local } { linked_stage(s, c)? }
     let graph = std.hash.fnv1a(f.graph.mlir)
-    let forward = p.prepare_linked_at(f, first)?
+    let forward = p.prepare_linked_at_with(f, first, c.autotune)?
     s.mode = "accumulate"
     s.routes = c.trace_routes
     let b = provide { hemax.Trace.Local } { linked_stage(s, c)? }
     graph = std.hash.fnv1a_from(graph, b.graph.mlir)
-    let backward = p.prepare_linked_at(b, first)?
+    let backward = p.prepare_linked_at_with(b, first, c.autotune)?
     let w = hemax.stage_weights(backward.inputs)
     let zero = p.prepare_at(provide { hemax.Trace.Local } { hemax.stage_zero(w, owners) }, first)?
     let norm = p.prepare_at(provide { hemax.Trace.Local } { hemax.stage_squared(w, owners, c.microbatches) }, first)?
@@ -213,12 +213,260 @@ priv fn kv_get_f64(kv: hemax.KvSession, key: str) -> f64 needs { std.Unsafe, hem
     std.f64.from_bits(std.bytes.load_u64_le(bytes, 0))
 }
 
-priv fn advance_pipeline(p: hemax.Pjrt, kv: hemax.KvSession, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool, stage_start: u64) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.sys.IoError, StorageError } {
+priv fn run_forward_window(
+    p: hemax.Pjrt,
+    kv: hemax.KvSession,
+    blocks: [Block],
+    states: [Map<str, u64>],
+    sums: [Map<str, u64>],
+    job: Pipeline,
+    batch: [i32],
+    step: u64,
+    train_step: bool,
+    stage_start: u64,
+    offset: u64,
+    rows: u64,
+    act_shape: [u64],
+    act_dtype: str,
+    phase: str,
+    enabled: bool,
+    mut hidden: Vec<u64>,
+    dy: [u64],
+    mut loss: f64,
+    mut stats: PipelineStep,
+    mut times: PipelineProfile,
+) needs { std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let c = job.recipe.training
+    let local_stages = blocks.len()
+    let stage_end = stage_start + local_stages
+    let size = batch.len() / c.microbatches
+    let stop = if train_step && stage_end == job.stages { local_stages - 1 } else { local_stages }
+    if stop == 0 { return }
+    for tick in 0..(rows + stop - 1) {
+        let calls: Vec<hemax.PjrtProgram> = []
+        let feeds: Vec<Map<str, u64>> = []
+        let first = if tick < rows { 0u64 } else { tick - rows + 1 }
+        let last = std.num.min(stop, tick + 1)
+        for li in first..last {
+            let row = tick - li
+            let j = offset + row
+            let gi = stage_start + li
+            if li == 0 && gi > 0 {
+                let t = std.sys.Clock.now()
+                hidden[row * local_stages] = recv_stage_tensor(p, kv, blocks[0].forward, act_shape.to_vec(), act_dtype, "hemax/pp/$phase/$step/f/$gi/$j")?
+                stats.transfer_submit_ns += std.sys.Clock.now() - t
+            }
+            let tokens = batch[j * size..(j + 1) * size]
+            let before = if enabled { std.sys.Clock.now() } else { 0u64 }
+            let prog = blocks[li].forward
+            calls.push(prog.clone())
+            feeds.push(stage_feed(p, prog, states[li], Map.new(), tokens, hidden[row * local_stages + li], 0)?)
+            if enabled { times.forward[li].feed_ns += std.sys.Clock.now() - before }
+        }
+        let timing: Vec<hemax.LaunchTiming> = []
+        if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
+        let start_group = std.sys.Clock.now()
+        let results = p.execute_group(calls, feeds, mut timing)?
+        stats.forward_group_ns += std.sys.Clock.now() - start_group
+        for li in first..last {
+            let row = tick - li
+            let j = offset + row
+            let gi = stage_start + li
+            if enabled { times.forward[li].add_launch(timing[li - first]) }
+            let out = results[li - first]
+            // Only a training pass needs activations for recomputation.
+            if !train_step { hidden[row * local_stages + li] = 0 }
+            if gi + 1 == job.stages {
+                loss += checked_loss(p, out)?.to_f64()
+            } else if li + 1 < local_stages {
+                let t = std.sys.Clock.now()
+                hidden[row * local_stages + li + 1] = p.transfer(hemax.get_buffer(out, "hidden")?, blocks[li + 1].forward)?
+                let elapsed = std.sys.Clock.now() - t
+                stats.transfer_submit_ns += elapsed
+                if enabled { times.forward[li].transfer_submit_ns += elapsed }
+            } else {
+                let t = std.sys.Clock.now()
+                send_stage_tensor(p, kv, hemax.get_buffer(out, "hidden")?, act_shape.to_vec(), act_dtype, "hemax/pp/$phase/$step/f/${gi + 1}/$j")?
+                let elapsed = std.sys.Clock.now() - t
+                stats.transfer_submit_ns += elapsed
+                if enabled { times.forward[li].transfer_submit_ns += elapsed }
+            }
+        }
+        let release = if enabled { std.sys.Clock.now() } else { 0u64 }
+        collect_live(p, states.to_vec(), sums.to_vec(), hidden, dy.to_vec())?
+        if enabled { times.release_ns += std.sys.Clock.now() - release }
+    }
+}
+
+priv fn run_backward_window(
+    p: hemax.Pjrt,
+    kv: hemax.KvSession,
+    blocks: [Block],
+    states: [Map<str, u64>],
+    mut sums: Vec<Map<str, u64>>,
+    job: Pipeline,
+    batch: [i32],
+    step: u64,
+    stage_start: u64,
+    offset: u64,
+    rows: u64,
+    act_shape: [u64],
+    act_dtype: str,
+    phase: str,
+    enabled: bool,
+    mut hidden: Vec<u64>,
+    mut dy: Vec<u64>,
+    mut loss: f64,
+    mut stats: PipelineStep,
+    mut times: PipelineProfile,
+) needs { std.sys.Fs, std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.sys.IoError, StorageError } {
     let r = job.recipe
     let c = r.training
     let local_stages = blocks.len()
+    let size = batch.len() / c.microbatches
+    for tick in 0..(rows + local_stages - 1) {
+        let calls: Vec<hemax.PjrtProgram> = []
+        let feeds: Vec<Map<str, u64>> = []
+        let first = if tick < rows { 0u64 } else { tick - rows + 1 }
+        let last = std.num.min(local_stages, tick + 1)
+        for k in first..last {
+            let row = tick - k
+            let j = offset + row
+            let li = local_stages - 1 - k
+            let gi = stage_start + li
+            if li + 1 == local_stages && gi + 1 < job.stages {
+                let t = std.sys.Clock.now()
+                dy[row] = recv_stage_tensor(p, kv, blocks[li].backward, act_shape.to_vec(), act_dtype, "hemax/pp/$phase/$step/b/$gi/$j")?
+                stats.transfer_submit_ns += std.sys.Clock.now() - t
+            }
+            if li == 0 && gi > 0 && hidden[row * local_stages] == 0 {
+                let t = std.sys.Clock.now()
+                hidden[row * local_stages] = recv_stage_tensor(p, kv, blocks[0].backward, act_shape.to_vec(), act_dtype, "hemax/pp/$phase/$step/f/$gi/$j")?
+                stats.transfer_submit_ns += std.sys.Clock.now() - t
+            }
+            let tokens = batch[j * size..(j + 1) * size]
+            let before = if enabled { std.sys.Clock.now() } else { 0u64 }
+            let prog = blocks[li].backward
+            calls.push(prog.clone())
+            feeds.push(stage_feed(p, prog, states[li], sums[li], tokens, hidden[row * local_stages + li], dy[row])?)
+            if enabled { times.backward[li].feed_ns += std.sys.Clock.now() - before }
+        }
+        let timing: Vec<hemax.LaunchTiming> = []
+        if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
+        let begin = std.sys.Clock.now()
+        let results = p.execute_group(calls, feeds, mut timing)?
+        stats.backward_group_ns += std.sys.Clock.now() - begin
+        for k in first..last {
+            let row = tick - k
+            let j = offset + row
+            let li = local_stages - 1 - k
+            let gi = stage_start + li
+            if enabled { times.backward[li].add_launch(timing[k - first]) }
+            let out = results[k - first]
+            let b = blocks[li]
+            if gi + 1 == job.stages {
+                let before = if enabled { std.sys.Clock.now() } else { 0u64 }
+                loss += checked_loss(p, out)?.to_f64()
+                if enabled { times.backward[li].loss_read_ns += std.sys.Clock.now() - before }
+            }
+            if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
+                let before = if enabled { std.sys.Clock.now() } else { 0u64 }
+                let m = c.model.clone()
+                m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
+                m.layers = b.stage.last
+                m.batch /= c.microbatches
+                dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$gi-row-$j.npz")?
+                if enabled { times.backward[li].routes_ns += std.sys.Clock.now() - before }
+            }
+            for key in out.keys_view() {
+                if key.starts_with("sum/") {
+                    sums[li].insert(key.clone(), hemax.get_buffer(out, key)?)
+                }
+            }
+            hidden[row * local_stages + li] = 0
+            dy[row] = 0
+            if li > 0 {
+                let t = std.sys.Clock.now()
+                dy[row] = p.transfer(hemax.get_buffer(out, "dx")?, blocks[li - 1].backward)?
+                let elapsed = std.sys.Clock.now() - t
+                stats.transfer_submit_ns += elapsed
+                if enabled { times.backward[li].transfer_submit_ns += elapsed }
+            } else if gi > 0 {
+                let t = std.sys.Clock.now()
+                send_stage_tensor(p, kv, hemax.get_buffer(out, "dx")?, act_shape.to_vec(), act_dtype, "hemax/pp/$phase/$step/b/${gi - 1}/$j")?
+                let elapsed = std.sys.Clock.now() - t
+                stats.transfer_submit_ns += elapsed
+                if enabled { times.backward[li].transfer_submit_ns += elapsed }
+            }
+        }
+        let release = if enabled { std.sys.Clock.now() } else { 0u64 }
+        collect_live(p, states.to_vec(), sums, hidden, dy)?
+        if enabled { times.release_ns += std.sys.Clock.now() - release }
+    }
+}
+
+priv fn reduce_pipeline_loss(kv: hemax.KvSession, loss: f64, microbatches: u64, stage_end: u64, total_stages: u64, phase: str, step: u64) -> f32 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    if kv.num_nodes() <= 1 {
+        return (loss / microbatches.to_f64()).to_f32()
+    }
+    let loss_key = "hemax/pp/$phase/$step/loss"
+    let resolved = if stage_end == total_stages {
+        let avg = loss / microbatches.to_f64()
+        kv_put_f64(kv, loss_key, avg)?
+        avg.to_f32()
+    } else {
+        kv_get_f64(kv, loss_key)?.to_f32()
+    }
+    kv.barrier("loss-$phase-$step", 60000)?
+    if stage_end == total_stages { kv.del(loss_key) }
+    resolved
+}
+
+priv fn apply_pipeline_adam(p: hemax.Pjrt, kv: hemax.KvSession, blocks: [Block], mut states: Vec<Map<str, u64>>, sums: [Map<str, u64>], step: u64, mut stats: PipelineStep) needs { std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let local_stages = blocks.len()
+    let norm_start = std.sys.Clock.now()
+    let norms: Vec<hemax.PjrtProgram> = []
+    for b in blocks { norms.push(b.norm.clone()) }
+    let parts = p.execute_parallel(norms, sums.to_vec())?
+    let local_sq = 0.0f64
+    for part in parts { local_sq += scalar(p, part, "squared")?.to_f64() }
+    let squared = local_sq
+    if kv.num_nodes() > 1 {
+        let own_sq = "hemax/pp/sq/$step/${kv.node_id()}"
+        kv_put_f64(kv, own_sq, local_sq)?
+        squared = 0.0f64
+        for rank in 0..kv.num_nodes() {
+            squared += if rank == kv.node_id() { local_sq } else { kv_get_f64(kv, "hemax/pp/sq/$step/$rank")? }
+        }
+        kv.barrier("sq-$step", 60000)?
+        kv.del(own_sq)
+    }
+    stats.grad_norm = std.f64.sqrt(squared).to_f32()
+    let adam_start = std.sys.Clock.now()
+    stats.norm_ns = adam_start - norm_start
+    let updates: Vec<hemax.PjrtProgram> = []
+    let inputs: Vec<Map<str, u64>> = []
+    for li in 0..local_stages {
+        let b = blocks[li]
+        let feed = states[li].clone()
+        for key in sums[li].keys_view() { feed.insert(key.clone(), hemax.get_buffer(sums[li], key)?) }
+        feed.insert("grad_norm", stage_scalar(p, b, stats.grad_norm)?)
+        updates.push(b.adam.clone())
+        inputs.push(move feed)
+    }
+    let next = p.execute_parallel(updates, inputs)?
+    for li in 0..local_stages {
+        states[li] = next[li].clone()
+        states[li].insert("step", stage_scalar(p, blocks[li], step.to_f32())?)
+    }
+    collect_live(p, states, [], [], [])?
+    stats.adam_ns = std.sys.Clock.now() - adam_start
+}
+
+priv fn advance_pipeline(p: hemax.Pjrt, kv: hemax.KvSession, blocks: Vec<Block>, mut states: Vec<Map<str, u64>>, job: Pipeline, batch: Vec<i32>, step: u64, train_step: bool, stage_start: u64) -> PipelineStep needs { std.sys.Fs, std.sys.Clock, std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.sys.IoError, StorageError } {
+    let c = job.recipe.training
+    let local_stages = blocks.len()
     let stage_end = stage_start + local_stages
-    let multi = kv.num_nodes() > 1
     let phase = if train_step { "tr" } else { "ev" }
     let act_shape: Vec<u64> = [c.model.batch / c.microbatches, c.model.length, c.model.width]
     let act_dtype = if c.compute == "bf16" { "bf16" } else { "f32" }
@@ -241,7 +489,6 @@ priv fn advance_pipeline(p: hemax.Pjrt, kv: hemax.KvSession, blocks: Vec<Block>,
         sums = p.execute_parallel(jobs, inputs)?
         stats.zero_ns = std.sys.Clock.now() - start
     }
-    let size = batch.len() / c.microbatches
     let loss = 0.0f64
     // A diagonal contains at most one operation per device group. A
     // bounded window limits saved boundary activations. Iterate the reverse
@@ -251,201 +498,18 @@ priv fn advance_pipeline(p: hemax.Pjrt, kv: hemax.KvSession, blocks: Vec<Block>,
         let rows = std.num.min(job.window, c.microbatches - offset)
         let hidden = Vec.filled<u64>(local_stages * rows, 0)
         let dy = Vec.filled<u64>(rows, 0)
-        let stop = if train_step && stage_end == job.stages { local_stages - 1 } else { local_stages }
-        if stop > 0 {
-            for tick in 0..(rows + stop - 1) {
-                let calls: Vec<hemax.PjrtProgram> = []
-                let feeds: Vec<Map<str, u64>> = []
-                let first = if tick < rows { 0u64 } else { tick - rows + 1 }
-                let last = std.num.min(stop, tick + 1)
-                for li in first..last {
-                    let row = tick - li
-                    let j = offset + row
-                    let gi = stage_start + li
-                    if li == 0 && gi > 0 {
-                        let t = std.sys.Clock.now()
-                        hidden[row * local_stages] = recv_stage_tensor(p, kv, blocks[0].forward, act_shape, act_dtype, "hemax/pp/$phase/$step/f/$gi/$j")?
-                        stats.transfer_submit_ns += std.sys.Clock.now() - t
-                    }
-                    let tokens = batch[j * size..(j + 1) * size]
-                    let before = if enabled { std.sys.Clock.now() } else { 0u64 }
-                    let prog = blocks[li].forward
-                    calls.push(prog.clone())
-                    feeds.push(stage_feed(p, prog, states[li], Map.new(), tokens, hidden[row * local_stages + li], 0)?)
-                    if enabled { times.forward[li].feed_ns += std.sys.Clock.now() - before }
-                }
-                let timing: Vec<hemax.LaunchTiming> = []
-                if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
-                let start_group = std.sys.Clock.now()
-                let results = p.execute_group(calls, feeds, mut timing)?
-                stats.forward_group_ns += std.sys.Clock.now() - start_group
-                for li in first..last {
-                    let row = tick - li
-                    let j = offset + row
-                    let gi = stage_start + li
-                    if enabled { times.forward[li].add_launch(timing[li - first]) }
-                    let out = results[li - first]
-                    // Only a training pass needs activations for recomputation.
-                    if !train_step { hidden[row * local_stages + li] = 0 }
-                    if gi + 1 == job.stages {
-                        loss += checked_loss(p, out)?.to_f64()
-                    } else if li + 1 < local_stages {
-                        let t = std.sys.Clock.now()
-                        hidden[row * local_stages + li + 1] = p.transfer(hemax.get_buffer(out, "hidden")?, blocks[li + 1].forward)?
-                        let elapsed = std.sys.Clock.now() - t
-                        stats.transfer_submit_ns += elapsed
-                        if enabled { times.forward[li].transfer_submit_ns += elapsed }
-                    } else {
-                        let t = std.sys.Clock.now()
-                        send_stage_tensor(p, kv, hemax.get_buffer(out, "hidden")?, act_shape, act_dtype, "hemax/pp/$phase/$step/f/${gi + 1}/$j")?
-                        let elapsed = std.sys.Clock.now() - t
-                        stats.transfer_submit_ns += elapsed
-                        if enabled { times.forward[li].transfer_submit_ns += elapsed }
-                    }
-                }
-                let release = if enabled { std.sys.Clock.now() } else { 0u64 }
-                collect_live(p, states, sums, hidden, dy)?
-                if enabled { times.release_ns += std.sys.Clock.now() - release }
-            }
-        }
+        run_forward_window(p, kv, blocks, states, sums, job, batch, step, train_step, stage_start, offset, rows, act_shape, act_dtype, phase, enabled, mut hidden, dy, mut loss, mut stats, mut times)?
         if train_step {
-            for tick in 0..(rows + local_stages - 1) {
-                let calls: Vec<hemax.PjrtProgram> = []
-                let feeds: Vec<Map<str, u64>> = []
-                let first = if tick < rows { 0u64 } else { tick - rows + 1 }
-                let last = std.num.min(local_stages, tick + 1)
-                for k in first..last {
-                    let row = tick - k
-                    let j = offset + row
-                    let li = local_stages - 1 - k
-                    let gi = stage_start + li
-                    if li + 1 == local_stages && gi + 1 < job.stages {
-                        let t = std.sys.Clock.now()
-                        dy[row] = recv_stage_tensor(p, kv, blocks[li].backward, act_shape, act_dtype, "hemax/pp/$phase/$step/b/$gi/$j")?
-                        stats.transfer_submit_ns += std.sys.Clock.now() - t
-                    }
-                    if li == 0 && gi > 0 && hidden[row * local_stages] == 0 {
-                        let t = std.sys.Clock.now()
-                        hidden[row * local_stages] = recv_stage_tensor(p, kv, blocks[0].backward, act_shape, act_dtype, "hemax/pp/$phase/$step/f/$gi/$j")?
-                        stats.transfer_submit_ns += std.sys.Clock.now() - t
-                    }
-                    let tokens = batch[j * size..(j + 1) * size]
-                    let before = if enabled { std.sys.Clock.now() } else { 0u64 }
-                    let prog = blocks[li].backward
-                    calls.push(prog.clone())
-                    feeds.push(stage_feed(p, prog, states[li], sums[li], tokens, hidden[row * local_stages + li], dy[row])?)
-                    if enabled { times.backward[li].feed_ns += std.sys.Clock.now() - before }
-                }
-                let timing: Vec<hemax.LaunchTiming> = []
-                if enabled { timing = Vec.filled<hemax.LaunchTiming>(last - first, hemax.LaunchTiming {}) }
-                let begin = std.sys.Clock.now()
-                let results = p.execute_group(calls, feeds, mut timing)?
-                stats.backward_group_ns += std.sys.Clock.now() - begin
-                for k in first..last {
-                    let row = tick - k
-                    let j = offset + row
-                    let li = local_stages - 1 - k
-                    let gi = stage_start + li
-                    if enabled { times.backward[li].add_launch(timing[k - first]) }
-                    let out = results[k - first]
-                    let b = blocks[li]
-                    if gi + 1 == job.stages {
-                        let before = if enabled { std.sys.Clock.now() } else { 0u64 }
-                        loss += checked_loss(p, out)?.to_f64()
-                        if enabled { times.backward[li].loss_read_ns += std.sys.Clock.now() - before }
-                    }
-                    if c.trace_routes && b.stage.last > c.model.variants.moe_dense_layers {
-                        let before = if enabled { std.sys.Clock.now() } else { 0u64 }
-                        let m = c.model.clone()
-                        m.variants.moe_dense_layers = std.num.max(b.stage.first, m.variants.moe_dense_layers)
-                        m.layers = b.stage.last
-                        m.batch /= c.microbatches
-                        dump_routes(p, m, 1, out, "${r.routes}/step-$step-part-$gi-row-$j.npz")?
-                        if enabled { times.backward[li].routes_ns += std.sys.Clock.now() - before }
-                    }
-                    for key in out.keys_view() {
-                        if key.starts_with("sum/") {
-                            sums[li].insert(key.clone(), hemax.get_buffer(out, key)?)
-                        }
-                    }
-                    hidden[row * local_stages + li] = 0
-                    dy[row] = 0
-                    if li > 0 {
-                        let t = std.sys.Clock.now()
-                        dy[row] = p.transfer(hemax.get_buffer(out, "dx")?, blocks[li - 1].backward)?
-                        let elapsed = std.sys.Clock.now() - t
-                        stats.transfer_submit_ns += elapsed
-                        if enabled { times.backward[li].transfer_submit_ns += elapsed }
-                    } else if gi > 0 {
-                        let t = std.sys.Clock.now()
-                        send_stage_tensor(p, kv, hemax.get_buffer(out, "dx")?, act_shape, act_dtype, "hemax/pp/$phase/$step/b/${gi - 1}/$j")?
-                        let elapsed = std.sys.Clock.now() - t
-                        stats.transfer_submit_ns += elapsed
-                        if enabled { times.backward[li].transfer_submit_ns += elapsed }
-                    }
-                }
-                let release = if enabled { std.sys.Clock.now() } else { 0u64 }
-                collect_live(p, states, sums, hidden, dy)?
-                if enabled { times.release_ns += std.sys.Clock.now() - release }
-            }
+            run_backward_window(p, kv, blocks, states, mut sums, job, batch, step, stage_start, offset, rows, act_shape, act_dtype, phase, enabled, mut hidden, mut dy, mut loss, mut stats, mut times)?
         }
         let release = if enabled { std.sys.Clock.now() } else { 0u64 }
         collect_live(p, states, sums, [], [])?
         if enabled { times.release_ns += std.sys.Clock.now() - release }
         offset += rows
     }
-    if !multi {
-        stats.loss = (loss / c.microbatches.to_f64()).to_f32()
-    } else {
-        let loss_key = "hemax/pp/$phase/$step/loss"
-        if stage_end == job.stages {
-            let avg = loss / c.microbatches.to_f64()
-            stats.loss = avg.to_f32()
-            kv_put_f64(kv, loss_key, avg)?
-        } else {
-            stats.loss = kv_get_f64(kv, loss_key)?.to_f32()
-        }
-        kv.barrier("loss-$phase-$step", 60000)?
-        if stage_end == job.stages { kv.del(loss_key) }
-    }
+    stats.loss = reduce_pipeline_loss(kv, loss, c.microbatches, stage_end, job.stages, phase, step)?
     if train_step {
-        let norm_start = std.sys.Clock.now()
-        let norms: Vec<hemax.PjrtProgram> = []
-        for b in blocks { norms.push(b.norm.clone()) }
-        let parts = p.execute_parallel(norms, sums)?
-        let local_sq = 0.0f64
-        for part in parts { local_sq += scalar(p, part, "squared")?.to_f64() }
-        let squared = local_sq
-        if multi {
-            let own_sq = "hemax/pp/sq/$step/${kv.node_id()}"
-            kv_put_f64(kv, own_sq, local_sq)?
-            squared = 0.0f64
-            for rank in 0..kv.num_nodes() {
-                squared += if rank == kv.node_id() { local_sq } else { kv_get_f64(kv, "hemax/pp/sq/$step/$rank")? }
-            }
-            kv.barrier("sq-$step", 60000)?
-            kv.del(own_sq)
-        }
-        stats.grad_norm = std.f64.sqrt(squared).to_f32()
-        let adam_start = std.sys.Clock.now()
-        stats.norm_ns = adam_start - norm_start
-        let updates: Vec<hemax.PjrtProgram> = []
-        let inputs: Vec<Map<str, u64>> = []
-        for li in 0..local_stages {
-            let b = blocks[li]
-            let feed = states[li].clone()
-            for key in sums[li].keys_view() { feed.insert(key.clone(), hemax.get_buffer(sums[li], key)?) }
-            feed.insert("grad_norm", stage_scalar(p, b, stats.grad_norm)?)
-            updates.push(b.adam.clone())
-            inputs.push(move feed)
-        }
-        let next = p.execute_parallel(updates, inputs)?
-        for li in 0..local_stages {
-            states[li] = next[li].clone()
-            states[li].insert("step", stage_scalar(p, blocks[li], step.to_f32())?)
-        }
-        collect_live(p, states, [], [], [])?
-        stats.adam_ns = std.sys.Clock.now() - adam_start
+        apply_pipeline_adam(p, kv, blocks, mut states, sums, step, mut stats)?
     }
     stats.update_ns = std.sys.Clock.now() - start
     if enabled { stats.profile = .Some(move times) }

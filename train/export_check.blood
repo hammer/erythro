@@ -104,13 +104,6 @@ priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
     if !contains_u64(xs, val) { xs.push(val) }
 }
 
-priv fn is_special_id(tok: tokenizer.Tokenizer, id: u32) -> bool {
-    for a in tok.added_tokens {
-        if a.id == id && a.special { return true }
-    }
-    false
-}
-
 priv fn resolve_single_token(tok: tokenizer.Tokenizer, text: str) -> Option<u64> {
     if tok.token_to_id(text) is .Some(id) { return .Some(id.to_u64()) }
     let ids = tok.encode(text, tokenizer.EncodeOptions { allow_special: true })
@@ -126,7 +119,7 @@ priv fn check_config_json(dir: str, spec: ExportSpec, mut report: ExportCheckRep
         report.errors.push("missing config.json in $dir")
         return (tie_embeddings, cfg_eos)
     }
-    let raw = std_read_all(path)?
+    let raw = std.sys.Fs.read(path)?
     let root = std.json.Cursor.new(raw)
     if (try root.kind()) != .Ok(.Object) {
         report.errors.push("config.json is not a valid JSON object")
@@ -137,13 +130,6 @@ priv fn check_config_json(dir: str, spec: ExportSpec, mut report: ExportCheckRep
         return (tie_embeddings, cfg_eos)
     }
     (tie_embeddings, cfg_eos)
-}
-
-priv fn std_read_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
-    defer std.sys.Fs.close(move fd)?
-    let size = std.sys.Fs.size(fd)?
-    std.sys.Fs.read_exact_at(fd, 0, size)?
 }
 
 priv fn check_config_fields(root: std.json.Cursor, spec: ExportSpec, mut report: ExportCheckReport, mut tie_embeddings: bool, mut cfg_eos: Vec<u64>) fails { std.json.Bad } {
@@ -198,6 +184,11 @@ priv fn check_config_fields(root: std.json.Cursor, spec: ExportSpec, mut report:
     } else if !spec.expected_dtype.is_empty() && dtype_str != spec.expected_dtype {
         report.errors.push("config.json torch_dtype '$dtype_str' != expected '${spec.expected_dtype}'")
     }
+    check_rope_fields(root, spec, mut report)?
+    check_serving_fields(root, spec, mut report, mut tie_embeddings, mut cfg_eos)?
+}
+
+priv fn check_rope_fields(root: std.json.Cursor, spec: ExportSpec, mut report: ExportCheckReport) fails { std.json.Bad } {
     // Dual-schema RoPE check (catches marin#7146 dropped legacy rope_theta on transformers 4.57.x).
     let top_theta = read_opt_f64(root, "rope_theta")?
     let param_theta: Option<f64> = .None
@@ -247,6 +238,9 @@ priv fn check_config_fields(root: std.json.Cursor, spec: ExportSpec, mut report:
     if spec.require_rope_scaling && !has_scaling {
         report.errors.push("config.json missing required rope_scaling / rope_parameters")
     }
+}
+
+priv fn check_serving_fields(root: std.json.Cursor, spec: ExportSpec, mut report: ExportCheckReport, mut tie_embeddings: bool, mut cfg_eos: Vec<u64>) fails { std.json.Bad } {
     // Attention and MoE serving invariants (catches marin#10681, #10100, #4356).
     if spec.qk_mult > 0.0 {
         if read_opt_f64(root, "qk_mult")? is .Some(qm) {
@@ -287,7 +281,7 @@ priv fn check_config_fields(root: std.json.Cursor, spec: ExportSpec, mut report:
     }
 }
 
-priv fn check_tokenizer_and_generation(dir: str, spec: ExportSpec, cfg_eos: [u64], mut report: ExportCheckReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn check_tokenizer_json(dir: str, spec: ExportSpec, mut report: ExportCheckReport) -> (Option<tokenizer.Tokenizer>, Vec<(str, u64)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tok_path = "$dir/tokenizer.json"
     let tok_opt: Option<tokenizer.Tokenizer> = .None
     let required_stops: Vec<(str, u64)> = []
@@ -325,7 +319,7 @@ priv fn check_tokenizer_and_generation(dir: str, spec: ExportSpec, cfg_eos: [u64
     let tc_path = "$dir/tokenizer_config.json"
     let chat_template = ""
     if std.sys.Fs.exists(tc_path)? {
-        let tc_raw = std_read_all(tc_path)?
+        let tc_raw = std.sys.Fs.read(tc_path)?
         let tc_cur = std.json.Cursor.new(tc_raw)
         if (try tc_cur.kind()) == .Ok(.Object) {
             chat_template = (try read_opt_str(tc_cur, "chat_template")).unwrap_or(.None) ?? ""
@@ -348,13 +342,16 @@ priv fn check_tokenizer_and_generation(dir: str, spec: ExportSpec, cfg_eos: [u64
             }
         }
     }
+    (tok_opt, required_stops)
+}
 
+priv fn check_generation_config(dir: str, spec: ExportSpec, cfg_eos: [u64], tok_opt: Option<tokenizer.Tokenizer>, required_stops: [(str, u64)], mut report: ExportCheckReport) needs { std.sys.Fs } fails { std.sys.IoError } {
     // Audit generation_config.json (catches logbooks#134, marin#13422, marin#7743, marin#11908).
     let gen_path = "$dir/generation_config.json"
     let gen_eos: Vec<u64> = []
     let gen_bos: Vec<u64> = []
     if std.sys.Fs.exists(gen_path)? {
-        let graw = std_read_all(gen_path)?
+        let graw = std.sys.Fs.read(gen_path)?
         let gcur = std.json.Cursor.new(graw)
         if (try gcur.kind()) == .Ok(.Object) {
             if (try read_id_or_list(gcur, "eos_token_id", mut gen_eos, mut report.errors, "generation_config.json")) is .Err(_) {
@@ -411,7 +408,7 @@ priv fn check_tokenizer_and_generation(dir: str, spec: ExportSpec, cfg_eos: [u64
         }
         if modern_stop {
             for legacy in [1u64, 2u64, 32000u64] {
-                if contains_u64(active_eos, legacy) && !is_special_id(tok, legacy.to_u32()) {
+                if contains_u64(active_eos, legacy) && !tok.is_special_id(legacy.to_u32()) {
                     report.errors.push("eos_token_id contains non-special legacy stop ID $legacy on a ${report.vocab_size}-vocab tokenizer")
                 }
             }
@@ -427,7 +424,8 @@ pub fn check_export(dir: str, spec: ExportSpec) -> ExportCheckReport needs { std
         return report
     }
     let (tie_embeddings, cfg_eos) = check_config_json(dir, spec, mut report)?
-    check_tokenizer_and_generation(dir, spec, cfg_eos, mut report)?
+    let (tok_opt, required_stops) = check_tokenizer_json(dir, spec, mut report)?
+    check_generation_config(dir, spec, cfg_eos, tok_opt, required_stops, mut report)?
 
     let compute_sha = !spec.sha256_manifest.is_empty()
     let st = hemax.audit_safetensors(dir, compute_sha)?

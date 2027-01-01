@@ -185,31 +185,26 @@ priv fn inspect_transfer_env() -> DoctorTransfer needs { PjrtLib, std.Unsafe } f
     }
 }
 
-priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
-    let path = "$dir/pjrt_$backend.so"
-    let entry = DoctorPlugin { backend: backend.clone(), path: path.clone(), installed: false }
-    if path_lstat(path)? is .None { return entry }
-    entry.installed = true
-
+priv fn load_doctor_api(path: str, mut entry: DoctorPlugin) -> Option<RawApi> needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
     let cpath = std.ffi.CStr.from_str(path)?
     // RTLD_NOLOAD | RTLD_NOW avoids re-initializing a DSO already loaded in this process.
     let previous = PjrtLib.load(cpath, 6)
     let lib = if previous == 0 { PjrtLib.load(cpath, 2) } else { previous }
     if lib == 0 {
         entry.error = dl_error_text("dlopen failed")
-        return entry
+        return .None
     }
     let sym = PjrtLib.symbol(lib, c"GetPjrtApi")
     if sym == 0 {
         entry.error = dl_error_text("missing GetPjrtApi symbol")
         let _ = PjrtLib.unload(lib)
-        return entry
+        return .None
     }
     let ptr = PjrtLib.get_api(sym)
     if ptr == 0 {
         entry.error = "GetPjrtApi returned null"
         let _ = PjrtLib.unload(lib)
-        return entry
+        return .None
     }
     let size = optional_slot(ptr, 0)
     if size >= 40 {
@@ -220,7 +215,7 @@ priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { Pjr
     let .Ok(api) = try api_table(ptr) else {
         entry.error = "unsupported PJRT ABI version or incomplete API table"
         let _ = PjrtLib.unload(lib)
-        return entry
+        return .None
     }
     if previous == 0 {
         let init = RawPluginInitialize {}
@@ -228,15 +223,23 @@ priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { Pjr
         if init_err != 0 {
             entry.error = take_api_error(api, init_err)
             let _ = PjrtLib.unload(lib)
-            return entry
+            return .None
         }
     } else {
         // Drop the extra reference acquired by RTLD_NOLOAD.
         let _ = PjrtLib.unload(lib)
     }
-
     entry.loadable = true
     entry.dma_mapping = api.api_client_dma_map != 0 && api.api_client_dma_unmap != 0
+    .Some(api)
+}
+
+priv fn inspect_plugin_entry(dir: str, backend: str) -> DoctorPlugin needs { PjrtLib, std.Unsafe, std.mem.Arena } fails { std.Malformed } {
+    let path = "$dir/pjrt_$backend.so"
+    let entry = DoctorPlugin { backend: backend.clone(), path: path.clone(), installed: false }
+    if path_lstat(path)? is .None { return entry }
+    entry.installed = true
+    let .Some(api) = load_doctor_api(path, mut entry)? else { return entry }
 
     let create = RawClientCreate {}
     let opt = if backend is "cuda" | "rocm" { PjrtLib.allocate(1, std.mem.size_of<RawNamedValue>()) } else { 0u64 }

@@ -8,6 +8,7 @@ priv struct ArrayConfig {
     artifact: Artifact
     backend: str
     partitions: u64
+    autotune: bool = false
 }
 
 priv fn read_array(size: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, PjrtError } {
@@ -32,7 +33,7 @@ priv fn arrays_main(dir: str) needs { std.sys.Stdio, std.mem.Arena, std.Unsafe, 
         _ => fail PjrtError.InvalidFeed
     }
     defer close_pjrt(move p)
-    let program = p.prepare(config.artifact)?
+    let program = p.prepare_with(config.artifact, config.autotune)?
     std.sys.Stdio.write_out("R")?
     loop {
         let command = std.bytes.Bytes.new()

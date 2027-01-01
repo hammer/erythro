@@ -94,4 +94,18 @@ test "cuDNN attention requests determinism only when autotune is disabled" {
     let b = provide { Trace.Local } { tuned.compile() }
     assert a.mlir.replace("\\22", "\"").contains(r#""force_deterministic":true"#)
     assert !b.mlir.replace("\\22", "\"").contains("force_deterministic")
+
+    // Pipeline stages must propagate autotune -> deterministic identically.
+    let ds_strict = tiny_deepseek()
+    ds_strict.compute = "bf16"
+    ds_strict.cudnn_attention = true
+    ds_strict.autotune = false
+    ds_strict.model.deepseek = .Some(DeepSeek { qk_nope: 128, qk_rope: 64, value: 128, dense_hidden: 32 })
+    let ds_tuned = ds_strict.clone()
+    ds_tuned.autotune = true
+    let stage = Stage { first: 1, last: 2, mode: "accumulate", expert_parallel: 2 }
+    let sa = provide { Trace.Local } { stage.compile(ds_strict) }
+    let sb = provide { Trace.Local } { stage.compile(ds_tuned) }
+    assert sa.mlir.replace("\\22", "\"").contains(r#""force_deterministic":true"#)
+    assert !sb.mlir.replace("\\22", "\"").contains("force_deterministic")
 }

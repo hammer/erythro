@@ -162,7 +162,8 @@ def check_expert_boundary_contract(pjrt_dir: Path, *, backend: str = "cpu") -> d
         probe_cfg = dict(tokens=rows // 2, width=width, hidden=hidden, experts=len(loads), k=2, bf16=False)
         spec = json.loads(emit("expert-bank", json.dumps(probe_cfg)))
         spec_ref = json.loads(emit("expert-bank", json.dumps(probe_cfg | {"gather": True})))
-        with Executable(spec_ref, plugin, backend=backend) as ref_exe, Executable(spec, plugin, backend=backend) as grp_exe:
+        # Run reference and grouped executables sequentially so 1-GPU CUDA BFC preallocation never contends.
+        with Executable(spec_ref, plugin, backend=backend) as ref_exe:
             feed = {}
             for p in ref_exe.inputs:
                 if p.dtype == "i32":
@@ -170,20 +171,21 @@ def check_expert_boundary_contract(pjrt_dir: Path, *, backend: str = "cpu") -> d
                 else:
                     feed[p.name] = rng.normal(0.0, 0.25, size=p.shape).astype(np.float32)
             out_ref = ref_exe(feed)
+        with Executable(spec, plugin, backend=backend) as grp_exe:
             out_grp = grp_exe(feed)
-            max_err = 0.0
-            for k_out in out_ref:
-                diff = float(np.max(np.abs(out_grp[k_out] - out_ref[k_out])))
-                max_err = max(max_err, diff)
-                assert diff < 1e-4, f"expert-bank width={width} {k_out} max_err={diff}"
-            # Idle expert 5 MUST have exact zero gradient on all three expert weight banks!
-            for k_out, arr in out_grp.items():
-                if arr.ndim == 3 and arr.shape[0] == len(loads) and k_out.startswith("d"):
-                    idle_max = float(np.max(np.abs(arr[5])))
-                    assert idle_max == 0.0, f"idle expert 5 had nonzero {k_out}: {idle_max}"
-                    active_norm = float(np.linalg.norm(arr[:5]))
-                    assert active_norm > 1e-4, f"active experts had zero {k_out}"
-            cases.append(dict(width=width, hidden=hidden, max_err=max_err, idle_exact_zero=True))
+        max_err = 0.0
+        for k_out in out_ref:
+            diff = float(np.max(np.abs(out_grp[k_out] - out_ref[k_out])))
+            max_err = max(max_err, diff)
+            assert diff < 1e-4, f"expert-bank width={width} {k_out} max_err={diff}"
+        # Idle expert 5 MUST have exact zero gradient on all three expert weight banks!
+        for k_out, arr in out_grp.items():
+            if arr.ndim == 3 and arr.shape[0] == len(loads) and k_out.startswith("d"):
+                idle_max = float(np.max(np.abs(arr[5])))
+                assert idle_max == 0.0, f"idle expert 5 had nonzero {k_out}: {idle_max}"
+                active_norm = float(np.linalg.norm(arr[:5]))
+                assert active_norm > 1e-4, f"active experts had zero {k_out}"
+        cases.append(dict(width=width, hidden=hidden, max_err=max_err, idle_exact_zero=True))
 
     return dict(passed=True, cases=cases)
 

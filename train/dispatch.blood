@@ -40,7 +40,7 @@ pub fn run_balance_probe(dir: str, path: str, gpu: bool) needs { std.Unsafe, hem
     }
 }
 
-priv fn log_corpus_error(err: corpus.CorpusError) -> str needs { std.sys.Stdio } fails { corpus.CorpusError } {
+priv fn log_corpus_error(err: corpus.CorpusError) needs { std.sys.Stdio } fails { corpus.CorpusError } {
     std.sys.Stdio.eprintln(err.message())
     fail err.clone()
 }
@@ -63,6 +63,18 @@ priv fn execute_pipeline_cluster(p: hemax.Pjrt, kv: hemax.KvSession, plan: Pipel
 }
 
 pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
+    dispatch_command(command) catch {
+        corpus.CorpusError.InvalidFormat { msg } => log_corpus_error(.InvalidFormat { msg })?
+        corpus.CorpusError.InvalidData { msg } => log_corpus_error(.InvalidData { msg })?
+        corpus.CorpusError.Overlap { msg } => log_corpus_error(.Overlap { msg })?
+        corpus.CorpusError.VocabMismatch { expected, found } => log_corpus_error(.VocabMismatch { expected, found })?
+        corpus.CorpusError.MissingField { field } => log_corpus_error(.MissingField { field })?
+        corpus.CorpusError.Unsupported { msg } => log_corpus_error(.Unsupported { msg })?
+        _ => ?
+    }
+}
+
+priv fn dispatch_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfiLib, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, StorageError } {
     if command == "tokenize" {
         let output = run_tokenize(std.os.args())?
         std.sys.Stdio.write_out(output)?
@@ -196,27 +208,11 @@ pub fn run_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.PtxFfi
             defer hemax.close_kv_session(move kv)
             let p = hemax.open_cluster_mesh(dir, backend, local_devs, hemax.ClusterConfig {})?
             defer hemax.close_pjrt(move p)
-            execute_pipeline_cluster(p, kv, plan) catch {
-                corpus.CorpusError.InvalidFormat { msg } => log_corpus_error(.InvalidFormat { msg })?
-                corpus.CorpusError.InvalidData { msg } => log_corpus_error(.InvalidData { msg })?
-                corpus.CorpusError.Overlap { msg } => log_corpus_error(.Overlap { msg })?
-                corpus.CorpusError.VocabMismatch { expected, found } => log_corpus_error(.VocabMismatch { expected, found })?
-                corpus.CorpusError.MissingField { field } => log_corpus_error(.MissingField { field })?
-                corpus.CorpusError.Unsupported { msg } => log_corpus_error(.Unsupported { msg })?
-                _ => ?
-            }
+            execute_pipeline_cluster(p, kv, plan)?
         } else {
             let p = hemax.open_cluster_mesh(dir, backend, partitions, cluster)?
             defer hemax.close_pjrt(move p)
-            execute_job(p, job, opened_at) catch {
-                corpus.CorpusError.InvalidFormat { msg } => log_corpus_error(.InvalidFormat { msg })?
-                corpus.CorpusError.InvalidData { msg } => log_corpus_error(.InvalidData { msg })?
-                corpus.CorpusError.Overlap { msg } => log_corpus_error(.Overlap { msg })?
-                corpus.CorpusError.VocabMismatch { expected, found } => log_corpus_error(.VocabMismatch { expected, found })?
-                corpus.CorpusError.MissingField { field } => log_corpus_error(.MissingField { field })?
-                corpus.CorpusError.Unsupported { msg } => log_corpus_error(.Unsupported { msg })?
-                _ => ?
-            }
+            execute_job(p, job, opened_at)?
         }
         if out_file.is_empty() {
             std.sys.Stdio.write_out(output)?

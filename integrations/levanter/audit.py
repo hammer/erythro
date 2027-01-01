@@ -91,7 +91,7 @@ def _component_of_leaf(name: str) -> str:
         return "norm"
     if "self_attn" in name or "attn" in name:
         return "attention"
-    if "router" in name or "gate" in name and "experts" not in name and "mlp" in name:
+    if "router" in name or name.endswith("mlp.gate.weight") or ".mlp.gate." in name:
         return "router"
     if "experts" in name or "mlp" in name:
         return "mlp"

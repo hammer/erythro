@@ -2,7 +2,7 @@ namespace hemax_train
 
 priv fn next_flag_value(args: [str], idx: u64, flag: str) -> str needs { std.sys.Stdio } fails { hemax.PjrtError } {
     if idx + 1u64 >= args.len() {
-        std.sys.Stdio.eprintln("prepare: missing value after $flag")
+        std.sys.Stdio.eprintln("missing value after $flag")
         fail hemax.PjrtError.InvalidTrial
     }
     args[idx + 1u64].clone()
@@ -11,7 +11,7 @@ priv fn next_flag_value(args: [str], idx: u64, flag: str) -> str needs { std.sys
 priv fn parse_u64_flag(val: str, flag: str) -> u64 needs { std.sys.Stdio } fails { hemax.PjrtError } {
     std.num.parse_u64(val) catch {
         _ => {
-            std.sys.Stdio.eprintln("prepare: expected unsigned integer for $flag, got '$val'")
+            std.sys.Stdio.eprintln("expected unsigned integer for $flag, got '$val'")
             fail hemax.PjrtError.InvalidTrial
         }
     }
@@ -20,7 +20,7 @@ priv fn parse_u64_flag(val: str, flag: str) -> u64 needs { std.sys.Stdio } fails
 priv fn parse_f64_flag(val: str, flag: str) -> f64 needs { std.sys.Stdio } fails { hemax.PjrtError } {
     std.num.parse_f64(val) catch {
         _ => {
-            std.sys.Stdio.eprintln("prepare: expected number for $flag, got '$val'")
+            std.sys.Stdio.eprintln("expected number for $flag, got '$val'")
             fail hemax.PjrtError.InvalidTrial
         }
     }
@@ -126,21 +126,8 @@ priv fn parse_prepare_args(args: [str]) -> corpus.PrepareConfig needs { std.sys.
     cfg
 }
 
-priv fn log_corpus_failure(err: corpus.CorpusError) -> corpus.Manifest needs { std.sys.Stdio } fails { corpus.CorpusError } {
-    std.sys.Stdio.eprintln(err.message())
-    fail err.clone()
-}
-
 priv fn run_prepare(args: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, tokenizer.LoadError, corpus.CorpusError, hemax.PjrtError } {
     let cfg = parse_prepare_args(args)?
-    let manifest = corpus.prepare_corpus(cfg) catch {
-        corpus.CorpusError.InvalidFormat { msg } => log_corpus_failure(.InvalidFormat { msg })?
-        corpus.CorpusError.InvalidData { msg } => log_corpus_failure(.InvalidData { msg })?
-        corpus.CorpusError.Overlap { msg } => log_corpus_failure(.Overlap { msg })?
-        corpus.CorpusError.VocabMismatch { expected, found } => log_corpus_failure(.VocabMismatch { expected, found })?
-        corpus.CorpusError.MissingField { field } => log_corpus_failure(.MissingField { field })?
-        corpus.CorpusError.Unsupported { msg } => log_corpus_failure(.Unsupported { msg })?
-        _ => ?
-    }
+    let manifest = corpus.prepare_corpus(cfg)?
     std.json.encode(manifest)
 }

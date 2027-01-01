@@ -29,7 +29,7 @@ class Executable:
     the host. Run the Hemax trainer for device-resident optimizer state.
     """
 
-    def __init__(self, spec, plugin, *, backend="cpu", partitions=None):
+    def __init__(self, spec, plugin, *, backend="cpu", partitions=None, autotune=False):
         self.inputs = tuple(Port(**port) for port in spec["inputs"])
         self.outputs = tuple(Port(**port) for port in spec["outputs"])
         mesh = spec["mesh"]
@@ -45,7 +45,7 @@ class Executable:
                     raise ValueError(f"invalid port {port.name}")
 
         header = json.dumps(
-            dict(artifact=spec, backend=backend, partitions=self.partitions),
+            dict(artifact=spec, backend=backend, partitions=self.partitions, autotune=bool(autotune)),
             allow_nan=False,
             separators=(",", ":"),
         ).encode()

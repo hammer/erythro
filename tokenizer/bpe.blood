@@ -363,7 +363,8 @@ pub fn Tokenizer.encode(t: Tokenizer, text: str, opts: EncodeOptions) -> Vec<u32
     t.encode_with_session(text, opts, mut sess)
 }
 
-priv fn is_special_id(t: Tokenizer, id: u32) -> bool {
+/// Return whether `id` is registered as a special added token.
+pub fn Tokenizer.is_special_id(t: Tokenizer, id: u32) -> bool {
     for at in t.added_tokens {
         if at.id == id && at.special { return true }
     }
@@ -386,7 +387,7 @@ pub fn Tokenizer.decode_bytes(t: Tokenizer, ids: [u32], skip_special: bool) -> V
     let out = Vec.with_capacity<u8>(ids.len() * 4u64)
     let first = true
     for id in ids {
-        let special = is_special_id(t, id)
+        let special = t.is_special_id(id)
         if skip_special && special { continue }
         let idx = id.to_u64()
         if idx >= t.id_to_piece.len() { continue }

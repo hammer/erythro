@@ -110,6 +110,9 @@ def _build_clean_capture_packet() -> dict:
 
 class Nvfp4CaptureReplayTests(unittest.TestCase):
     def test_clean_capture_passes_and_all_four_injected_faults_are_pinpointed(self):
+        import jax
+        if len(jax.devices("cpu")) < 2:
+            self.skipTest("use JAX_NUM_CPU_DEVICES=2 or more")
         clean = _build_clean_capture_packet()
         rep = replay_capture_packet(clean)
         self.assertTrue(rep["passed"], rep)

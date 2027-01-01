@@ -126,6 +126,7 @@ pub fn Stage.program(s: Stage, c: Training) -> Program needs { Trace } {
     p.donate = fuse
     p.precision = c.precision.clone()
     p.ragged_experts = c.ragged_experts
+    p.deterministic = !c.autotune
     p
 }
 

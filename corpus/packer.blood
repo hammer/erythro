@@ -175,27 +175,23 @@ priv fn remove_dir_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.remove(path)?
 }
 
-/// Pack local text/JSONL/compressed documents into NPY token shards and `manifest.json`.
-pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, tokenizer.LoadError, CorpusError } {
-    if cfg.steps == 0u64 || cfg.batch == 0u64 || cfg.length < 2u64 {
-        fail .InvalidData { msg: "steps, batch must be positive and length >= 2" }
-    }
-    if cfg.out.is_empty() || cfg.data.is_empty() || cfg.tokenizer.is_empty() {
-        fail .InvalidData { msg: "tokenizer, data, and out paths are required" }
-    }
-    if std.sys.Fs.exists(cfg.out)? {
-        fail .InvalidData { msg: "choose a fresh output directory: ${cfg.out}" }
-    }
+priv struct PreparedTokenizer {
+    tok: tokenizer.Tokenizer
+    sha256: str
+    explicit_bos: Option<u32>
+    explicit_eos: Option<u32>
+    opts: tokenizer.EncodeOptions
+    probe: Vec<u32>
+}
 
+priv fn load_prepare_tokenizer(cfg: PrepareConfig) -> PreparedTokenizer needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, tokenizer.LoadError, CorpusError } {
     let tok_file = if cfg.tokenizer.ends_with(".json") {
         cfg.tokenizer.clone()
     } else {
         std.path.join(cfg.tokenizer, "tokenizer.json")
     }
     let tok = tokenizer.Tokenizer.from_file(tok_file)?
-    let tok_sha = file_sha256_hex(tok_file)?
-    let vocab = tok.vocab_size()
-
+    let sha256 = file_sha256_hex(tok_file)?
     let explicit_bos: Option<u32> = if !cfg.bos_token.is_empty() {
         let .Some(id) = tok.token_to_id(cfg.bos_token) else {
             fail .InvalidData { msg: "bos_token '${cfg.bos_token}' not found in tokenizer vocabulary" }
@@ -212,7 +208,6 @@ pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.ta
     } else {
         tok.eos_id()
     }
-
     let opts = tokenizer.EncodeOptions {
         allow_special: cfg.allow_special,
         add_bos: false,
@@ -226,6 +221,75 @@ pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.ta
         probe = move with_bos
     }
     if explicit_eos is .Some(e) { probe.push(e) }
+    PreparedTokenizer { tok, sha256, explicit_bos, explicit_eos, opts, probe }
+}
+
+priv fn pack_document_batch(
+    batch: [str],
+    prep: PreparedTokenizer,
+    deduplicate: bool,
+    mut train_acc: SplitAccumulator,
+    mut val_acc: SplitAccumulator,
+    mut train_seen: Set<str>,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, CorpusError } {
+    // Partition batch into up to 8 deterministic sub-slices for parallel tokenization.
+    let chunk_sz = std.num.max(1u64, (batch.len() + 7u64) / 8u64)
+    let chunks: Vec<Vec<str>> = []
+    let off = 0u64
+    while off < batch.len() {
+        let end = std.num.min(batch.len(), off + chunk_sz)
+        let slice: Vec<str> = []
+        for j in off..end { slice.push(batch[j].clone()) }
+        chunks.push(move slice)
+        off = end
+    }
+    let encoded_chunks = std.tasks.par_map(chunks) { slice =>
+        encode_doc_chunk(prep.tok, slice, prep.opts, prep.explicit_bos, prep.explicit_eos)
+    }
+    let vocab = prep.tok.vocab_size()
+    for enc_list in encoded_chunks {
+        for doc in enc_list {
+            if doc.is_empty() { continue }
+            for id in doc {
+                if id.to_u64() >= vocab {
+                    fail .VocabMismatch { expected: vocab, found: id.to_u64() }
+                }
+            }
+            if !train_acc.done {
+                if deduplicate { train_seen.insert(hash_doc_u32(doc)) }
+                train_acc.push_doc(doc)?
+            } else if !val_acc.done {
+                if deduplicate {
+                    let key = hash_doc_u32(doc)
+                    if train_seen.contains(key) {
+                        val_acc.skipped_dups += 1u64
+                        continue
+                    }
+                }
+                val_acc.push_doc(doc)?
+                if val_acc.done { return false }
+            } else {
+                return false
+            }
+        }
+    }
+    !val_acc.done
+}
+
+/// Pack local text/JSONL/compressed documents into NPY token shards and `manifest.json`.
+pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, tokenizer.LoadError, CorpusError } {
+    if cfg.steps == 0u64 || cfg.batch == 0u64 || cfg.length < 2u64 {
+        fail .InvalidData { msg: "steps, batch must be positive and length >= 2" }
+    }
+    if cfg.out.is_empty() || cfg.data.is_empty() || cfg.tokenizer.is_empty() {
+        fail .InvalidData { msg: "tokenizer, data, and out paths are required" }
+    }
+    if std.sys.Fs.exists(cfg.out)? {
+        fail .InvalidData { msg: "choose a fresh output directory: ${cfg.out}" }
+    }
+
+    let prep = load_prepare_tokenizer(cfg)?
+    let vocab = prep.tok.vocab_size()
 
     let files = discover_source_files(cfg.data)?
     let rel_files: Vec<str> = []
@@ -269,51 +333,7 @@ pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.ta
 
     // Stream batches of documents, tokenize sub-chunks concurrently across workers, and pack in exact order.
     stream_document_batches(files, filter, 1024u64, 2097152u64) { batch =>
-        // Partition batch into up to 8 deterministic sub-slices for parallel tokenization.
-        let chunk_sz = std.num.max(1u64, (batch.len() + 7u64) / 8u64)
-        let chunks: Vec<Vec<str>> = []
-        let off = 0u64
-        while off < batch.len() {
-            let end = std.num.min(batch.len(), off + chunk_sz)
-            let slice: Vec<str> = []
-            for j in off..end { slice.push(batch[j].clone()) }
-            chunks.push(move slice)
-            off = end
-        }
-        let encoded_chunks = std.tasks.par_map(chunks) { slice =>
-            encode_doc_chunk(tok, slice, opts, explicit_bos, explicit_eos)
-        }
-
-        for enc_list in encoded_chunks {
-            for doc in enc_list {
-                if doc.is_empty() { continue }
-                for id in doc {
-                    if id.to_u64() >= vocab {
-                        fail .VocabMismatch { expected: vocab, found: id.to_u64() }
-                    }
-                }
-                if !train_acc.done {
-                    if cfg.deduplicate {
-                        let key = hash_doc_u32(doc)
-                        train_seen.insert(move key)
-                    }
-                    train_acc.push_doc(doc)?
-                } else if !val_acc.done {
-                    if cfg.deduplicate {
-                        let key = hash_doc_u32(doc)
-                        if train_seen.contains(key) {
-                            val_acc.skipped_dups += 1u64
-                            continue
-                        }
-                    }
-                    val_acc.push_doc(doc)?
-                    if val_acc.done { return false }
-                } else {
-                    return false
-                }
-            }
-        }
-        !val_acc.done
+        pack_document_batch(batch, prep, cfg.deduplicate, mut train_acc, mut val_acc, mut train_seen)?
     }?
 
     if !train_acc.done {
@@ -327,18 +347,18 @@ pub fn prepare_corpus(cfg: PrepareConfig) -> Manifest needs { std.sys.Fs, std.ta
     let val_meta = val_acc.finish()?
 
     let probe_u64: Vec<u64> = []
-    for id in probe { probe_u64.push(id.to_u64()) }
-    let bos_u32: Option<u32> = if explicit_bos is .Some(b) { .Some(b) } else { tok.bos_id() }
+    for id in prep.probe { probe_u64.push(id.to_u64()) }
+    let bos_u32: Option<u32> = if prep.explicit_bos is .Some(b) { .Some(b) } else { prep.tok.bos_id() }
     let bos_opt: Option<u64> = match bos_u32 {
         .Some(v) => .Some(v.to_u64())
         .None => .None
     }
-    let eos_opt: Option<u64> = match explicit_eos {
+    let eos_opt: Option<u64> = match prep.explicit_eos {
         .Some(v) => .Some(v.to_u64())
         .None => .None
     }
     let manifest = Manifest {
-        tokenizer_sha256: move tok_sha,
+        tokenizer_sha256: prep.sha256.clone(),
         vocab_size: vocab,
         bos_id: bos_opt,
         eos_id: eos_opt,

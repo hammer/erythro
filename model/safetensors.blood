@@ -516,6 +516,99 @@ priv fn scan_chunk_stats(bytes: [u8], dtype: str, mut nonzeros: u64, mut nonfini
     }
 }
 
+priv fn safetensors_elem_width(dtype: str) -> u64 {
+    match dtype {
+        "F64" | "I64" | "U64" => 8u64
+        "F32" | "I32" | "U32" => 4u64
+        "BF16" | "F16" | "I16" | "U16" => 2u64
+        "I8" | "U8" | "F8_E4M3" | "F8_E5M2" | "BOOL" => 1u64
+        _ => 0u64
+    }
+}
+
+priv fn audit_one_tensor(
+    fd: std.os.Fd,
+    shard: str,
+    base: u64,
+    size: u64,
+    name: str,
+    item: SafeTensor,
+    index: Map<str, str>,
+    mut seen_keys: Set<str>,
+    mut next: Map<u64, u64>,
+    mut shard_float_tensors: u64,
+    mut shard_nonzeros: u64,
+    mut report: ShardAudit,
+    mut out: SafetensorsAudit,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !seen_keys.insert(name.clone()) {
+        out.issues.push("duplicate tensor key $name in $shard")
+        return
+    }
+    if !index.is_empty() && index.lookup(name) != .Some(shard.clone()) {
+        out.issues.push("tensor $name in $shard does not match model.safetensors.index.json")
+    }
+    if item.data_offsets.len() != 2 {
+        out.issues.push("invalid data_offsets for $name in $shard")
+        return
+    }
+    let lo = item.data_offsets[0]
+    let hi = item.data_offsets[1]
+    if lo > hi || hi > size - base {
+        out.issues.push("out-of-bounds byte range [$lo, $hi) for $name in $shard")
+        return
+    }
+    if lo < hi {
+        if next.lookup(lo) is .Some(_) {
+            out.issues.push("overlapping byte range at $lo for $name in $shard")
+        } else {
+            next.insert(lo, hi)
+        }
+    }
+    let byte_len = hi - lo
+    let elem_count = volume(item.shape)
+    let elem_width = safetensors_elem_width(item.dtype)
+    if elem_width == 0 {
+        out.issues.push("unsupported safetensors dtype '${item.dtype}' for $name in $shard")
+        return
+    }
+    if byte_len != elem_count * elem_width {
+        out.issues.push("byte length mismatch for $name in $shard: header range has $byte_len bytes, shape*dtype requires ${elem_count * elem_width}")
+        return
+    }
+    let nonzeros = 0u64
+    let nonfinite = 0u64
+    let sum_sq = 0.0
+    let max_abs = 0.0
+    if item.dtype is "F32" | "BF16" | "F16" {
+        shard_float_tensors += 1
+        let chunk_cap = (AUDIT_CHUNK_BYTES / elem_width) * elem_width
+        let pos = 0u64
+        while pos < byte_len {
+            let take = std.num.min(chunk_cap, byte_len - pos)
+            let chunk = std.sys.Fs.read_exact_at(fd, base + lo + pos, take)?
+            scan_chunk_stats(chunk, item.dtype, mut nonzeros, mut nonfinite, mut sum_sq, mut max_abs)
+            pos += take
+        }
+        shard_nonzeros += nonzeros
+        if nonfinite > 0 {
+            report.nonfinite_tensors.push(name.clone())
+            out.issues.push("tensor $name in $shard contains $nonfinite nonfinite values")
+        }
+        if nonzeros == 0 && item.shape.len() >= 2 && elem_count > 0 {
+            report.all_zero_tensors.push(name.clone())
+            out.issues.push("weight matrix $name in $shard is all zeros (shape ${std.json.encode(item.shape)})")
+        }
+    }
+    report.tensors += 1
+    out.total_tensors += 1
+    out.tensors.insert(name.clone(), TensorStats {
+        name: name.clone(), shard: shard.clone(), dtype: item.dtype.clone(),
+        shape: item.shape.clone(), bytes: byte_len, elements: elem_count,
+        nonzeros, nonfinite, l2_norm: sum_sq.sqrt(), max_abs,
+    })
+}
+
 priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha256: bool, mut seen_keys: Set<str>, mut out: SafetensorsAudit) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/$shard"
     if !std.sys.Fs.exists(path)? {
@@ -553,80 +646,8 @@ priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha2
     let shard_float_tensors = 0u64
     for name in keys {
         if name == "__metadata__" { continue }
-        if !seen_keys.insert(name.clone()) {
-            out.issues.push("duplicate tensor key $name in $shard")
-            continue
-        }
-        if !index.is_empty() && index.lookup(name) != .Some(shard.clone()) {
-            out.issues.push("tensor $name in $shard does not match model.safetensors.index.json")
-        }
         let .Some(item) = header.lookup(name) else { continue }
-        if item.data_offsets.len() != 2 {
-            out.issues.push("invalid data_offsets for $name in $shard")
-            continue
-        }
-        let lo = item.data_offsets[0]
-        let hi = item.data_offsets[1]
-        if lo > hi || hi > size - base {
-            out.issues.push("out-of-bounds byte range [$lo, $hi) for $name in $shard")
-            continue
-        }
-        if lo < hi {
-            if next.lookup(lo) is .Some(_) {
-                out.issues.push("overlapping byte range at $lo for $name in $shard")
-            } else {
-                next.insert(lo, hi)
-            }
-        }
-        let byte_len = hi - lo
-        let elem_count = volume(item.shape)
-        let elem_width = match item.dtype {
-            "F64" | "I64" | "U64" => 8u64
-            "F32" | "I32" | "U32" => 4u64
-            "BF16" | "F16" | "I16" | "U16" => 2u64
-            "I8" | "U8" | "F8_E4M3" | "F8_E5M2" | "BOOL" => 1u64
-            _ => 0u64
-        }
-        if elem_width == 0 {
-            out.issues.push("unsupported safetensors dtype '${item.dtype}' for $name in $shard")
-            continue
-        }
-        if byte_len != elem_count * elem_width {
-            out.issues.push("byte length mismatch for $name in $shard: header range has $byte_len bytes, shape*dtype requires ${elem_count * elem_width}")
-            continue
-        }
-        let nonzeros = 0u64
-        let nonfinite = 0u64
-        let sum_sq = 0.0
-        let max_abs = 0.0
-        let is_float = item.dtype is "F32" | "BF16" | "F16"
-        if is_float {
-            shard_float_tensors += 1
-            let chunk_cap = (AUDIT_CHUNK_BYTES / elem_width) * elem_width
-            let pos = 0u64
-            while pos < byte_len {
-                let take = std.num.min(chunk_cap, byte_len - pos)
-                let chunk = std.sys.Fs.read_exact_at(fd, base + lo + pos, take)?
-                scan_chunk_stats(chunk, item.dtype, mut nonzeros, mut nonfinite, mut sum_sq, mut max_abs)
-                pos += take
-            }
-            shard_nonzeros += nonzeros
-            if nonfinite > 0 {
-                report.nonfinite_tensors.push(name.clone())
-                out.issues.push("tensor $name in $shard contains $nonfinite nonfinite values")
-            }
-            if nonzeros == 0 && item.shape.len() >= 2 && elem_count > 0 {
-                report.all_zero_tensors.push(name.clone())
-                out.issues.push("weight matrix $name in $shard is all zeros (shape ${std.json.encode(item.shape)})")
-            }
-        }
-        report.tensors += 1
-        out.total_tensors += 1
-        out.tensors.insert(name.clone(), TensorStats {
-            name: name.clone(), shard: shard.clone(), dtype: item.dtype.clone(),
-            shape: item.shape.clone(), bytes: byte_len, elements: elem_count,
-            nonzeros, nonfinite, l2_norm: sum_sq.sqrt(), max_abs,
-        })
+        audit_one_tensor(fd, shard, base, size, name, item, index, mut seen_keys, mut next, mut shard_float_tensors, mut shard_nonzeros, mut report, mut out)?
     }
     let pos = 0u64
     for _ in 0..next.len() {
