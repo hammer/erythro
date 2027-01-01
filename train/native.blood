@@ -312,6 +312,12 @@ pub fn export_weights_with_tokenizer(dir: str, tokenizer_path: str, p: hemax.Pjr
     let bytes: Vec<u8> = []
     bytes.push_str(config)
     std.sys.Fs.write("$dir/config.json", bytes)?
+    if bos_opt is .Some(_) || eos_opt is .Some(_) {
+        let gen = hemax.hf_generation_config_json(bos_opt, eos_opt)
+        let gbytes: Vec<u8> = []
+        gbytes.push_str(gen)
+        std.sys.Fs.write("$dir/generation_config.json", gbytes)?
+    }
     if !tok_file.is_empty() {
         let _ = std.sys.Fs.copy_file(tok_file, "$dir/tokenizer.json")?
     }

@@ -1,0 +1,194 @@
+namespace hemax_train
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn write_f32_shard(path: str, tensors: Vec<(str, Vec<u64>, Vec<f32>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let offset = 0u64
+    let entries: Vec<str> = []
+    let payload: Vec<u8> = []
+    for (name, shape, vals) in tensors {
+        let byte_len = vals.len() * 4
+        let end = offset + byte_len
+        entries.push("\"$name\":{\"dtype\":\"F32\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[$offset,$end]}")
+        for v in vals { payload.push_u32_le(v.to_bits()) }
+        offset = end
+    }
+    let header = "{${std.text.join(entries, ",")}}"
+    let out = Vec.with_capacity<u8>(8 + header.len + payload.len())
+    out.push_u64_le(header.len)
+    out.push_str(header)
+    out.push_bytes(payload)
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn mini_tokenizer_json() -> str {
+    r#"{
+      "version": "1.0",
+      "added_tokens": [
+        {"id": 0, "content": "<|begin_of_text|>", "special": true},
+        {"id": 1, "content": "<|end_of_text|>", "special": true},
+        {"id": 2, "content": "<|eot_id|>", "special": true},
+        {"id": 3, "content": "<think>", "special": true}
+      ],
+      "model": {
+        "type": "WordLevel",
+        "vocab": {
+          "<|begin_of_text|>": 0,
+          "<|end_of_text|>": 1,
+          "<|eot_id|>": 2,
+          "<think>": 3,
+          "hello": 4,
+          "world": 5,
+          "a": 6,
+          "b": 7
+        },
+        "unk_token": "a"
+      },
+      "pre_tokenizer": {"type": "WhitespaceSplit"}
+    }"#
+}
+
+priv fn setup_valid_export(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    write_text_file("$dir/config.json", r#"{
+      "architectures": ["LlamaForCausalLM"],
+      "model_type": "llama",
+      "vocab_size": 8,
+      "hidden_size": 4,
+      "intermediate_size": 8,
+      "num_hidden_layers": 1,
+      "num_attention_heads": 2,
+      "num_key_value_heads": 2,
+      "max_position_embeddings": 128,
+      "rope_theta": 500000.0,
+      "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+      "qk_mult": 1.25,
+      "torch_dtype": "bfloat16",
+      "tie_word_embeddings": false,
+      "bos_token_id": 0,
+      "eos_token_id": [1, 2]
+    }"#)?
+    write_text_file("$dir/tokenizer.json", mini_tokenizer_json())?
+    write_text_file("$dir/tokenizer_config.json", r#"{"chat_template": "{{ bos_token }}{% for m in messages %}{{ m['content'] }}<|eot_id|>{% endfor %}"}"#)?
+    write_text_file("$dir/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": [1, 2]}"#)?
+    write_text_file("$dir/model.safetensors.index.json", r#"{"weight_map":{"model.embed_tokens.weight":"shard-0.safetensors","lm_head.weight":"shard-1.safetensors"}}"#)?
+    let w = Vec.filled<f32>(32, 0.25)
+    write_f32_shard("$dir/shard-0.safetensors", [("model.embed_tokens.weight", [8, 4], w.clone())])?
+    write_f32_shard("$dir/shard-1.safetensors", [("lm_head.weight", [8, 4], w)])?
+}
+
+priv fn has_error(rep: ExportCheckReport, needle: str) -> bool {
+    for e in rep.errors {
+        if e.contains(needle) { return true }
+    }
+    false
+}
+
+test "export-check passes on a valid sharded export with SHA-256 manifest" {
+    provide { std.sys.MemFs } {
+        setup_valid_export("ok")?
+        let sha0 = hemax.file_sha256_streaming("ok/shard-0.safetensors")?
+        let sha1 = hemax.file_sha256_streaming("ok/shard-1.safetensors")?
+        let manifest: Map<str, str> = Map.new()
+        manifest.insert("shard-0.safetensors", sha0)
+        manifest.insert("shard-1.safetensors", sha1)
+        let spec = ExportSpec {
+            model_type: "llama",
+            vocab_size: 8,
+            max_position_embeddings: 128,
+            rope_theta: 500000.0,
+            qk_mult: 1.25,
+            expected_stop_tokens: ["<|eot_id|>"],
+            expected_special_tokens: ["<think>"],
+            expected_dtype: "bfloat16",
+            require_chat_template: true,
+            sha256_manifest: manifest,
+        }
+        let rep = check_export("ok", spec)?
+        assert rep.passed
+        assert rep.shards == 2
+        assert rep.tensors == 2
+        assert rep.errors.is_empty()
+    }
+}
+
+test "export-check catches missing generation_config, missing chat stop ID, and missing tokenizer" {
+    provide { std.sys.MemFs } {
+        // logbooks#134 / marin#13422: missing generation_config.json
+        setup_valid_export("no_gen")?
+        std.sys.Fs.remove("no_gen/generation_config.json")?
+        let r1 = check_export("no_gen", ExportSpec {})?
+        assert !r1.passed && has_error(r1, "missing generation_config.json")
+
+        // logbooks#134 / marin#7743: generation_config omits <|eot_id|> used in chat_template
+        setup_valid_export("no_eot")?
+        write_text_file("no_eot/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": 1}"#)?
+        let r2 = check_export("no_eot", ExportSpec {})?
+        assert !r2.passed && has_error(r2, "<|eot_id|>")
+
+        // logbooks#105: missing tokenizer.json
+        setup_valid_export("no_tok")?
+        std.sys.Fs.remove("no_tok/tokenizer.json")?
+        let r3 = check_export("no_tok", ExportSpec {})?
+        assert !r3.passed && has_error(r3, "missing tokenizer.json")
+
+        // marin#3896: special token not single-token in tokenizer
+        setup_valid_export("split_tok")?
+        let r4 = check_export("split_tok", ExportSpec { expected_special_tokens: ["hello world"] })?
+        assert !r4.passed && has_error(r4, "does not encode to a single token ID")
+
+        // marin#11908: forbidden legacy stop IDs copied onto export
+        setup_valid_export("legacy_stop")?
+        write_text_file("legacy_stop/generation_config.json", r#"{"bos_token_id": 0, "eos_token_id": [1, 2]}"#)?
+        let r5 = check_export("legacy_stop", ExportSpec { forbidden_stop_ids: [1] })?
+        assert !r5.passed && has_error(r5, "forbidden stop ID 1")
+    }
+}
+
+test "export-check catches dropped legacy rope_theta, null torch_dtype, wrong qk_mult, and zero-filled shards" {
+    provide { std.sys.MemFs } {
+        // marin#7146: rope_parameters.rope_theta without top-level rope_theta + marin#4420 torch_dtype null
+        setup_valid_export("rope_drop")?
+        write_text_file("rope_drop/config.json", r#"{
+          "architectures": ["LlamaForCausalLM"],
+          "model_type": "llama",
+          "vocab_size": 8,
+          "hidden_size": 4,
+          "num_hidden_layers": 1,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 2,
+          "max_position_embeddings": 128,
+          "rope_parameters": {"rope_theta": 500000.0},
+          "torch_dtype": null,
+          "tie_word_embeddings": false
+        }"#)?
+        let r1 = check_export("rope_drop", ExportSpec { qk_mult: 1.25 })?
+        assert !r1.passed
+        assert has_error(r1, "without top-level rope_theta")
+        assert has_error(r1, "torch_dtype")
+        assert has_error(r1, "qk_mult")
+
+        // Delphi-1e23 zero-filled shard + nonfinite NaN + SHA-256 mismatch
+        setup_valid_export("zero_shard")?
+        let zeros = Vec.filled<f32>(32, 0.0)
+        write_f32_shard("zero_shard/shard-1.safetensors", [("lm_head.weight", [8, 4], zeros)])?
+        let bad_manifest: Map<str, str> = Map.new()
+        bad_manifest.insert("shard-1.safetensors", "0000000000000000000000000000000000000000000000000000000000000000")
+        let r2 = check_export("zero_shard", ExportSpec { sha256_manifest: bad_manifest })?
+        assert !r2.passed
+        assert has_error(r2, "all zeros")
+        assert has_error(r2, "completely zero-filled")
+        assert has_error(r2, "sha256 mismatch")
+
+        setup_valid_export("nan_wt")?
+        let bad = Vec.filled<f32>(32, 0.5)
+        bad[7] = std.f32.from_bits(0x7fc00000u32)
+        write_f32_shard("nan_wt/shard-0.safetensors", [("model.embed_tokens.weight", [8, 4], bad)])?
+        let r3 = check_export("nan_wt", ExportSpec {})?
+        assert !r3.passed && has_error(r3, "nonfinite")
+    }
+}

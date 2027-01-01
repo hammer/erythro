@@ -275,6 +275,7 @@ priv struct DeepSeekConfig {
     seq_aux: bool = true
     aux_loss_alpha: f32
     tie_word_embeddings: bool = false
+    torch_dtype: str = "float32"
 }
 
 @derive(std.Json)
@@ -296,6 +297,17 @@ pub struct LlamaHfConfig {
     pub attention_bias: bool = false
     pub mlp_bias: bool = false
     pub tie_word_embeddings: bool = false
+    pub torch_dtype: str = "float32"
+}
+
+@derive(Copy, std.Json)
+priv struct GenerationConfig {
+    bos_token_id: Option<u64> = .None
+    eos_token_id: Option<u64> = .None
+}
+
+pub fn hf_generation_config_json(bos_id: Option<u64>, eos_id: Option<u64>) -> str {
+    std.json.encode(GenerationConfig { bos_token_id: bos_id, eos_token_id: eos_id })
 }
 
 pub fn hf_config_json(c: Training) -> str fails { DataError } {
@@ -382,5 +394,302 @@ pub fn weight_header(inputs: Vec<Port>) -> Vec<u8> {
     out.push_u64_le(length)
     out.push_str(header)
     for _ in header.len..length { out.push(32) }
+    out
+}
+
+/// Summary statistics for one audited tensor inside a safetensors shard.
+@derive(std.Json)
+pub struct TensorStats {
+    pub name: str
+    pub shard: str
+    pub dtype: str
+    pub shape: Vec<u64>
+    pub bytes: u64
+    pub elements: u64
+    pub nonzeros: u64
+    pub nonfinite: u64
+    pub l2_norm: f64
+    pub max_abs: f64
+}
+
+/// Per-shard integrity and finiteness summary produced by `audit_safetensors`.
+@derive(std.Json)
+pub struct ShardAudit {
+    pub name: str
+    pub bytes: u64
+    pub sha256: str = ""
+    pub tensors: u64 = 0
+    pub all_zero_tensors: Vec<str> = []
+    pub nonfinite_tensors: Vec<str> = []
+    pub all_zero_shard: bool = false
+}
+
+/// Full streaming audit result for a single or sharded safetensors directory.
+pub struct SafetensorsAudit {
+    pub shards: Vec<ShardAudit> = []
+    pub tensors: Map<str, TensorStats> = Map.new()
+    pub total_bytes: u64 = 0
+    pub total_tensors: u64 = 0
+    pub issues: Vec<str> = []
+}
+
+const AUDIT_CHUNK_BYTES: u64 = 4194304 // 4 MiB streaming window
+
+priv fn hex_digest32(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(64)
+    for b in digest {
+        out.push(hex.byte((b >> 4).to_u64()))
+        out.push(hex.byte((b & 15).to_u64()))
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+/// Compute streaming SHA-256 hex digest of a file in 4 MiB chunks.
+pub fn file_sha256_streaming(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    let h = std.crypto.Sha256.new()
+    let offset = 0u64
+    while offset < size {
+        let take = std.num.min(AUDIT_CHUNK_BYTES, size - offset)
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, take)?
+        h.update(chunk)
+        offset += take
+    }
+    hex_digest32(h.finish())
+}
+
+priv fn scan_chunk_stats(bytes: [u8], dtype: str, mut nonzeros: u64, mut nonfinite: u64, mut sum_sq: f64, mut max_abs: f64) {
+    if dtype == "F32" {
+        let n = bytes.len / 4
+        for i in 0..n {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+            if !std.f32.is_finite(v) {
+                nonfinite += 1
+                continue
+            }
+            let d = v.to_f64()
+            if d != 0.0 {
+                nonzeros += 1
+                let a = d.abs()
+                if a > max_abs { max_abs = a }
+                sum_sq += d * d
+            }
+        }
+    } else if dtype == "BF16" {
+        let n = bytes.len / 2
+        for i in 0..n {
+            let v = bf16_weight(bytes[i * 2], bytes[i * 2 + 1])
+            if !std.f32.is_finite(v) {
+                nonfinite += 1
+                continue
+            }
+            let d = v.to_f64()
+            if d != 0.0 {
+                nonzeros += 1
+                let a = d.abs()
+                if a > max_abs { max_abs = a }
+                sum_sq += d * d
+            }
+        }
+    } else if dtype == "F16" {
+        let n = bytes.len / 2
+        for i in 0..n {
+            let v = std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2)).to_f32()
+            if !std.f32.is_finite(v) {
+                nonfinite += 1
+                continue
+            }
+            let d = v.to_f64()
+            if d != 0.0 {
+                nonzeros += 1
+                let a = d.abs()
+                if a > max_abs { max_abs = a }
+                sum_sq += d * d
+            }
+        }
+    }
+}
+
+priv fn audit_one_shard(dir: str, shard: str, index: Map<str, str>, compute_sha256: bool, mut seen_keys: Set<str>, mut out: SafetensorsAudit) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$shard"
+    if !std.sys.Fs.exists(path)? {
+        out.issues.push("missing safetensors shard $shard")
+        return
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    let sha = if compute_sha256 { file_sha256_streaming(path)? } else { "" }
+    let report = ShardAudit { name: shard.clone(), bytes: size, sha256: sha }
+    out.total_bytes += size
+    if size < 8 {
+        out.issues.push("short safetensors header in $shard ($size bytes)")
+        out.shards.push(report)
+        return
+    }
+    let length = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd, 0, 8)?, 0)
+    if length > 67108864 || length > size - 8 {
+        out.issues.push("invalid safetensors header length ($length) in $shard")
+        out.shards.push(report)
+        return
+    }
+    let hdr_bytes = std.sys.Fs.read_exact_at(fd, 8, length)?
+    let .Ok(header) = try std.json.decode_bytes<Map<str, SafeTensor>>(hdr_bytes) else {
+        out.issues.push("malformed safetensors JSON header in $shard")
+        out.shards.push(report)
+        return
+    }
+    let base = 8 + length
+    let next: Map<u64, u64> = Map.new()
+    let keys = header.keys_view().to_vec()
+    keys.sort()
+    let shard_nonzeros = 0u64
+    let shard_float_tensors = 0u64
+    for name in keys {
+        if name == "__metadata__" { continue }
+        if !seen_keys.insert(name.clone()) {
+            out.issues.push("duplicate tensor key $name in $shard")
+            continue
+        }
+        if !index.is_empty() && index.lookup(name) != .Some(shard.clone()) {
+            out.issues.push("tensor $name in $shard does not match model.safetensors.index.json")
+        }
+        let .Some(item) = header.lookup(name) else { continue }
+        if item.data_offsets.len() != 2 {
+            out.issues.push("invalid data_offsets for $name in $shard")
+            continue
+        }
+        let lo = item.data_offsets[0]
+        let hi = item.data_offsets[1]
+        if lo > hi || hi > size - base {
+            out.issues.push("out-of-bounds byte range [$lo, $hi) for $name in $shard")
+            continue
+        }
+        if lo < hi {
+            if next.lookup(lo) is .Some(_) {
+                out.issues.push("overlapping byte range at $lo for $name in $shard")
+            } else {
+                next.insert(lo, hi)
+            }
+        }
+        let byte_len = hi - lo
+        let elem_count = volume(item.shape)
+        let elem_width = match item.dtype {
+            "F64" | "I64" | "U64" => 8u64
+            "F32" | "I32" | "U32" => 4u64
+            "BF16" | "F16" | "I16" | "U16" => 2u64
+            "I8" | "U8" | "F8_E4M3" | "F8_E5M2" | "BOOL" => 1u64
+            _ => 0u64
+        }
+        if elem_width == 0 {
+            out.issues.push("unsupported safetensors dtype '${item.dtype}' for $name in $shard")
+            continue
+        }
+        if byte_len != elem_count * elem_width {
+            out.issues.push("byte length mismatch for $name in $shard: header range has $byte_len bytes, shape*dtype requires ${elem_count * elem_width}")
+            continue
+        }
+        let nonzeros = 0u64
+        let nonfinite = 0u64
+        let sum_sq = 0.0
+        let max_abs = 0.0
+        let is_float = item.dtype is "F32" | "BF16" | "F16"
+        if is_float {
+            shard_float_tensors += 1
+            let chunk_cap = (AUDIT_CHUNK_BYTES / elem_width) * elem_width
+            let pos = 0u64
+            while pos < byte_len {
+                let take = std.num.min(chunk_cap, byte_len - pos)
+                let chunk = std.sys.Fs.read_exact_at(fd, base + lo + pos, take)?
+                scan_chunk_stats(chunk, item.dtype, mut nonzeros, mut nonfinite, mut sum_sq, mut max_abs)
+                pos += take
+            }
+            shard_nonzeros += nonzeros
+            if nonfinite > 0 {
+                report.nonfinite_tensors.push(name.clone())
+                out.issues.push("tensor $name in $shard contains $nonfinite nonfinite values")
+            }
+            if nonzeros == 0 && item.shape.len() >= 2 && elem_count > 0 {
+                report.all_zero_tensors.push(name.clone())
+                out.issues.push("weight matrix $name in $shard is all zeros (shape ${std.json.encode(item.shape)})")
+            }
+        }
+        report.tensors += 1
+        out.total_tensors += 1
+        out.tensors.insert(name.clone(), TensorStats {
+            name: name.clone(), shard: shard.clone(), dtype: item.dtype.clone(),
+            shape: item.shape.clone(), bytes: byte_len, elements: elem_count,
+            nonzeros, nonfinite, l2_norm: sum_sq.sqrt(), max_abs,
+        })
+    }
+    let pos = 0u64
+    for _ in 0..next.len() {
+        let .Some(end) = next.lookup(pos) else {
+            out.issues.push("non-contiguous tensor byte offsets in $shard at byte $pos")
+            break
+        }
+        pos = end
+    }
+    if pos != size - base {
+        out.issues.push("tensor offsets in $shard cover $pos bytes, expected ${size - base} bytes")
+    }
+    if shard_float_tensors > 0 && shard_nonzeros == 0 {
+        report.all_zero_shard = true
+        out.issues.push("safetensors shard $shard is completely zero-filled")
+    }
+    out.shards.push(report)
+}
+
+/// Stream-validate all `.safetensors` shards in `dir` without loading full models into RAM.
+pub fn audit_safetensors(dir: str, compute_sha256: bool) -> SafetensorsAudit needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = SafetensorsAudit {}
+    let index_path = "$dir/model.safetensors.index.json"
+    let seen_keys: Set<str> = Set.new()
+    if std.sys.Fs.exists(index_path)? {
+        let fd = std.sys.Fs.open(index_path, .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd)?
+        let size = std.sys.Fs.size(fd)?
+        if size > 67108864 {
+            out.issues.push("oversized model.safetensors.index.json ($size bytes)")
+            return out
+        }
+        let .Ok(table) = try std.json.decode_bytes<SafeIndex>(std.sys.Fs.read_exact_at(fd, 0, size)?) else {
+            out.issues.push("malformed model.safetensors.index.json")
+            return out
+        }
+        if table.weight_map.is_empty() {
+            out.issues.push("model.safetensors.index.json has an empty weight_map")
+            return out
+        }
+        let shard_set: Set<str> = Set.new()
+        let shards: Vec<str> = []
+        for key in table.weight_map.keys_view() {
+            let .Some(file) = table.weight_map.lookup(key) else { continue }
+            if file.contains("/") || file.contains("\\") || file.contains("\0") || !file.ends_with(".safetensors") {
+                out.issues.push("unsafe shard path '$file' for key $key in model.safetensors.index.json")
+                continue
+            }
+            if shard_set.insert(file.clone()) { shards.push(file) }
+        }
+        shards.sort()
+        for shard in shards {
+            audit_one_shard(dir, shard, table.weight_map, compute_sha256, mut seen_keys, mut out)?
+        }
+        for key in table.weight_map.keys_view() {
+            if !seen_keys.contains(key) {
+                out.issues.push("weight_map key $key missing from referenced shard")
+            }
+        }
+    } else if std.sys.Fs.exists("$dir/model.safetensors")? {
+        audit_one_shard(dir, "model.safetensors", Map.new(), compute_sha256, mut seen_keys, mut out)?
+    } else {
+        out.issues.push("no model.safetensors or model.safetensors.index.json found in $dir")
+    }
     out
 }

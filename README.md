@@ -49,7 +49,7 @@ blood build hemax.main --release -o hemax
 
 ### Verification and Differential Debugging (`cli/`, `tools/`, `integrations/levanter/`)
 - **Exact divergence localization**: `hemax sample` and `tools/diagnose.py` pinpoint the first differing tensor and coordinate across builds or edits; `scripts/train/check_regression.py` checks four updates and restart parity ([validation guide](docs/VALIDATION.md)).
-- **Runtime and kernel gates**: `check_finite` graph instrumentation, `ptxas -v` zero-spill checks (`scripts/checks/check_kernels.sh --check-spills`), `Pjrt.live_buffers()` leak checks, and optional Python reference suites comparing against NumPy, JAX, Levanter, and Grug ([Marin comparisons](integrations/levanter/README.md)).
+- **Pre-launch verification and export auditing**: `hemax export-check` audits sharded Hugging Face exports offline in pure Blood (dual-schema RoPE, `generation_config.json` turn-end stop IDs, streaming safetensors finiteness/non-zero checks, SHA-256 manifests). `integrations/levanter/preflight.py`, `sft_rl_audit.py`, `replay_nvfp4.py`, and `check_kernel_contracts.py` gate Marin launch configs, SFT masks, 1-step RL objectives, live NVFP4/MXFP8 captures, selective MoE remat policies, and custom GPU kernels before large runs.
 
 ## CLI Overview
 
@@ -59,6 +59,7 @@ The unified `hemax` binary (`cli/main.blood`) exposes training, data, inspection
 | --- | --- |
 | `hemax resolve` / `hemax plan` | Validate a recipe, print defaults, count parameters/memory, and explain per-device tensor placements (`--explain`). |
 | `hemax tokenize` / `hemax prepare` | Inspect tokenization or pack raw `.txt`/`.jsonl`/`.parquet` corpora into NPY token shards and `manifest.json`. |
+| `hemax export-check` | Offline pure-Blood Hugging Face export auditor: validates `config.json` (dual-schema RoPE, `torch_dtype`, serving params), `tokenizer.json` + `generation_config.json` stop IDs, streaming `.safetensors` shard finiteness/non-zero matrices, and optional SHA-256 manifests. |
 | `hemax train` / `train-cuda` | Run single-device, local, or multi-host (`--coordinator`, `--node-id`, `--num-nodes`) DP, FSDP, or 2D `(data, expert)` training with checkpoints, route traces, and HF export. |
 | `hemax compare` / `compare-cuda` | Run paired baseline-vs-candidate trials over identical data and seeds. |
 | `hemax pipeline` / `pipeline-cuda` | Run single-host or multi-host staged DeepSeek layer and expert-parallel training. |

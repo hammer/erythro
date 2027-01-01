@@ -355,12 +355,12 @@ priv fn group_ragged(id: u64, op: GroupProduct, mode: str, a: Equation, b: Equat
     s
 }
 
-priv fn group_boundary(mut s: str, name: str, labels: str, n: u64, limit: u64) {
+priv fn group_boundary(mut s: str, name: str, zero_ref: str, labels: str, n: u64, limit: u64) {
     let ty = "tensor<${n}xi32>"
     s.push("    %limit$name = stablehlo.constant dense<$limit> : $ty\n")
     s.push("    %before$name = stablehlo.compare LT, $labels, %limit$name, SIGNED : ($ty, $ty) -> tensor<${n}xi1>\n")
     s.push("    %ints$name = stablehlo.convert %before$name : (tensor<${n}xi1>) -> $ty\n")
-    s.push("    %grp_$name = stablehlo.reduce(%ints$name init: %zero) applies stablehlo.add across dimensions = [0] : ($ty, tensor<i32>) -> tensor<i32>\n")
+    s.push("    %grp_$name = stablehlo.reduce(%ints$name init: $zero_ref) applies stablehlo.add across dimensions = [0] : ($ty, tensor<i32>) -> tensor<i32>\n")
 }
 
 priv struct GroupNames { x: str, w: str, ids: str, dest: str }
@@ -382,9 +382,10 @@ priv fn group_loop(id: u64, op: GroupProduct, mode: str, a: Equation, b: Equatio
     let s = ""
     if owned {
         let count = if op is .Outer { c.shape[0] } else { b.shape[0] }
-        s.push("      %zero = stablehlo.constant dense<0> : tensor<i32>\n")
-        group_boundary(mut s, "start$id", ids, n, 0)
-        group_boundary(mut s, "end$id", ids, n, count)
+        let zref = "%grp_zero$id"
+        s.push("      $zref = stablehlo.constant dense<0> : tensor<i32>\n")
+        group_boundary(mut s, "start$id", zref, ids, n, 0)
+        group_boundary(mut s, "end$id", zref, ids, n, count)
     } else {
         s.push("%grp_start$id = stablehlo.constant dense<0> : tensor<i32>\n")
         s.push("    %grp_end$id = stablehlo.constant dense<$n> : tensor<i32>\n")

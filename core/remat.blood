@@ -8,10 +8,65 @@ pub fn checkpoint() -> Checkpoint needs { Trace } {
     Checkpoint { start: Trace.len() }
 }
 
+/// Return an error if `save` retains tensors downstream of discrete routing/sorting
+/// inside `[start, y.id]` without also saving the discrete route IDs (catches marin#12475).
+pub fn remat_policy_error(y: Tensor, start: u64, save: [Tensor]) -> Option<str> needs { Trace } {
+    if save.is_empty() { return .None }
+    let saved_ids: Set<u64> = Set.new()
+    for s in save { saved_ids.insert(s.id) }
+    let visited: Set<u64> = Set.new()
+    let stack: Vec<Tensor> = [s for s in save]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        if cur.id < start || !visited.insert(cur.id) { continue }
+        let eq = Trace.read(cur)
+        match eq.op {
+            .Argsort(ids) => {
+                if ids.id >= start && !saved_ids.contains(ids.id) && !saved_ids.contains(cur.id) {
+                    return .Some("remat saves MoE tensor depending on Argsort without saving route IDs (marin#12475)")
+                }
+                stack.push(ids)
+            }
+            .Reorder(x, ids, inv) => {
+                if ids.id >= start && !saved_ids.contains(ids.id) {
+                    return .Some("remat saves MoE dispatched tensor without saving route IDs (marin#12475)")
+                }
+                stack.push(x)
+                stack.push(ids)
+                stack.push(inv)
+            }
+            .GroupDot(_, x, w, ids) => {
+                if ids.id >= start && !saved_ids.contains(ids.id) {
+                    return .Some("remat saves MoE GroupDot output without saving route IDs (marin#12475)")
+                }
+                stack.push(x)
+                stack.push(w)
+                stack.push(ids)
+            }
+            .Pick(x, ids) | .Put(x, ids) | .Gather(x, ids, _) | .Scatter(x, ids) => {
+                if ids.id >= start && !saved_ids.contains(ids.id) {
+                    return .Some("remat saves MoE indexed tensor without saving selected_experts IDs (marin#12475)")
+                }
+                stack.push(x)
+                stack.push(ids)
+            }
+            .Input(_) | .LoopValue => {}
+            _ => {
+                let _ = rewire(eq.op) { op =>
+                    stack.push(op)
+                    op
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Retain explicit intermediate values and recompute the rest on the pullback.
 pub fn Checkpoint.finish(c: Checkpoint, y: Tensor, save: Vec<Tensor>) -> Tensor needs { Trace } {
     assert y.is_float() && y.id >= c.start
     for x in save { assert x.id >= c.start && x.id <= y.id }
+    assert remat_policy_error(y, c.start, save) is .None
     bind(.Remat(y, c.start, save.clone()), y.shape(), y.dtype())
 }
 
@@ -120,4 +175,50 @@ pub fn remat_probe(mode: str) -> Program needs { Trace } {
     }
     let g = vjp(h, input("cot", h.shape(), .F32), [x, up, down])
     freeze([h.named("output"), g[0].named("dx"), g[1].named("dup"), g[2].named("ddown")])
+}
+
+priv fn argmax_last(logits: Tensor) -> Tensor needs { Trace } {
+    let idx = iota(logits.shape(), 1).cast(.F32)
+    let floor = logits.fill(std.f32.NEG_INFINITY)
+    let ties = logits.equal(logits.max(1).along(logits, 1))
+    ties.choose(idx.neg(), floor).max(1).neg().cast(.I32)
+}
+
+/// Routed MoE remat probe testing selective save with near-tie router logits (#5 / marin#12475).
+pub fn remat_moe_probe(mode: str) -> Program needs { Trace } {
+    let x = input("x", [8, 16], .F32)
+    let router = input("router", [16, 4], .F32)
+    let bank = input("bank", [4, 16, 16], .F32)
+    let c = checkpoint()
+    let logits = x.dot(router)
+    let flat_ids = argmax_last(logits)
+    let selected = bank.reshape([4, 256]).rows_accumulating(flat_ids, .F32).reshape([8, 16, 16])
+    let dispatched = x.expand([8, 16, 16], [0, 2]).mul(selected).sum(2)
+    let y = dispatched.silu()
+    let out = match mode {
+        "remat-moe-save" => c.finish(y, [flat_ids, dispatched])
+        "remat-moe" => c.finish(y, [])
+        _ => y
+    }
+    let g = vjp(out, input("cot", out.shape(), .F32), [x, bank])
+    freeze([out.named("output"), flat_ids.named("selected_experts"), g[0].named("dx"), g[1].named("dbank")])
+}
+
+test "remat_policy_error rejects saving MoE dispatch without route IDs (marin#12475)" {
+    provide { Trace.Local } {
+        let x = input("x", [4, 8], .F32)
+        let router = input("router", [8, 4], .F32)
+        let bank = input("bank", [4, 8, 8], .F32)
+        let c = checkpoint()
+        let flat_ids = argmax_last(x.dot(router))
+        let dispatched = bank.reshape([4, 64]).rows_accumulating(flat_ids, .F32).reshape([4, 8, 8]).sum(2)
+        let y = dispatched.silu()
+        // Saving dispatched without flat_ids MUST fail (marin#12475 save_moe bug).
+        let bad = remat_policy_error(y, c.start, [dispatched])
+        assert bad is .Some(msg) && msg.contains("marin#12475")
+        // Saving both flat_ids and dispatched passes cleanly.
+        assert remat_policy_error(y, c.start, [flat_ids, dispatched]) is .None
+        // Full recomputation (saving nothing) also passes cleanly.
+        assert remat_policy_error(y, c.start, []) is .None
+    }
 }
