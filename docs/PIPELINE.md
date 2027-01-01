@@ -60,7 +60,7 @@ The report separates compilation by stage, synchronized forward and backward gro
 
 ## Use GPUs and save results
 
-Set `CUDA_VISIBLE_DEVICES` to the local device count (`(stages / num_nodes) × owners`). Use `pipeline-cuda` with the [CUDA plugin](PJRT.md). Set `training.ragged_experts: true` for zero-FFI `chlo.ragged_dot` expert projections on CUDA, or generate an inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), wrap it in the outer layout, review the library, and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences, and a single seed across one host or multiple hosts.
+Set `CUDA_VISIBLE_DEVICES` to the local device count (`(stages / num_nodes) × owners`). Use `pipeline-cuda` with the [CUDA plugin](PJRT.md). Set `training.ragged_experts: true` for zero-FFI fused `chlo.ragged_dot` expert projections on CUDA (default recommendation: on 8×H100 15.7B DeepSeek-V2-Lite with `shard_head: true`, `ragged_experts: true` reaches 3.83 s/step and 37.48 GiB Stage-4 peak, 23.3% faster than `experts.cu` FFI with 1.16 GiB lower Stage-4 peak and no C++/CUDA compilation), or generate an inner recipe using [the expert bindings](../benchmarks/experts/bindings.py), wrap it in the outer layout, review the library, and append `--allow-ffi`. The native staged path supports DeepSeek, Adam, full causal sequences, and a single seed across one host or multiple hosts.
 
 ## Multi-host pipelines
 

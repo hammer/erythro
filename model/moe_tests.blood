@@ -214,7 +214,8 @@ test "ragged_experts lowers grouped MoE to zero-FFI chlo.ragged_dot on single, D
         assert a.mlir.contains("tensor<4xi32>")
     }
 
-    // EP=2 stage pads group 0 for leading negative remote IDs -> E_local + 1 = 3 groups.
+    // EP=2 stage compacts local rows to [0, local_count) -> exact E_local = 4 groups (no dummy group 0 or weight pad),
+    // and emits BF16 wgrad output for cuDNN ragged_dot fusion before widening to FP32.
     let ds = tiny_deepseek()
     ds.compute = "bf16"
     ds.ragged_experts = true
@@ -226,6 +227,10 @@ test "ragged_experts lowers grouped MoE to zero-FFI chlo.ragged_dot on single, D
         assert a.mlir.contains("\"chlo.ragged_dot\"")
         assert a.mlir.contains("func.func private @hemax_rd_")
         assert !a.mlir.contains("%grp_groups")
+        assert a.mlir.contains("%c: tensor<4xi32>")
+        assert !a.mlir.contains("%c: tensor<5xi32>")
+        assert !a.mlir.contains("%rg_mw")
+        assert a.mlir.contains("%rg_bf16")
     }
 }
 

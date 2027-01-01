@@ -25,12 +25,18 @@ priv fn proto_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
 
 priv enum PjrtOverride { Text(str), Flag(bool), Integer(i64), Double(f64) }
 
-priv fn strict_options(platform: str, autotune: bool) -> Map<str, PjrtOverride> {
+priv fn strict_options(platform: str, autotune: bool, ragged_dot: bool) -> Map<str, PjrtOverride> {
     let options: Map<str, PjrtOverride> = Map.new()
     options.insert("xla_allow_excess_precision", .Flag(false))
-    if !autotune && (platform is "cuda" | "gpu") {
-        options.insert("xla_gpu_autotune_level", .Integer(0))
-        options.insert("xla_gpu_deterministic_ops", .Flag(true))
+    if platform is "cuda" | "gpu" {
+        if !autotune {
+            options.insert("xla_gpu_autotune_level", .Integer(0))
+            options.insert("xla_gpu_deterministic_ops", .Flag(true))
+        }
+        if ragged_dot {
+            options.insert("xla_gpu_experimental_use_ragged_dot_fusion", .Flag(true))
+            options.insert("xla_gpu_experimental_triton_ragged_dot", .Flag(true))
+        }
     }
     options
 }
@@ -154,7 +160,8 @@ priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, global_devices
         std.sys.Stdio.eprintln("cuDNN FMHA requires the CUDA PJRT plugin")
         fail PjrtError.InvalidFeed
     }
-    if a.mlir.contains("\"chlo.ragged_dot\"") && !(platform is "cuda" | "gpu" | "tpu") {
+    let has_ragged = a.mlir.contains("\"chlo.ragged_dot\"")
+    if has_ragged && !(platform is "cuda" | "gpu" | "tpu") {
         std.sys.Stdio.eprintln("ragged_experts requires a CUDA or TPU PJRT plugin")
         fail PjrtError.InvalidFeed
     }
@@ -168,7 +175,7 @@ priv fn compile_pjrt(api: RawApi, client: u64, devices: Vec<u64>, global_devices
         check_api_error(api, PjrtLib.api_device_description_id(api.api_device_description_id, mut id))?
         ids.push(id.id)
     }
-    let options = compile_options(ids, shardy, strict_options(platform, autotune))?
+    let options = compile_options(ids, shardy, strict_options(platform, autotune, has_ragged))?
     let code = pjrt_bytes(a.mlir)?
     defer PjrtLib.free(code)
     let encoded = pjrt_bytes(options)?
