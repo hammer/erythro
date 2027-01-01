@@ -35,8 +35,9 @@ def supervised(rows, replay=None):
         )
 
 
-def prepare(root, devices):
+def prepare(root, devices, short_cues):
     root.mkdir(parents=True, exist_ok=False)
+    replay = None
     for stage, seed, length, batch, steps, lr in [
         ("pre", 11, 16, 32, 300, 0.005),
         ("lce", 22, 64, 8, 400, 0.002),
@@ -79,6 +80,15 @@ def prepare(root, devices):
             recipe["warm_start"] = str(root / f"{parent}.cp")
         train = sequences(rng, batch * steps, length)
         valid = sequences(rng, batch, length)
+        if stage == "lce":
+            # Hold SFT replay fixed across the two LCE treatments.
+            replay = train.copy()
+            if short_cues:
+                rows = train[7::8]
+                rows[:, 13:16], rows[:, -3:] = (
+                    rows[:, -3:].copy(),
+                    rows[:, 13:16].copy(),
+                )
         if stage in ("pre", "lce"):
             files = [root / f"{stage}-{split}.npy" for split in ("train", "valid")]
             for path, rows in zip(files, [train, valid], strict=True):
@@ -86,14 +96,8 @@ def prepare(root, devices):
             trial["token_files"] = list(map(str, files))
         else:
             files = [root / f"{stage}-{split}.jsonl" for split in ("train", "valid")]
-            replay = (
-                np.load(root / "lce-train.npy").reshape(-1, length)
-                if stage == "mixed"
-                else None
-            )
-            for path, rows in zip(
-                files, [supervised(train, replay), supervised(valid)], strict=True
-            ):
+            records = supervised(train, replay if stage == "mixed" else None)
+            for path, rows in zip(files, [records, supervised(valid)], strict=True):
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
             trial["sft_files"] = list(map(str, files))
             trial["replay_file"] = str(root / "lce-valid.npy")
@@ -104,5 +108,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument(
+        "--short-cues",
+        action="store_true",
+        help="Move the cue and answer to the original distance in one of eight LCE rows.",
+    )
     args = parser.parse_args()
-    prepare(args.output, args.devices)
+    prepare(args.output, args.devices, args.short_cues)

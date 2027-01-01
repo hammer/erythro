@@ -166,7 +166,9 @@ python3 examples/stages/prepare.py /tmp/hemax-stages
 python3 examples/stages/probe.py /tmp/hemax-stages
 ```
 
-[The CPU probe](../examples/stages/probe.py) scores every possible key for each held-out distractor sequence. All checkpoints use the LCE graph and rotary base. Compare key recall before and after extension, then compare the two fine-tuning branches. The probe reads logits before the answer token.
+[The CPU probe](../examples/stages/probe.py) scores every possible key for each held-out distractor sequence at lengths 16 and 64. It reads the logits immediately before the answer. All checkpoints use the LCE rotary base to isolate the effect of the weights. Check whether long-range recall improves and short-range recall survives extension, then compare the two fine-tuning branches.
+
+To test whether cue distance explains a regression, repeat the commands in a fresh directory and pass `--short-cues` to `prepare.py`. In one of eight LCE training rows it swaps the cue, answer and end token with three distractors at the original distance. Both runs use the same tokens, validation sets and SFT batches.
 
 For partitioned runs, pass `--devices 2`, `4` or `8` to the generator. Use the same recipes and input files on every host and follow the [multi-host instructions](#multi-host-training). Keep the checkpoints on rank zero. All ranks must see identical data. The example tests training behavior on short synthetic sequences. It gives no estimate of hero-scale throughput or quality.
 
