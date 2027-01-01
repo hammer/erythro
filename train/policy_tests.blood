@@ -1,0 +1,48 @@
+namespace hemax_train
+
+priv fn pair() -> RolloutGroup {
+    RolloutGroup {
+        version: 3, prompt: [7, 0],
+        samples: [
+            Completion { tokens: [2], logprobs: [-0.5], reward: -1.0 },
+            Completion { tokens: [6, 5, 2], logprobs: [-3.0, -2.0, -1.0], reward: 3.0 }
+        ]
+    }
+}
+
+test "group statistics precede sharding and preserve EOS, lookahead and tied actions" {
+    let m = hemax.Llama { batch: 4, length: 4, shifted_labels: true }
+    let rl = Reinforcement { tasks: "tasks", max_tokens: 3, group_size: 2, eos: .Some(2), max_lag: 1 }
+    let flat = pair()
+    flat.samples[0].reward = 3.0
+    flat.version = 4
+    let b = policy_batch([pair(), flat], m, rl, 4)?
+    assert b.stats.actions == 8 && b.stats.informative_actions == 4 && b.stats.mixed_groups == 1
+    assert b.stats.max_lag == 1 && b.stats.reward == 2.0
+    assert b.batch.weights == .Some([0.0,1.0,0.0,0.0, 0.0,1.0,1.0,1.0, 0.0,1.0,0.0,0.0, 0.0,1.0,1.0,1.0])
+    assert b.advantage == [0.0,-1.0,0.0,0.0, 0.0,1.0,1.0,1.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0]
+    assert b.behavior[7] == -1.0 && b.batch.tokens[9] == 2
+}
+
+test "a learner refuses stale, future, partial and misaligned groups" {
+    let m = hemax.Llama { batch: 2, length: 5 }
+    let rl = Reinforcement { tasks: "tasks", max_tokens: 3, group_size: 2, eos: .Some(2), max_lag: 1 }
+    for version in [2u64, 5u64] {
+        let invalid: Option<PolicyBatch> = try policy_batch([pair()], m, rl, version)
+        assert invalid is .None
+    }
+    let incomplete = pair()
+    let _ = incomplete.samples.pop()?
+    let short = pair()
+    short.samples[0].tokens = [5]
+    let unaligned = pair()
+    unaligned.samples[1].logprobs = [-1.0]
+    let after = pair()
+    after.samples[1].tokens = [2, 1, 2]
+    let positive = pair()
+    positive.samples[0].logprobs = [0.1]
+    for g in [incomplete, short, unaligned, after, positive] {
+        let bad: Option<PolicyBatch> = try policy_batch([g.clone()], m, rl, 4)
+        assert bad is .None
+    }
+}

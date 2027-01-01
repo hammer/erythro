@@ -38,8 +38,12 @@ pub struct Training {
     fsdp: bool = false
 }
 
+pub fn batch_input(name: str) -> bool {
+    name is "tokens" | "weights" | "segments" | "behavior" | "advantage"
+}
+
 fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
-    if name is "tokens" | "weights" | "segments" {
+    if batch_input(name) {
         if c.microbatches > 1 { return ["", c.batch_axis.clone(), ""] }
         return [c.batch_axis.clone(), ""]
     }
@@ -129,6 +133,10 @@ priv fn training_program(c: Training, output: OutputMode) -> Program needs { Tra
 
 pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     lower_training(c, training_program(c, .Update))
+}
+
+pub fn Training.policy_update(c: Training, low: f32, high: f32) -> Artifact needs { Trace } {
+    lower_training(c, training_program(c, .Policy(low, high)))
 }
 
 fn Training.batch_axis_spec(c: Training) -> Option<Axis> {

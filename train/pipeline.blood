@@ -16,8 +16,8 @@ priv fn pipeline_partitions(job: Pipeline, allow_ffi: bool) -> u64 needs { std.s
     let r = job.recipe
     let c = r.training
     check_recipe(r)?
-    if !r.warm_start.is_empty() || !r.trial.sft_files.is_empty() {
-        std.sys.Stdio.eprintln("warm_start and sft_files require the train command")
+    if r.rl is .Some(_) || !r.warm_start.is_empty() || !r.trial.sft_files.is_empty() {
+        std.sys.Stdio.eprintln("rl, warm_start and sft_files require the train command")
         fail hemax.PjrtError.InvalidTrial
     }
     hemax.require_ffi_opt_in(c.kernels, allow_ffi)?

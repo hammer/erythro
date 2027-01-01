@@ -153,20 +153,21 @@ Point a recipe at `manifest.json` (or `trial.token_files`) and enable `training.
 
 ## Extend context and fine-tune
 
-Use ordinary `train` or `train-cuda` recipes for each stage. [The delayed copy example](../examples/stages/prepare.py) puts a key at the beginning of each sequence and asks for it near the end. Pretraining uses 16 tokens per row. Long-context extension (LCE) uses 64 and cuts the batch from 32 to 8 to keep 512 input positions per update. Supervised fine-tuning (SFT) teaches a different response to a new instruction. A fourth recipe branches from the same LCE checkpoint and replaces one SFT row per batch with a base-task example.
+Use ordinary `train` or `train-cuda` recipes for each stage. [The delayed copy example](../examples/stages/prepare.py) puts a key at the beginning of each sequence and asks for it near the end. Pretraining uses 16 tokens per row. Long-context extension (LCE) uses 64 and cuts the batch from 32 to 8 to keep 512 input positions per update. Supervised fine-tuning (SFT) teaches a different response to a new instruction. Reinforcement learning (RL) rewards exact answers sampled from the fine-tuned policy. The optional `mixed` control branches from the LCE checkpoint and replaces one SFT row per batch with a base-task example.
 
-From the repository root with the CPU plugin installed, pick a new directory. The fixture generator uses Python and NumPy. The four training commands run in Blood.
+From the repository root with the CPU plugin installed, pick a new directory. The fixture generator uses Python and NumPy. Hemax runs each training stage in Blood.
 
 ```sh
 python3 examples/stages/prepare.py /tmp/hemax-stages
 ./hemax train .pjrt /tmp/hemax-stages/pre.json
 ./hemax train .pjrt /tmp/hemax-stages/lce.json
 ./hemax train .pjrt /tmp/hemax-stages/sft.json
+./hemax train .pjrt /tmp/hemax-stages/rl.json --out /tmp/hemax-stages/rl-report.json
 ./hemax train .pjrt /tmp/hemax-stages/mixed.json
 python3 examples/stages/probe.py /tmp/hemax-stages
 ```
 
-[The CPU probe](../examples/stages/probe.py) scores every possible key for each held-out distractor sequence at lengths 16 and 64. It reads the logits immediately before the answer. All checkpoints use the LCE rotary base to isolate the effect of the weights. Check whether long-range recall improves and short-range recall survives extension, then compare the two fine-tuning branches.
+[The CPU probe](../examples/stages/probe.py) scores every possible key for each held-out distractor sequence at lengths 16 and 64. It reads the logits immediately before the answer. All checkpoints use the LCE rotary base to isolate the effect of the weights. Check whether long-range recall improves and short-range recall survives extension. Compare the fine-tuning branches, then compare SFT with RL to see whether reward training changes base-task recall. The probe includes `mixed` and `rl` when their checkpoints exist.
 
 To test whether cue distance explains a regression, repeat the commands in a fresh directory and pass `--short-cues` to `prepare.py`. In one of eight LCE training rows it swaps the cue, answer and end token with three distractors at the original distance. Both runs use the same tokens, validation sets and SFT batches.
 
@@ -196,6 +197,62 @@ The trainer validates the first `steps × batch` training records and one held-o
 `plan.scored_targets_per_batch` is null for SFT. Compare each step’s `supervised_targets` with `runs[].supervised_validation_targets`. The loss divides by the number of selected targets across the batch. One fully supervised row can outweigh many short answers.
 
 For a retention check, point `trial.replay_file` at a held-out, flat, little-endian uint32 NPY token shard. Hemax scores its first full batch with ordinary next-token weights at the start and at validation steps. Compare `initial_replay_loss` and the steps’ `replay_loss` alongside `initial_loss` and `validation`. The replay file only measures retention. To train on a mix, interleave fully supervised records in the training JSONL as the example does. [The experiment record](https://github.com/hammer/hemax/issues/34) reports the tradeoff on this task.
+
+### Learn from rewards
+
+Use the SFT checkpoint to sample several answers to the same prompt. In [the example](../examples/stages/prepare.py), a single zero asks for the first key plus eight, followed by token 2. Hemax gives one point for the exact response and zero otherwise. The answer goes to the verifier after sampling. Compare `initial_greedy_accuracy` with the last step’s `rl.greedy_accuracy` on disjoint prompts. The validation losses are per-token negative log likelihoods of the held-out answers. The training loss is a policy objective and can be negative.
+
+Add this field to a training recipe with `warm_start` set to the SFT checkpoint. For example, a batch of 32 holds four complete groups of eight.
+
+```json
+{
+  "rl": {"tasks": "questions.json", "group_size": 8, "max_tokens": 2, "eos": 2, "max_attempts": 8}
+}
+```
+
+The tasks JSON has a `train` array and exactly one batch of `validation` records. Each record contains a nonempty tokenized prompt and its answer, for example `{"prompt":[5,21,0],"answer":[13,2]}`. Leave room for `max_tokens` after every prompt. Responses end at the first EOS, including EOS, or at the token limit. Omit `eos` for fixed-length responses. Training cycles through prompts in file order. Group draws use the full categorical distribution at temperature one. The seed, data seed, learner update and attempt determine the draw.
+
+Use one seed and one microbatch, with a dense unrolled decoder and built-in kernels. Set `training.z_loss` to zero. Leave prefetch, finite tracing, FSDP, expert parallelism, auxiliary loss and cuDNN attention off. Data parallelism can span hosts. Give every host the same tasks file. Rank zero samples and shares complete groups before the learner partitions rows. The sampler runs a full forward pass per generated position. Use it for small checks.
+
+**Read the update.** Hemax uses a token-level GRPO objective. Center each reward and divide by the group’s population standard deviation. A constant-reward group has zero advantage. For each sampled action with advantage `A`, let `r = exp(learner_logp − behavior_logp)`. Minimize the negative sum of `min(r A, clip(r, 1 − clip_low, 1 + clip_high) A)` divided by the global count of generated actions. Defaults are 0.20 and 0.28. Prompt and padding positions carry zero weight. The objective uses the behavior policy directly, without a critic or reference-policy KL penalty.
+
+- Track `rl.informative_actions / rl.sampled_actions` to include wasted draws. `rl.actions` counts the accepted batch including tied groups. `rl.reward` averages its completion rewards. `clip_fraction` counts the fraction of accepted actions whose surrogate was clipped.
+- `max_attempts` defaults to one. A larger value redraws the same prompts only when the entire online batch has zero advantage. This conditions the update on observing some reward variation. Exhaustion fails before Adam advances. `rl.attempts` and `rl.collection_ns` include retries. Collection time is separate from `update_ns`.
+- Keep the original tasks, RL settings and parent for `resume`. Restart uses the saved learner step to regenerate the next draw. See [the numerical and distributed checks](https://github.com/hammer/hemax/issues/35).
+
+#### Replay delayed groups
+
+Set `rl.capture` to true to include prompt tokens, sampled tokens, log probabilities and rewards in each step’s `rl.groups`. Treat these reports as training data. Replay uses the same validation records. Replace `train` with `batches`, an array containing one array of complete groups per update. Each group has a prompt, one weight version and exactly `group_size` samples. A group of two can look like this.
+
+```json
+{
+  "version": 0,
+  "prompt": [5, 21, 0],
+  "samples": [
+    {"tokens": [13, 2], "logprobs": [-0.7, -0.3], "reward": 1},
+    {"tokens": [2], "logprobs": [-1.5], "reward": 0}
+  ]
+}
+```
+
+An external producer may assign any finite scalar reward. Supply the natural log probability of each action under the distribution that sampled it. Version zero denotes the weights at the start of the RL stage. Lag is the number of completed updates **before** the next update minus the group’s version. `rl.max_lag` defaults to zero. Future versions, excessive lag, incomplete groups and all-tied batches fail. Use `max_attempts: 1` for replay. The producer is responsible for weight identity and group provenance. Hemax reads a finite replay file into memory. It does not schedule asynchronous workers or distribute new weights to them.
+
+To test a one-update delay on CPU, use `jq` after training through SFT above. Collect two different draws from the same initial checkpoint. Turn off warmup for replay so the first update changes the weights before the second draw reaches the learner. The last command prints lag and the fraction of clipped actions per step.
+
+```sh
+d=/tmp/hemax-stages
+for seed in 0 93; do
+  jq --argjson seed "$seed" '.trial.steps=1 | .trial.data_seed=$seed |
+    .rl.capture=true | del(.checkpoint)' "$d/rl.json" > "$d/draw.json"
+  ./hemax train .pjrt "$d/draw.json" --out "$d/draw-$seed.json"
+done
+jq -s '{validation: .[0].validation, batches: [.[1,2].runs[0].steps[0].rl.groups]}' \
+  "$d/questions.json" "$d/draw-0.json" "$d/draw-93.json" > "$d/late.json"
+jq --arg tasks "$d/late.json" '.trial.steps=2 | .training.optimizer.warmup=0 |
+  .training.optimizer.lr=0.0008 | .rl.tasks=$tasks | .rl.max_attempts=1 |
+  .rl.max_lag=1 | del(.checkpoint)' "$d/rl.json" > "$d/replay.json"
+./hemax train .pjrt "$d/replay.json" | jq '.runs[0].steps[] | [.rl.max_lag, .clip_fraction]'
+```
 
 ## Compare two training recipes
 

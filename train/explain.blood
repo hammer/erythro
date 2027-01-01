@@ -19,7 +19,10 @@ priv fn branches(r: Recipe) -> Map<str, str> {
     if !r.routes.is_empty() { active.insert("routes", "hemax_train.dump_routes") }
     if r.check_finite { active.insert("numerics", "hemax.checked_program") }
     if r.prefetch { active.insert("prefetch", "hemax_train.prefetch_native_batch") }
-    let data_branch = if !r.trial.sft_files.is_empty() {
+    let data_branch = if r.rl is .Some(_) {
+        active.insert("loss", "hemax.policy_loss")
+        "hemax_train.next_policy_batch"
+    } else if !r.trial.sft_files.is_empty() {
         "hemax_train.SftFile.batch"
     } else if !r.trial.manifest.is_empty() || !r.trial.token_files.is_empty() || (!r.trial.files.is_empty() && r.training.model.deepseek is .Some(_)) {
         "corpus.TokenStream"
@@ -59,7 +62,7 @@ priv fn describe_ports(ports: Vec<hemax.Port>, mesh: Vec<hemax.Axis>, donate: bo
     let info: Vec<TensorInfo> = []
     for port in ports {
         let name = port.name
-        let owner = if name is "tokens" | "segments" | "weights" {
+        let owner = if hemax.batch_input(name) {
             "batch"
         } else if name == "step" || name.starts_with("mu/") || name.starts_with("nu/") {
             "optimizer"

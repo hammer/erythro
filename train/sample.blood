@@ -4,6 +4,10 @@ namespace hemax_train
 // that require a different device, graph transformation or training policy.
 priv fn check_sample(r: Recipe) needs { std.sys.Stdio } fails { hemax.PjrtError } {
     let c = r.training
+    if r.rl is .Some(_) {
+        std.sys.Stdio.eprintln("rl requires the train command")
+        fail hemax.PjrtError.InvalidTrial
+    }
     if c.cudnn_attention || c.linked_experts || !c.kernels.is_empty() || !c.axes.is_empty() || c.scan_layers || c.remat_layers || c.microbatches != 1 || c.trace_routes {
         std.sys.Stdio.eprintln("sample requires one unrolled CPU microbatch with built-in kernels and no trace archive")
         fail hemax.PjrtError.InvalidTrial

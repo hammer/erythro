@@ -7,7 +7,7 @@ priv fn state_ports(inputs: Vec<hemax.Port>) -> Vec<hemax.Port> fails { StorageE
     let ports: Vec<hemax.Port> = []
     let step = false
     for port in inputs {
-        if port.name is "tokens" | "weights" | "segments" { continue }
+        if hemax.batch_input(port.name) { continue }
         if port.name == "grad_norm" || port.name.starts_with("sum/") { continue }
         if port.dtype != "f32" { fail StorageError.Incompatible }
         if port.name == "step" {

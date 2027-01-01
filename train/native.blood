@@ -209,7 +209,7 @@ pub fn evaluate_native(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.Pjr
 pub fn native_state(p: hemax.Pjrt, train: hemax.PjrtProgram, c: hemax.Training, seed: u64) -> Map<str, u64> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let state: Map<str, u64> = Map.new()
     for port in train.inputs {
-        if port.name is "tokens" | "segments" | "weights" { continue }
+        if hemax.batch_input(port.name) { continue }
         let layers = if c.model.deepseek is .Some(_) { c.model.layers } else { 0 }
         let values = hemax.native_parameter(port, seed, c.scan_layers, layers)
         state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
@@ -241,7 +241,7 @@ pub fn advance_with_batch(p: hemax.Pjrt, mut state: Map<str, u64>, result: Map<s
 pub fn initialize_weights(w: hemax.SafeWeights, p: hemax.Pjrt, train: hemax.PjrtProgram) -> Map<str, u64> needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, hemax.PjrtLib } fails { std.sys.IoError, hemax.PjrtError, hemax.DataError } {
     let state: Map<str, u64> = Map.new()
     for port in train.inputs {
-        if port.name is "tokens" | "segments" | "weights" { continue }
+        if hemax.batch_input(port.name) { continue }
         let values = if hemax.is_parameter(port.name) { w.parameter(port)? } else { Vec.filled<f32>(hemax.volume(port.shape), 0.0) }
         state.insert(port.name.clone(), p.stage_f32(train, port, values)?)
     }

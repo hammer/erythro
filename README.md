@@ -1,8 +1,8 @@
 # Hemax
 
-Hemax is a language model trainer and differentiable array compiler written in [Blood](https://blood-lang.org/). It supports dense and mixture-of-experts (MoE) models from **pretraining through long-context extension (LCE) and supervised fine-tuning (SFT)**.
+Hemax is a language model trainer and differentiable array compiler written in [Blood](https://blood-lang.org/). Train dense and mixture-of-experts (MoE) models through pretraining, long-context extension (LCE) and supervised fine-tuning (SFT). On small dense models, you can continue with **reinforcement learning (RL)** and replay the same sampled answers across GPU hosts.
 
-Hemax grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). The goal is to catch mistakes before a large training run. A lower loss on assistant responses can hide a drop in recall. When workers see different numbers of supervised tokens, averaging their losses equally can skew the weight update.
+Hemax grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). The goal is to catch mistakes before a large training run. A lower loss on assistant responses can hide a drop in recall. An RL run can generate thousands of answers yet learn little if every answer to each prompt gets the same reward.
 
 With Hemax you can inspect the labels, gradients and optimizer state for one update, compare two recipes on the same data, and repeat the check across GPU hosts. The native trainer runs on CPUs and NVIDIA GPUs through [OpenXLA’s PJRT C API](docs/PJRT.md) without Python or JAX.
 
@@ -17,13 +17,14 @@ With Hemax you can inspect the labels, gradients and optimizer state for one upd
 | [Distributed runtime](pjrt/) | Use [data parallelism, fully sharded data parallelism (FSDP) and expert meshes](docs/TRAINING.md#data-fsdp-and-2d-expert-meshes) across GPUs and hosts. Split a large DeepSeek model into [pipeline stages](docs/PIPELINE.md). |
 | [Command line](cli/), [tools](tools/) and [Marin integrations](integrations/levanter/README.md) | Plan runs, audit datasets and exports, locate numerical differences, and cross-check computations against NumPy, JAX, Levanter or Grug. |
 
-## Train through all three stages
+## Train through all four stages
 
 Use a separate [training recipe](docs/TRAINING.md#extend-context-and-fine-tune) for each stage. Run each one with `hemax train` on CPU or `hemax train-cuda` on NVIDIA GPUs.
 
 1. **Pretrain** on a token stream and save a native checkpoint. Track held-out loss and, for MoE models, [expert assignments](docs/TRAINING.md#observe-expert-routing).
 2. **Extend context** by loading the pretrained weights with `warm_start`, increasing sequence length and adjusting the Llama rotary base if needed. Reduce the batch size to keep input tokens per update fixed. Check recall at both the original and extended lengths.
 3. **Fine-tune** on [tokenized conversations](docs/TRAINING.md#supervise-selected-tokens). Select targets with a binary `loss_mask` or supply `labels` with `-100` for ignored tokens. Prompts stay visible to attention. Hemax reports target counts and divides the loss by the total number of selected targets across devices.
+4. **Learn from rewards** with [group relative policy optimization (GRPO)](docs/TRAINING.md#learn-from-rewards). Sample several answers per prompt, score them and track how many actions carry a learning signal. Replay scored groups with their original log probabilities to test how policy lag affects the update.
 
 [`warm_start`](docs/TRAINING.md#transfer-a-checkpoint) transfers weights and starts a fresh optimizer and schedule. Use `resume` to recover the optimizer state and step after an interruption. On [multiple hosts](docs/TRAINING.md#multi-host-training), rank 0 can distribute checkpoints to peers without a shared filesystem.
 
@@ -31,7 +32,7 @@ SFT currently uses one conversation per row and one global microbatch, which can
 
 ## Quickstart
 
-**Build from `main` for LCE and SFT training.** The [v0.2.0 release](https://github.com/hammer/hemax/releases/tag/v0.2.0) includes SFT data auditing and predates the three-stage training workflow.
+**Build from `main` for the full training sequence.** The [v0.2.0 release](https://github.com/hammer/hemax/releases/tag/v0.2.0) includes SFT data auditing and predates the staged training workflow.
 
 On Linux x86-64, install [Blood 0.0.28, Clang 18 and the build tools](docs/PJRT.md#build-and-run-on-linux-x86-64). You can inspect [training recipes](examples/recipes/) offline before installing a device plugin or downloading model weights.
 
@@ -52,7 +53,7 @@ Install the CPU plugin and run a [paired routing experiment](benchmarks/balance/
 ./hemax compare .pjrt benchmarks/balance/code.json
 ```
 
-Next, [run pretraining, LCE and SFT](docs/TRAINING.md#extend-context-and-fine-tune). The example compares two ways to fine-tune the same extended model. Pass `--short-cues` to [the data generator](examples/stages/prepare.py) to vary the recall distance during extension. Only the generator and [recall probe](examples/stages/probe.py) need Python and NumPy.
+Next, [run pretraining, LCE, SFT and RL](docs/TRAINING.md#extend-context-and-fine-tune). The example compares two ways to fine-tune the same extended model and trains one branch further with exact-match rewards. Pass `--short-cues` to [the data generator](examples/stages/prepare.py) to vary the recall distance during extension. Only the generator and [recall probe](examples/stages/probe.py) need Python and NumPy.
 
 For GPU training, see the [CUDA setup](docs/PLUGINS.md#nvidia) and [multi-host launch guide](docs/TRAINING.md#multi-host-training).
 

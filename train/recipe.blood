@@ -19,6 +19,8 @@ pub struct Recipe {
     validate_every: u64 = 0
     check_finite: bool = false
     prefetch: bool = false
+    @std.Json(omit_empty)
+    rl: Option<Reinforcement> = .None
     profile_memory: bool = false
     routes: str = ""
 }
@@ -29,6 +31,7 @@ pub fn Recipe.end(r: Recipe) -> u64 {
 
 pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
     if hemax.trial_error(r.training, r.trial) is .Some(msg) { return .Some(msg.clone()) }
+    if r.rl is .Some(rl) && policy_settings_error(rl, r) is .Some(reason) { return .Some(reason.clone()) }
     if !r.warm_start.is_empty() {
         if !r.trial.initial_weights.is_empty() || r.trial.seeds.len() != 1 {
             return .Some("warm_start requires one seed and no initial_weights")
@@ -102,7 +105,7 @@ pub fn Recipe.inspect(r: Recipe, a: hemax.Artifact) -> Plan {
     let expert_parameters = 0u64
     let resident_state_bytes = 0u64
     for port in a.inputs {
-        if port.name is "tokens" | "segments" | "weights" { continue }
+        if hemax.batch_input(port.name) { continue }
         let size = 1u64
         for dim in port.shape { size *= dim }
         resident_state_bytes += size * 4
@@ -117,7 +120,7 @@ pub fn Recipe.inspect(r: Recipe, a: hemax.Artifact) -> Plan {
         partitions: t.local_partitions(),
         parameters, expert_parameters, resident_state_bytes,
         train_tokens: tokens * steps
-        scored_targets_per_batch: if !r.trial.sft_files.is_empty() {
+        scored_targets_per_batch: if !r.trial.sft_files.is_empty() || r.rl is .Some(_) {
             .None
         } else {
             .Some(if m.has_lookahead() { tokens } else { tokens - m.batch })

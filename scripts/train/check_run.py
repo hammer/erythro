@@ -143,6 +143,109 @@ def check_stages(work, train, directory):
     train(sft | dict(resume="part"), reject=True)
 
 
+def check_policy(work, train, directory):
+    """Compare actual sampled actions and the clipped head gradient with NumPy."""
+    model = dict(batch=4, vocab=4, length=5)
+    cfg = dict(compute="fp32", z_loss=0, model=model, optimizer=dict(warmup=0, clip=50))
+    tasks = dict(
+        train=[dict(prompt=[0, 2], answer=[1])],
+        validation=[dict(prompt=[i, 3], answer=[1]) for i in range(4)],
+    )
+    path = work / "tasks"
+    path.write_text(json.dumps(tasks))
+    rl = dict(tasks=path.name, group_size=4, max_tokens=2, eos=1)
+    recipe = dict(
+        training=cfg,
+        trial=dict(steps=2),
+        checkpoint="online",
+        rl=rl | dict(capture=True, max_attempts=10),
+    )
+    online = train(recipe)["runs"][0]["steps"]
+    assert online[0]["rl"]["sampled_actions"] >= online[0]["rl"]["actions"]
+    train(recipe | dict(stop_after=1, checkpoint="part"))
+    train(recipe | dict(resume="part", checkpoint="restored"))
+    assert (work / "online").read_bytes() == (work / "restored").read_bytes()
+    path.write_text(json.dumps(tasks, indent=2))
+    train(recipe | dict(resume="part"), reject=True)
+
+    groups = online[0]["rl"]["groups"]
+    samples = groups[0]["samples"]
+    prompt = groups[0]["prompt"]
+    rows = []
+    for s in samples:
+        assert s["reward"] == (s["tokens"] == [1])
+        rows.append(
+            dict(
+                input_ids=prompt + s["tokens"],
+                loss_mask=[0] * len(prompt) + [1] * len(s["tokens"]),
+            )
+        )
+    # Get hidden states from a separate cross-entropy graph at the same seed.
+    (work / "train").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (work / "val").write_text(
+        (json.dumps(dict(input_ids=[2, 1], loss_mask=[0, 1])) + "\n") * 4
+    )
+    probe = dict(
+        training=cfg,
+        trial=dict(sft_files=["train", "val"], steps=1),
+        checkpoint="probe",
+    )
+    tensors = invoke(work, HEMAX, "sample", directory, json.dumps(probe))
+    values = {
+        x["name"]: np.asarray(x["bits"], "<u4")
+        .view("<f4")
+        .reshape(x["shape"])
+        .astype(float)
+        for x in tensors
+    }
+    actions = [
+        (i, len(prompt) + j - 1, t)
+        for i, s in enumerate(samples)
+        for j, t in enumerate(s["tokens"])
+    ]
+    row, pos, token = np.array(actions).T
+    logits = values["logits"][row, pos]
+    prob = np.exp(logits - np.logaddexp.reduce(logits, axis=1, keepdims=True))
+    lp = np.log(prob[np.arange(len(row)), token])
+    np.testing.assert_allclose(
+        lp, np.concatenate([s["logprobs"] for s in samples]), atol=2e-6, rtol=0
+    )
+    reward = np.array([s["reward"] for s in samples])
+    adv = ((reward - reward.mean()) / reward.std())[row]
+    # Force one clip on each side and leave other actions differentiable.
+    ratio = np.ones_like(lp)
+    ratio[np.flatnonzero(adv > 0)[0]] = 1.5
+    ratio[np.flatnonzero((adv < 0) & (lp < np.log(0.6)))[0]] = 0.6
+    for i, s in enumerate(samples):
+        s["logprobs"] = (lp - np.log(ratio))[row == i].tolist()
+    path.write_text(
+        json.dumps(dict(validation=tasks["validation"], batches=[groups, groups]))
+    )
+    replay = recipe | dict(rl=rl | dict(max_lag=1), checkpoint="replay", stop_after=1)
+    step = train(replay)["runs"][0]["steps"][0]
+    gain = np.minimum(ratio * adv, ratio.clip(0.8, 1.28) * adv)
+    np.testing.assert_allclose(step["train_loss"], -gain.mean(), atol=2e-6, rtol=0)
+    np.testing.assert_allclose(step["clip_fraction"], 2 / len(row), atol=1e-7, rtol=0)
+    hidden = values["model.layers.1.hidden"][row, pos]
+    hidden /= np.sqrt(np.mean(hidden**2, axis=1, keepdims=True) + 1e-5)
+    prob[np.arange(len(row)), token] -= 1
+    gradient = ((adv * (ratio == 1))[:, None] * prob).T @ hidden / len(row)
+    expected = 0.1 * gradient
+    np.testing.assert_allclose(
+        slots(work / "replay")["mu/lm_head.weight"], expected, atol=2e-6, rtol=2e-5
+    )
+    # A group spans both devices. Its second use is one policy version late.
+    mesh = cfg | dict(axes=[dict(name="data", size=2)])
+    train(replay | dict(training=mesh, checkpoint="dp"))
+    reference = slots(work / "replay")
+    for name, value in slots(work / "dp").items():
+        np.testing.assert_allclose(
+            value, reference[name], atol=2e-6, rtol=2e-5, err_msg=name
+        )
+    tail = train(replay | dict(resume="replay", stop_after=0))
+    assert tail["runs"][0]["steps"][0]["rl"]["max_lag"] == 1
+
+
 def check_resume(work, train):
     source, held = work / "train", work / "held"
     source.write_bytes(bytes(range(80)))
@@ -434,6 +537,7 @@ if __name__ == "__main__":
             with ThreadPoolExecutor(max_workers=min(5, os.cpu_count() or 1)) as pool:
                 for name, fn in (
                     ("stages", lambda d: check_stages(d, make_train(d), directory)),
+                    ("policy", lambda d: check_policy(d, make_train(d), directory)),
                     ("sharded", lambda d: check_sharded(d, make_train(d))),
                     ("finite", lambda d: check_finite(d, directory)),
                     (

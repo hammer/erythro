@@ -26,7 +26,9 @@ def probe(root, plugin, work, split, length):
         str(root / f"{split}-train.npy"),
     ]
     recipe["prefetch"] = False
-    for name in ("pre", "lce", "sft", "mixed"):
+    for name in ("pre", "lce", "sft", "mixed", "rl"):
+        if name in ("mixed", "rl") and not (root / f"{name}.cp").exists():
+            continue
         recipe["warm_start"] = str(root / f"{name}.cp")
         recipe["checkpoint"] = str(work / f"{name}-{length}.cp")
         raw = subprocess.check_output(["./hemax", "sample", plugin, json.dumps(recipe)])

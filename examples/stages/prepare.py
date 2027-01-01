@@ -1,4 +1,4 @@
-"""Write three Hemax recipes and a paired SFT replay control for a delayed copy task."""
+"""Write four Hemax training stages and an SFT replay control for a delayed copy task."""
 
 import argparse
 import json
@@ -35,6 +35,15 @@ def supervised(rows, replay=None):
         )
 
 
+def questions(seed, count):
+    # A single zero requests one transformed copy followed by EOS.
+    rows = sequences(np.random.default_rng(seed), count, 64)
+    return [
+        dict(prompt=row[: -7 - i % 4] + [0], answer=[row[0] + 8, 2])
+        for i, row in enumerate(rows.tolist())
+    ]
+
+
 def prepare(root, devices, short_cues):
     root.mkdir(parents=True, exist_ok=False)
     replay = None
@@ -43,6 +52,7 @@ def prepare(root, devices, short_cues):
         ("lce", 22, 64, 8, 400, 0.002),
         ("sft", 33, 64, 8, 100, 0.0008),
         ("mixed", 33, 64, 8, 100, 0.0008),
+        ("rl", 55, 64, 32, 40, 0.0004),
     ]:
         rng = np.random.default_rng(seed)
         theta = 10000 if stage == "pre" else 40000
@@ -72,14 +82,22 @@ def prepare(root, devices, short_cues):
             training=training,
             trial=trial,
             checkpoint=str(root / f"{stage}.cp"),
-            prefetch=True,
+            prefetch=stage != "rl",
             validate_every=steps // 5,
         )
         if stage != "pre":
-            parent = "pre" if stage == "lce" else "lce"
+            parent = {"lce": "pre", "rl": "sft"}.get(stage, "lce")
             recipe["warm_start"] = str(root / f"{parent}.cp")
-        train = sequences(rng, batch * steps, length)
-        valid = sequences(rng, batch, length)
+        if stage == "rl":
+            tasks = root / "questions.json"
+            data = dict(train=questions(seed, 512), validation=questions(66, batch))
+            tasks.write_text(json.dumps(data) + "\n")
+            recipe["rl"] = dict(
+                tasks=str(tasks), group_size=8, max_tokens=2, eos=2, max_attempts=8
+            )
+        else:
+            train = sequences(rng, batch * steps, length)
+            valid = sequences(rng, batch, length)
         if stage == "lce":
             # Hold SFT replay fixed across the two LCE treatments.
             replay = train.copy()
@@ -94,7 +112,7 @@ def prepare(root, devices, short_cues):
             for path, rows in zip(files, [train, valid], strict=True):
                 np.save(path, rows.ravel())
             trial["token_files"] = list(map(str, files))
-        else:
+        elif stage in ("sft", "mixed"):
             files = [root / f"{stage}-{split}.jsonl" for split in ("train", "valid")]
             records = supervised(train, replay if stage == "mixed" else None)
             for path, rows in zip(files, [records, supervised(valid)], strict=True):

@@ -121,6 +121,12 @@ priv fn parse_generate_args(args: [str]) -> GenerateRequest needs { std.sys.Stdi
 }
 
 priv fn sample_next_token(logits: [f32], temperature: f64, top_k: u64, mut rng: std.rand.Rng) -> u32 fails { hemax.PjrtError } {
+    let (token, _) = draw_token(logits, temperature, top_k, mut rng)?
+    token
+}
+
+// The log probability must use the distribution that actually drew this token.
+priv fn draw_token(logits: [f32], temperature: f64, top_k: u64, mut rng: std.rand.Rng) -> (u32, f32) fails { hemax.PjrtError } {
     let vocab = logits.len()
     if vocab == 0u64 { fail hemax.PjrtError.InvalidFeed }
     if temperature <= 0.0 {
@@ -137,7 +143,7 @@ priv fn sample_next_token(logits: [f32], temperature: f64, top_k: u64, mut rng: 
             }
         }
         if !found { fail hemax.PjrtError.InvalidTrial }
-        return best_id.to_u32()
+        return (best_id.to_u32(), 0.0)
     }
 
     // Collect top-k candidates (or full vocab if top_k == 0 or top_k >= vocab).
@@ -198,15 +204,17 @@ priv fn sample_next_token(logits: [f32], temperature: f64, top_k: u64, mut rng: 
         probs.push(p)
         sum += p
     }
-    if !(sum > 0.0) || !std.f64.is_finite(sum) { return cand_ids[0u32.to_u64()] }
+    if !(sum > 0.0) || !std.f64.is_finite(sum) { fail hemax.PjrtError.InvalidTrial }
 
     let target = rng.unit() * sum
     let acc = 0.0f64
     for i in 0u64..probs.len() {
         acc += probs[i]
-        if target <= acc { return cand_ids[i] }
+        if target < acc && probs[i] > 0.0 {
+            return (cand_ids[i], std.f64.ln(probs[i] / sum).to_f32())
+        }
     }
-    cand_ids[cand_ids.len() - 1u64]
+    fail hemax.PjrtError.InvalidTrial
 }
 
 priv fn resolve_generation_training(req: GenerateRequest) -> hemax.Training needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemax.DataError } {

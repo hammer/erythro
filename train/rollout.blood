@@ -1,0 +1,108 @@
+namespace hemax_train
+
+@derive(Copy)
+priv enum Sampling { Greedy, Group(u64) }
+
+// Keep prompts and the verifier on the host. Only the selected position's
+// logits cross the device boundary on each decode step.
+priv fn collect_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
+    questions: Vec<Question>, version: u64, mode: Sampling) -> Vec<RolloutGroup> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let (size, temp, seed) = match mode {
+        .Greedy => (1u64, 0.0f64, 0u64)
+        .Group(seed) => (rl.group_size, 1.0f64, seed)
+    }
+    let rng = std.rand.seeded(seed)
+    let count = m.batch / size
+    let start = version * count
+    let tokens = Vec.filled<i32>(m.batch * m.length, 0)
+    let groups: Vec<RolloutGroup> = []
+    for g in 0..count {
+        let prompt = questions[(start + g) % questions.len()].prompt
+        let samples: Vec<Completion> = []
+        for i in 0..size {
+            let base = (g * size + i) * m.length
+            for j in 0..prompt.len() { tokens[base + j] = prompt[j] }
+            samples.push(Completion { tokens: [], logprobs: [], reward: 0.0 })
+        }
+        groups.push(RolloutGroup { version, prompt: prompt.clone(), samples })
+    }
+    let weights: Map<str, u64> = Map.new()
+    for port in prog.inputs {
+        if state.lookup(port.name) is .Some(id) { weights.insert(port.name.clone(), id) }
+    }
+    let active = Vec.filled<bool>(m.batch, true)
+    for i in 0..rl.max_tokens {
+        let positions = Vec.filled<f32>(tokens.len(), 0.0)
+        let any = false
+        for row in 0..m.batch {
+            if !active[row] { continue }
+            any = true
+            positions[row * m.length + groups[row / size].prompt.len() + i - 1] = 1.0
+        }
+        if !any { break }
+        let feed = weights.clone()
+        feed.insert("tokens", p.put_i32([m.batch, m.length], tokens)?)
+        feed.insert("positions", p.put_f32([m.batch, m.length], positions)?)
+        let result = p.execute(prog, feed)?
+        let scores = p.read_f32(hemax.get_buffer(result, "logits")?, [m.batch, m.vocab])?
+        p.keep(state)?
+        for row in 0..m.batch {
+            if !active[row] { continue }
+            let g = row / size
+            let j = row % size
+            let logits = scores[(row * m.vocab)..((row + 1) * m.vocab)]
+            for v in logits { if !std.f32.is_finite(v) { fail hemax.PjrtError.InvalidTrial } }
+            let (id, logp) = draw_token(logits, temp, 0, mut rng)?
+            let token = id.to_i32()
+            groups[g].samples[j].tokens.push(token)
+            groups[g].samples[j].logprobs.push(logp)
+            active[row] = rl.eos != .Some(token)
+            if i + 1 < rl.max_tokens { tokens[row * m.length + groups[g].prompt.len() + i] = token }
+        }
+    }
+    for g in 0..count {
+        let answer = questions[(start + g) % questions.len()].answer
+        for j in 0..size {
+            if groups[g].samples[j].tokens == answer { groups[g].samples[j].reward = 1.0 }
+        }
+    }
+    groups
+}
+
+priv fn greedy_accuracy(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
+    questions: Vec<Question>) -> f32 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let groups = collect_groups(p, prog, state, m, rl, questions, 0, .Greedy)?
+    let correct = 0.0f32
+    for g in groups { correct += g.samples[0].reward }
+    correct / m.batch.to_f32()
+}
+
+// A single producer owns each draw. Every host receives exactly the same
+// group, even when a group straddles two data-parallel shards.
+priv fn online_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
+    questions: Vec<Question>, version: u64, seed: u64) -> Vec<RolloutGroup> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.json.Bad } {
+    // Redraws reuse the policy version. Never let a late acknowledgement
+    // release the next draw, or retain a barrier key per step indefinitely.
+    let key = "hemax/rl/$version/$seed"
+    if !p.is_primary() {
+        let (raw, _) = p.kv_get_blob(key, 300000)?
+        if raw.is_empty() { fail hemax.PjrtError.InvalidTrial }
+        p.kv_put("$key/ack/${p.node_id()}", std.bytes.of_str("1"))?
+        return std.json.decode_bytes<Vec<RolloutGroup>>(raw)?
+    }
+    let groups = collect_groups(p, prog, state, m, rl, questions, version, .Group(seed)) catch {
+        err => {
+            if p.num_nodes() > 1 { let _ = p.kv_put_blob(key, [])? }
+            fail err
+        }
+    }
+    if p.num_nodes() > 1 {
+        let chunks = p.kv_put_blob(key, std.bytes.of_str(std.json.encode(groups)))?
+        for rank in 1..p.num_nodes() {
+            let _ = p.kv_get("$key/ack/$rank", 300000)?
+            p.kv_del("$key/ack/$rank")
+        }
+        p.kv_del_blob(key, chunks)
+    }
+    groups
+}

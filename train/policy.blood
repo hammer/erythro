@@ -1,0 +1,299 @@
+namespace hemax_train
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reinforcement {
+    tasks: str
+    group_size: u64
+    max_tokens: u64
+    eos: Option<i32> = .None
+    clip_low: f32 = 0.2
+    clip_high: f32 = 0.28
+    max_lag: u64 = 0
+    max_attempts: u64 = 1
+    capture: bool = false
+}
+
+priv fn policy_settings_error(rl: Reinforcement, r: Recipe) -> Option<str> {
+    let c = r.training
+    let m = c.model
+    let t = r.trial
+    if rl.tasks.is_empty() || rl.tasks == r.checkpoint || rl.tasks == r.resume {
+        return .Some("rl requires a separate tasks file")
+    }
+    if t.seeds.len() != 1 || !t.sft_files.is_empty() || !t.token_files.is_empty() || !t.files.is_empty() || !t.manifest.is_empty() {
+        return .Some("rl requires one seed and tasks as its only data source")
+    }
+    if rl.max_attempts == 0 { return .Some("rl max_attempts must be positive") }
+    if rl.group_size < 2 || m.batch % rl.group_size != 0 || rl.max_tokens == 0 || rl.max_tokens >= m.input_length() {
+        return .Some("rl group_size must divide the batch and be at least two, max_tokens must leave room for a prompt")
+    }
+    if rl.eos is .Some(id) && (id < 0 || id.to_u64() >= m.vocab) { return .Some("rl eos outside vocabulary") }
+    if !(rl.clip_low > 0.0 && rl.clip_low < 1.0 && rl.clip_high > 0.0 && std.f32.is_finite(rl.clip_high)) {
+        return .Some("rl expects 0 < clip_low < 1 and positive finite clip_high")
+    }
+    if c.microbatches != 1 || c.scan_layers || m.deepseek is .Some(_) || m.variants.moe_experts > 0 ||
+        c.fsdp || c.local_partitions() != c.batch_axis_size() || c.cudnn_attention || !c.kernels.is_empty() {
+        return .Some("rl requires an unrolled dense decoder with built-in kernels and one data-parallel microbatch")
+    }
+    if r.prefetch || r.check_finite || c.z_loss != 0.0 || c.balance != 0.0 {
+        return .Some("rl requires z_loss=0, balance=0, prefetch=false and check_finite=false")
+    }
+    .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Question {
+    prompt: Vec<i32>
+    answer: Vec<i32>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Completion {
+    tokens: Vec<i32>
+    logprobs: Vec<f32>
+    reward: f32
+}
+
+/// A sampler holds its weights fixed for the entire group.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RolloutGroup {
+    version: u64
+    prompt: Vec<i32>
+    samples: Vec<Completion>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PolicyData {
+    train: Vec<Question> = []
+    batches: Vec<Vec<RolloutGroup>> = []
+    validation: Vec<Question>
+}
+
+@derive(std.Json)
+pub struct PolicyStats {
+    reward: f32 = 0.0
+    attempts: u64 = 0
+    sampled_actions: u64 = 0
+    collection_ns: u64 = 0
+    actions: u64 = 0
+    informative_actions: u64 = 0
+    mixed_groups: u64 = 0
+    max_lag: u64 = 0
+    @std.Json(omit_empty)
+    greedy_accuracy: Option<f32> = .None
+    @std.Json(omit_empty)
+    groups: Option<Vec<RolloutGroup>> = .None
+}
+
+priv fn valid_ids(ids: [i32], vocab: u64) -> bool {
+    if ids.is_empty() { return false }
+    for id in ids {
+        if id < 0 || id.to_u64() >= vocab { return false }
+    }
+    true
+}
+
+priv fn valid_answer(ids: [i32], m: hemax.Llama, rl: Reinforcement) -> bool {
+    if !valid_ids(ids, m.vocab) || ids.len() > rl.max_tokens { return false }
+    for i in 0..(ids.len() - 1) {
+        if rl.eos == .Some(ids[i]) { return false }
+    }
+    ids.len() == rl.max_tokens || rl.eos == .Some(ids[ids.len() - 1])
+}
+
+priv fn policy_data(data: PolicyData, m: hemax.Llama, rl: Reinforcement, steps: u64) -> corpus.TokenBatch fails { corpus.CorpusError } {
+    if data.validation.len() != m.batch || data.batches.is_empty() == data.train.is_empty() ||
+        (!data.batches.is_empty() && data.batches.len() != steps) {
+        fail .InvalidData { msg: "rl requires one validation batch and either train prompts or one batch of groups per update" }
+    }
+    if !data.batches.is_empty() && rl.max_attempts != 1 {
+        fail .InvalidData { msg: "rl max_attempts applies only to online sampling" }
+    }
+    let held: Map<str, bool> = Map.new()
+    let tokens = Vec.filled<i32>(m.batch * m.input_length(), 0)
+    let mask = Vec.filled<f32>(m.batch * m.length, 0.0)
+    for i in 0..m.batch {
+        let q = data.validation[i]
+        check_question(q, m, rl)?
+        held.insert(std.json.encode(q.prompt), true)
+        write_row(m, i, q.prompt, q.answer, mut tokens, mut mask)
+    }
+    for q in data.train {
+        check_question(q, m, rl)?
+        if held.lookup(std.json.encode(q.prompt)) is .Some(_) {
+            fail .InvalidData { msg: "rl train and validation prompts overlap" }
+        }
+    }
+    for batch in data.batches {
+        for group in batch {
+            if held.lookup(std.json.encode(group.prompt)) is .Some(_) {
+                fail .InvalidData { msg: "rl rollout and validation prompts overlap" }
+            }
+        }
+    }
+    corpus.TokenBatch { tokens, weights: .Some(move mask) }
+}
+
+priv fn check_question(q: Question, m: hemax.Llama, rl: Reinforcement) fails { corpus.CorpusError } {
+    if !valid_ids(q.prompt, m.vocab) || q.prompt.len() + rl.max_tokens > m.input_length() || !valid_answer(q.answer, m, rl) {
+        fail .InvalidData { msg: "invalid rl prompt or answer, check vocabulary, context and stop condition" }
+    }
+}
+
+// A token at position j is predicted by the logit at j - 1.
+priv fn write_row(m: hemax.Llama, row: u64, prompt: [i32], answer: [i32], mut tokens: Vec<i32>, mut mask: Vec<f32>) {
+    let base = row * m.input_length()
+    for i in 0..prompt.len() { tokens[base + i] = prompt[i] }
+    for i in 0..answer.len() {
+        tokens[base + prompt.len() + i] = answer[i]
+        mask[row * m.length + prompt.len() + i - 1] = 1.0
+    }
+}
+
+priv struct PolicyBatch {
+    batch: corpus.TokenBatch
+    behavior: Vec<f32>
+    advantage: Vec<f32>
+    stats: PolicyStats
+}
+
+priv fn policy_batch(groups: Vec<RolloutGroup>, m: hemax.Llama, rl: Reinforcement, version: u64) -> PolicyBatch fails { corpus.CorpusError } {
+    if groups.len() != m.batch / rl.group_size {
+        fail .InvalidData { msg: "rl batch does not contain the expected number of groups" }
+    }
+    let tokens = Vec.filled<i32>(m.batch * m.input_length(), 0)
+    let mask = Vec.filled<f32>(m.batch * m.length, 0.0)
+    let behavior = Vec.filled<f32>(mask.len(), 0.0)
+    let advantage = Vec.filled<f32>(mask.len(), 0.0)
+    let stats = PolicyStats {}
+    let row = 0u64
+    let reward = 0.0f64
+    for g in groups {
+        if g.version > version || version - g.version > rl.max_lag {
+            fail .InvalidData { msg: "rl behavior version ${g.version} outside lag limit at learner version $version" }
+        }
+        if version - g.version > stats.max_lag { stats.max_lag = version - g.version }
+        if g.samples.len() != rl.group_size || !valid_ids(g.prompt, m.vocab) || g.prompt.len() + rl.max_tokens > m.input_length() {
+            fail .InvalidData { msg: "rl requires a complete group with a valid prompt" }
+        }
+        let mean = 0.0f64
+        for sample in g.samples {
+            if !std.f32.is_finite(sample.reward) { fail .InvalidData { msg: "nonfinite rl reward" } }
+            mean += sample.reward.to_f64()
+        }
+        reward += mean
+        mean /= rl.group_size.to_f64()
+        let variance = 0.0f64
+        for sample in g.samples {
+            let d = sample.reward.to_f64() - mean
+            variance += d * d
+        }
+        let sd = std.f64.sqrt(variance / rl.group_size.to_f64())
+        if sd > 0.0 { stats.mixed_groups += 1 }
+        for sample in g.samples {
+            if !valid_answer(sample.tokens, m, rl) || sample.tokens.len() != sample.logprobs.len() {
+                fail .InvalidData { msg: "rl requires one behavior log probability per generated token through EOS or max_tokens" }
+            }
+            let a = if sd == 0.0 { 0.0f32 } else { ((sample.reward.to_f64() - mean) / sd).to_f32() }
+            write_row(m, row, g.prompt, sample.tokens, mut tokens, mut mask)
+            stats.actions += sample.tokens.len()
+            if a != 0.0 { stats.informative_actions += sample.tokens.len() }
+            for i in 0..sample.tokens.len() {
+                let at = row * m.length + g.prompt.len() + i - 1
+                let lp = sample.logprobs[i]
+                if !std.f32.is_finite(lp) || lp > 0.0 { fail .InvalidData { msg: "invalid rl behavior log probability" } }
+                behavior[at] = lp
+                advantage[at] = a
+            }
+            row += 1
+        }
+    }
+    stats.reward = (reward / m.batch.to_f64()).to_f32()
+    if rl.capture { stats.groups = .Some(groups.clone()) }
+    PolicyBatch { batch: corpus.TokenBatch { tokens, weights: .Some(move mask) }, behavior, advantage, stats }
+}
+
+// Retry the same prompts only if the *whole* draw is uninformative.
+// The attempt number belongs to the sampling stream, never to Adam's clock.
+priv fn next_policy_batch(p: hemax.Pjrt, actor: hemax.PjrtProgram, state: Map<str, u64>, r: Recipe, rl: Reinforcement,
+    data: PolicyData, version: u64) -> PolicyBatch needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.json.Bad, corpus.CorpusError } {
+    let m = r.training.model
+    let sampled = 0u64
+    for attempt in 0..rl.max_attempts {
+        let b = if data.batches.is_empty() {
+            let stream = "${r.trial.seeds[0]}/${r.trial.data_seed}/$version"
+            if attempt > 0 { stream = "$stream/$attempt" }
+            let groups = online_groups(p, actor, state, m, rl, data.train, version, std.hash.fnv1a(stream))?
+            policy_batch(groups, m, rl, version)?
+        } else {
+            policy_batch(data.batches[version], m, rl, version)?
+        }
+        sampled += b.stats.actions
+        if b.stats.informative_actions > 0 {
+            b.stats.attempts = attempt + 1
+            b.stats.sampled_actions = sampled
+            return move b
+        }
+    }
+    fail corpus.CorpusError.InvalidData { msg: "rl step ${version + 1} has no within-group reward variation after ${rl.max_attempts} draw(s), $sampled actions" }
+}
+
+priv fn train_policy(e: Engine, actor: hemax.PjrtProgram, p: hemax.Pjrt, r: Recipe, rl: Reinforcement, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
+    let m = e.training.model
+    let raw = std.sys.Fs.read_text(rl.tasks)?
+    let data = std.json.decode<PolicyData>(raw)?
+    let held = policy_data(data, m, rl, r.trial.steps)?
+    let seed = r.trial.seeds[0]
+    let fp = "rl-v1/${std.json.encode(rl)}/${std.hash.fnv1a(raw)}"
+    // A different replay file on one host silently mixes unrelated groups.
+    if p.num_nodes() > 1 {
+        let digest = "${std.hash.fnv1a(fp)}"
+        p.kv_put("hemax/rl/data/${p.node_id()}", std.bytes.of_str(digest))?
+        for peer in 0..p.num_nodes() {
+            if peer != p.node_id() && !std.bytes.eq(p.kv_get("hemax/rl/data/$peer", 300000)?, digest) {
+                fail corpus.CorpusError.InvalidData { msg: "rl settings or tasks differ between hosts" }
+            }
+        }
+    }
+    let (key, start, state) = start_state(e, p, r, fp, seed)?
+    let (initial_loss, _) = e.evaluate(p, state, held)?
+    let accuracy = greedy_accuracy(p, actor, state, m, rl, data.validation)?
+    let steps: Vec<Step> = []
+    let loss = initial_loss
+    let layout = e.update.port_layout("weights")?
+    let shape = [m.batch, m.length]
+    let shard = LocalShardPlan { expected_rows: m.batch }
+    for version in start..r.end() {
+        let i = version + 1
+        let begin = std.sys.Clock.now()
+        let b = next_policy_batch(p, actor, state, r, rl, data, version)?
+        b.stats.collection_ns = std.sys.Clock.now() - begin
+        let upload_start = std.sys.Clock.now()
+        let staged: Map<str, u64> = Map.new()
+        add_training_batch(p, mut staged, e.training, b.batch)?
+        staged.insert("behavior", p.put_f32_layout(shape, b.behavior, layout)?)
+        staged.insert("advantage", p.put_f32_layout(shape, b.advantage, layout)?)
+        let item = advance_staged(e, p, mut state, b.batch, i, "", mut staged, .None, shard)?
+        item.update_ns = std.sys.Clock.now() - upload_start
+        if first == 0 { first = std.sys.Clock.now() }
+        if i == r.end() || (r.validate_every > 0 && i % r.validate_every == 0) {
+            let (nll, _) = e.evaluate(p, state, held)?
+            loss = nll
+            item.validation = .Some(loss)
+            b.stats.greedy_accuracy = .Some(greedy_accuracy(p, actor, state, m, rl, data.validation)?)
+        }
+        item.rl = .Some(b.stats.clone())
+        if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
+            save_state(r.checkpoint, key, i, p, e.update, state)?
+        }
+        steps.push(item)
+    }
+    if !r.export_hf.is_empty() { export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, e.update.inputs, r.training, state)? }
+    p.keep(Map.new())?
+    Run { seed, start, initial_loss, initial_greedy_accuracy: .Some(accuracy), loss, steps, expert_counts: Map.new() }
+}
