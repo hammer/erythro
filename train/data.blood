@@ -19,6 +19,7 @@ pub enum BatchSource {
     Synthetic(SyntheticSource)
     Bytes(BytesSource)
     Tokens(corpus.TokenStream)
+    Supervised(SftFile, SftFile)
 }
 
 priv fn read_byte_prefix(path: str, count: u64) -> Vec<i32> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -37,6 +38,12 @@ pub fn open_source(m: hemax.Llama, t: hemax.NativeTrial) -> BatchSource needs { 
         batch: m.batch, length: m.length, vocab: m.vocab, steps: t.steps,
         lookahead: m.has_lookahead(), shuffle: t.shuffle, data_seed: t.data_seed,
         pack_segments: t.pack_segments, row_order: t.row_order.clone(),
+    }
+    if !t.sft_files.is_empty() {
+        let seen: Set<u64> = Set.new()
+        let held = index_sft(t.sft_files[1], m, m.batch, .Validation, mut seen)?
+        let train = index_sft(t.sft_files[0], m, m.batch * t.steps, .Train, mut seen)?
+        return .Supervised(move train, move held)
     }
     if !t.manifest.is_empty() {
         return .Tokens(corpus.TokenStream.open_manifest(t.manifest, cfg)?)
@@ -66,6 +73,7 @@ pub fn BatchSource.held(s: BatchSource) -> corpus.TokenBatch needs { std.sys.Fs 
         .Synthetic(src) => corpus.TokenBatch { tokens: hemax.native_tokens(src.model, 0, src.data_seed) }
         .Bytes(src) => corpus.TokenBatch { tokens: src.held.clone() }
         .Tokens(ts) => ts.held_batch()?
+        .Supervised(_, val) => val.batch(0, corpus.local_batch_rows(val.model.batch, 1, 1, [0]))?
     }
 }
 
@@ -78,6 +86,7 @@ pub fn BatchSource.train_step(s: BatchSource, step: u64) -> corpus.TokenBatch ne
             corpus.TokenBatch { tokens: src.train.slice(start, start + src.batch_size) }
         }
         .Tokens(ts) => ts.train_batch(step)?
+        .Supervised(train, _) => train.batch((step - 1) * train.model.batch, corpus.local_batch_rows(train.model.batch, 1, 1, [0]))?
     }
 }
 
@@ -101,6 +110,7 @@ pub fn BatchSource.train_step_local(s: BatchSource, step: u64, microbatches: u64
             corpus.TokenBatch { tokens }
         }
         .Tokens(ts) => ts.train_batch_slots(step, microbatches, global_partitions, slots)?
+        .Supervised(train, _) => train.batch((step - 1) * train.model.batch, corpus.local_batch_rows(train.model.batch, microbatches, global_partitions, slots))?
     }
 }
 
@@ -123,5 +133,6 @@ pub fn BatchSource.fingerprint(s: BatchSource) -> str needs { std.sys.Fs } fails
             "bytes/$h"
         }
         .Tokens(ts) => ts.fingerprint()?
+        .Supervised(train, val) => "sft-v1/${train.fingerprint}/${val.fingerprint}"
     }
 }

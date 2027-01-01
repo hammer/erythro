@@ -110,7 +110,7 @@ priv fn dispatch_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.
             return
         }
         let (linked, _) = linked_update(r)?
-        let plan = inspect(r.training, r.trial.steps, linked.graph)
+        let plan = r.inspect(linked.graph)
         let output = if explain { explain_plan(r, plan, linked.graph) } else { std.json.encode(plan) }
         std.sys.Stdio.write_out(output)?
         return

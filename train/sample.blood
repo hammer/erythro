@@ -61,7 +61,11 @@ priv fn sample(p: hemax.Pjrt, r: Recipe) -> str needs { std.Unsafe, std.mem.Aren
     let seed = trial.seeds[0]
     let key = identity(r, std.hash.fnv1a(a.mlir), data_fp, seed)
     let program = p.prepare(a)?
-    let state = native_state(p, program, r.training, seed)?
+    let state = if !r.warm_start.is_empty() {
+        warm_start(r.warm_start, r.training.model, p, program, mut key, false)?
+    } else {
+        native_state(p, program, r.training, seed)?
+    }
     let feed = state.clone()
     add_training_batch(p, mut feed, r.training, batch)?
     let samples: Vec<SampleTensor> = []

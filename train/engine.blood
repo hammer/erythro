@@ -12,14 +12,18 @@ pub struct Engine {
     priv score_sites: Vec<str>
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct Step {
     step: u64
+    @std.Json(omit_empty)
+    supervised_targets: Option<u64> = .None
     train_loss: f32
     learning_rate: f32
     gradient_norm: Option<f32> = .None
     clip_scale: Option<f32> = .None
     validation: Option<f32> = .None
+    @std.Json(omit_empty)
+    replay_loss: Option<f32> = .None
     update_ns: u64
 }
 
@@ -28,6 +32,10 @@ pub struct Run {
     seed: u64
     start: u64
     initial_loss: f32
+    @std.Json(omit_empty)
+    supervised_validation_targets: Option<u64> = .None
+    @std.Json(omit_empty)
+    initial_replay_loss: Option<f32> = .None
     loss: f32
     steps: Vec<Step>
     expert_counts: Map<str, Vec<i32>>
@@ -68,7 +76,7 @@ pub fn prepare(p: hemax.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Un
     let link_start = std.sys.Clock.now()
     let linked = hemax.link_files(move graph, r.training.kernels)?
     let link_ns = std.sys.Clock.now() - link_start
-    let plan = inspect(r.training, r.trial.steps, linked.graph)
+    let plan = r.inspect(linked.graph)
     let start = std.sys.Clock.now()
     let update = p.prepare_linked_with(linked, r.training.autotune)?
     let update_ns = std.sys.Clock.now() - start
@@ -309,6 +317,12 @@ pub fn Engine.evaluate(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, held: cor
     evaluate_native(p, e.update, e.scorer, e.score_sites, e.training, state, held)?
 }
 
+priv fn Engine.replay_loss(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, replay: Option<corpus.TokenBatch>) -> Option<f32> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let .Some(batch) = replay else { return .None }
+    let (loss, _) = e.evaluate(p, state, batch)?
+    .Some(loss)
+}
+
 priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, held: corpus.TokenBatch, data_fp: str, seed: u64, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.json.Bad, StorageError, std.sys.IoError } {
     let key = if r.checkpoint.is_empty() && r.resume.is_empty() { "" } else { identity(r, e.plan.graph, data_fp, seed) }
     let weights: Option<hemax.SafeWeights> = if r.trial.initial_weights.is_empty() {
@@ -317,8 +331,13 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
         .Some(hemax.open_weights(r.trial.initial_weights, e.update.inputs)?)
     }
     if weights is .Some(w) && !key.is_empty() { key = "$key/hf/${w.fingerprint(e.update.inputs)?}" }
+    let parent = if r.warm_start.is_empty() { Map.new<str, u64>() } else {
+        warm_start(r.warm_start, r.training.model, p, e.update, mut key, !r.resume.is_empty())?
+    }
     let (start, state) = if r.resume.is_empty() {
-        let fresh = if weights is .Some(w) {
+        let fresh = if !r.warm_start.is_empty() {
+            move parent
+        } else if weights is .Some(w) {
             initialize_weights(w, p, e.update)?
         } else {
             native_state(p, e.update, r.training, seed)?
@@ -337,7 +356,12 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
         std.sys.Stdio.eprintln("checkpoint step must precede the requested end")
         fail StorageError.Incompatible
     }
+    let replay = open_replay(r.trial.replay_file, r.training.model)?
+    let initial_replay_loss = e.replay_loss(p, state, replay)?
     let (initial_loss, _) = e.evaluate(p, state, held)?
+    let supervised_validation_targets: Option<u64> = if source is .Supervised(_, val) {
+        .Some(val.targets(0))
+    } else { .None }
     let steps: Vec<Step> = []
     let staged: Map<str, u64> = Map.new()
     let pending_batch: Option<corpus.TokenBatch> = .None
@@ -380,10 +404,14 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
             .None
         }
         let item = e.advance_staged(p, mut state, current, i, r.routes, mut staged, following, shard_plan)?
+        if source is .Supervised(train, _) {
+            item.supervised_targets = .Some(train.targets(i - 1))
+        }
         if first == 0 { first = std.sys.Clock.now() }
         if validate {
             let (loss, _) = e.evaluate(p, state, held)?
             item.validation = .Some(loss)
+            item.replay_loss = e.replay_loss(p, state, replay)?
         }
         if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
             save_state(r.checkpoint, key, i, p, e.update, state)?
@@ -392,9 +420,10 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
     }
     let (loss, expert_counts) = e.evaluate(p, state, held)?
     steps[steps.len() - 1].validation = .Some(loss)
+    steps[steps.len() - 1].replay_loss = e.replay_loss(p, state, replay)?
     if !r.export_hf.is_empty() { export_weights_with_tokenizer(r.export_hf, r.export_tokenizer, p, e.update.inputs, r.training, state)? }
     p.keep(Map.new())?
-    Run { seed, start, initial_loss, loss, steps, expert_counts }
+    Run { seed, start, initial_loss, supervised_validation_targets, initial_replay_loss, loss, steps, expert_counts }
 }
 
 /// Train one recipe across paired seeds, reusing both executables and streaming batches.

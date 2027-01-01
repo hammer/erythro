@@ -119,6 +119,11 @@ priv fn Llama.validation_error(m: Llama) -> Option<str> {
             return .Some("model.variants.local_kv_heads must divide model.kv_heads (${m.kv_heads})")
         }
     }
+    if v.rope_theta is .Some(theta) {
+        if !std.f32.is_finite(theta) || theta <= 1.0 || m.deepseek is .Some(_) || (!v.rope_global_layers && !local_layer(v, 0, m.layers)) {
+            return .Some("rope_theta requires a base greater than one and a Llama layer with rotary embeddings")
+        }
+    }
     if !v.rope_full_head && (v.rope_global_layers || local_layer(v, 0, m.layers)) && (m.width / m.heads) % 4 != 0 {
         return .Some("half RoPE requires model.width / model.heads divisible by 4")
     }

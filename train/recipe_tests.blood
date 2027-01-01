@@ -4,7 +4,7 @@ test "dry run counts the training graph and excludes the dense prefix from trace
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"layers":3,"variants":{"moe_experts":4,"moe_top_k":2,"moe_dense_layers":1}},"trace_routes":true},"routes":"trace"}"#)?
     assert r.validation_error() is .None
     let a = provide { hemax.Trace.Local } { r.training.compile() }
-    let plan = inspect(r.training, r.trial.steps, a)
+    let plan = r.inspect(a)
     assert plan.expert_parameters == 2 * 4 * 3 * 24 * 16
     assert plan.route_bytes_per_update == 2 * 2 * 8 * 2 * 8
     assert plan.resident_state_bytes == 4 * (3 * plan.parameters + 1)
@@ -26,8 +26,8 @@ test "streaming token trials validate dense Llama lookahead, shuffle, and segmen
     let r = std.json.decode<Recipe>(r#"{"training":{"model":{"shifted_labels":true,"vocab":512}},"trial":{"token_files":["train.bin","val.bin"],"shuffle":true,"pack_segments":true}}"#)?
     assert r.validation_error() is .None
     let a = provide { hemax.Trace.Local } { r.training.compile() }
-    let plan = inspect(r.training, r.trial.steps, a)
-    assert plan.scored_targets_per_batch == 2 * 8
+    let plan = r.inspect(a)
+    assert plan.scored_targets_per_batch == .Some(2 * 8)
 
     // Mutually exclusive source options and incompatible flags are rejected.
     let bad_both = r.clone()

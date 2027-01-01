@@ -13,6 +13,8 @@ import zlib
 
 import numpy as np
 
+from bench_linker import slots
+
 ROOT = Path(__file__).resolve().parents[2]
 RECIPES = ROOT / "examples/recipes"
 HEMAX = ROOT / "hemax"
@@ -53,6 +55,92 @@ def check_routes(directory, steps, k):
 
 def losses(run):
     return [run["initial_loss"], *(s["train_loss"] for s in run["steps"]), run["loss"]]
+
+
+def check_stages(work, train, directory):
+    """Check three actual weight updates, including unequal assistant counts."""
+    base = dict(compute="fp32", z_loss=0, model=dict(batch=4, length=4))
+    train(dict(training=base, trial=dict(steps=3), checkpoint="pre"))
+    model = dict(batch=2, length=8, variants=dict(rope_theta=40000))
+    cfg = base | dict(model=model, optimizer=dict(warmup=1))
+    stage = dict(training=cfg, warm_start="pre", trial=dict(steps=3), checkpoint="lce")
+    train(stage | dict(stop_after=1))
+    parent, first = slots(work / "pre"), slots(work / "lce")
+    # The first update has a zero learning rate. Transferred parameters
+    # must be bit-identical even though the new optimizer clock advanced.
+    for name, value in parent.items():
+        if name.startswith(("model.", "lm_head.")):
+            np.testing.assert_array_equal(first[name], value)
+    assert first["step"] == 1
+    train(stage | dict(resume="lce"))
+    train(stage | dict(checkpoint="uninterrupted"))
+    assert (work / "lce").read_bytes() == (work / "uninterrupted").read_bytes()
+
+    def write(name, rows):
+        (work / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    one = dict(input_ids=[5, 6, 7, 8], loss_mask=[0, 0, 1, 0])
+    three = dict(input_ids=[1, 3, 5, 8, 2, 6], labels=[-100, -100, 5, 8, 2, -100])
+    write("train", [one, three, three, one])
+    write(
+        "val",
+        [
+            one | dict(input_ids=[1, 6, 7, 8]),
+            three | dict(input_ids=[4, 3, 5, 8, 2, 6]),
+        ],
+    )
+    np.save(work / "base.npy", np.arange(16, dtype="<u4"))
+    trial = dict(sft_files=["train", "val"], steps=2, replay_file="base.npy")
+    sft = dict(training=cfg, warm_start="lce", trial=trial, checkpoint="sft")
+    full = train(sft)["runs"][0]
+    assert full["supervised_validation_targets"] == 4
+    assert full["steps"][0]["supervised_targets"] == 4
+    assert np.isfinite(full["steps"][-1]["replay_loss"])
+
+    tensors = invoke(
+        work, HEMAX, "sample", directory, json.dumps(sft | dict(checkpoint="probe"))
+    )
+    values = {
+        x["name"]: np.asarray(x["bits"], "<u4").view("<f4").reshape(x["shape"])
+        for x in tensors
+    }
+    logits = values["logits"].astype(np.float64)
+    scored = logits[[0, 1, 1, 1], [1, 1, 2, 3]]
+    expected = np.logaddexp.reduce(scored, axis=1) - scored[np.arange(4), [7, 5, 8, 2]]
+    np.testing.assert_allclose(
+        full["steps"][0]["train_loss"], expected.mean(), atol=2e-6, rtol=0
+    )
+
+    train(sft | dict(stop_after=1, checkpoint="part"))
+    part = slots(work / "part")
+    scale = full["steps"][0]["clip_scale"]
+    for name, value in part.items():
+        if name.startswith("mu/"):
+            grad = values["grad/" + name[3:]]
+            np.testing.assert_allclose(value, 0.1 * scale * grad, atol=2e-6, rtol=2e-5)
+    train(sft | dict(resume="part", checkpoint="restored"))
+    assert (work / "sft").read_bytes() == (work / "restored").read_bytes()
+    mesh = cfg | dict(axes=[dict(name="data", size=2)])
+    train(sft | dict(training=mesh, checkpoint="dp", prefetch=True))
+    distributed = slots(work / "dp")
+    reference = slots(work / "sft")
+    for name, value in reference.items():
+        np.testing.assert_allclose(
+            distributed[name], value, atol=2e-6, rtol=2e-5, err_msg=name
+        )
+
+    # A different masked suffix must not affect earlier predictions or gradients.
+    write("train", [one | dict(input_ids=[5, 6, 7, 9]), three, three, one])
+    train(sft | dict(checkpoint="suffix"))
+    for name, value in slots(work / "suffix").items():
+        np.testing.assert_array_equal(value, reference[name])
+    write("train", [one, three, three, one])
+    train(sft | dict(warm_start="pre", resume="part"), reject=True)
+    # Halving both head counts keeps the QKV weight shapes unchanged.
+    different = cfg | dict(model=model | dict(heads=2, kv_heads=1))
+    train(sft | dict(training=different, checkpoint="wrong-heads"), reject=True)
+    write("train", [one | dict(loss_mask=[0, 1, 1, 0]), three, three, one])
+    train(sft | dict(resume="part"), reject=True)
 
 
 def check_resume(work, train):
@@ -345,9 +433,13 @@ if __name__ == "__main__":
             tasks = {}
             with ThreadPoolExecutor(max_workers=min(5, os.cpu_count() or 1)) as pool:
                 for name, fn in (
+                    ("stages", lambda d: check_stages(d, make_train(d), directory)),
                     ("sharded", lambda d: check_sharded(d, make_train(d))),
                     ("finite", lambda d: check_finite(d, directory)),
-                    ("pairs", lambda d: check_pairs(d, make_train(d), directory, False)),
+                    (
+                        "pairs",
+                        lambda d: check_pairs(d, make_train(d), directory, False),
+                    ),
                     ("resume", lambda d: check_resume(d, make_train(d))),
                     ("scan", lambda d: check_scan(d, make_train(d), directory, False)),
                 ):

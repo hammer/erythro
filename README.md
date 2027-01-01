@@ -51,6 +51,7 @@ blood build hemax.main --release -o hemax
 
 ### Pure-Blood Data, Checkpoints, Export, and Generation (`tokenizer/`, `corpus/`, `train/`)
 - **Tokenization and corpus packing**: standalone Hugging Face BPE and WordLevel tokenizer (`tokenizer/`) and streaming corpus packer (`hemax prepare`) supporting `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz`, and native `.parquet` (with row-group statistics pruning, exact document deduplication, deterministic Feistel shuffling, and document packing).
+- **[Long-context extension and supervised fine-tuning](docs/TRAINING.md#extend-context-and-fine-tune)** use native checkpoints, configurable Llama rotary embeddings, token-level supervision and a held-out replay batch to track retention.
 - **Checkpoints, HF export, and KV-cached generation**: CRC-verified atomic checkpoints with graph-fingerprint validation, standard Hugging Face `LlamaForCausalLM` safetensors export, and autoregressive KV-cached generation (`hemax generate` / `generate-cuda`) from either exported weights or Hemax checkpoints ([training guide](docs/TRAINING.md#train-on-a-real-text-corpus)).
 
 ### Verification and Differential Debugging (`cli/`, `tools/`, `integrations/levanter/`)

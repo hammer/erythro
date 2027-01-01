@@ -14,11 +14,14 @@ priv fn branches(r: Recipe) -> Map<str, str> {
         active.insert(name.clone(), "hemax.$symbol")
     }
     if !r.checkpoint.is_empty() { active.insert("save", "hemax_train.save_state") }
+    if !r.warm_start.is_empty() { active.insert("warm_start", "hemax_train.warm_start") }
     if !r.resume.is_empty() { active.insert("restore", "hemax_train.load_state") }
     if !r.routes.is_empty() { active.insert("routes", "hemax_train.dump_routes") }
     if r.check_finite { active.insert("numerics", "hemax.checked_program") }
     if r.prefetch { active.insert("prefetch", "hemax_train.prefetch_native_batch") }
-    let data_branch = if !r.trial.manifest.is_empty() || !r.trial.token_files.is_empty() || (!r.trial.files.is_empty() && r.training.model.deepseek is .Some(_)) {
+    let data_branch = if !r.trial.sft_files.is_empty() {
+        "hemax_train.SftFile.batch"
+    } else if !r.trial.manifest.is_empty() || !r.trial.token_files.is_empty() || (!r.trial.files.is_empty() && r.training.model.deepseek is .Some(_)) {
         "corpus.TokenStream"
     } else if r.trial.files.is_empty() {
         "hemax.native_tokens"
@@ -82,7 +85,7 @@ priv fn describe_ports(ports: Vec<hemax.Port>, mesh: Vec<hemax.Axis>, donate: bo
 
 priv fn explain_plan(r: Recipe, plan: Plan, a: hemax.Artifact) -> str {
     std.json.encode(Execution {
-        plan, branches: branches(r)
+        plan: plan.clone(), branches: branches(r)
         inputs: describe_ports(a.inputs, a.mesh, r.training.donate)
         outputs: describe_ports(a.outputs, a.mesh, false)
     })

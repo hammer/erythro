@@ -11,6 +11,10 @@ pub struct NativeTrial {
     data_seed: u64 = 0
     files: Vec<str> = []
     token_files: Vec<str> = []
+    @std.Json(omit_empty)
+    sft_files: Vec<str> = []
+    @std.Json(omit_empty)
+    replay_file: str = ""
     manifest: str = ""
     shuffle: bool = false
     pack_segments: bool = false
@@ -71,6 +75,17 @@ pub fn trial_error(c: Training, t: NativeTrial) -> Option<str> {
     let has_token_files = !t.token_files.is_empty()
     let has_manifest = !t.manifest.is_empty()
     let sources = (if has_files { 1u64 } else { 0 }) + (if has_token_files { 1 } else { 0 }) + (if has_manifest { 1 } else { 0 })
+    if !t.replay_file.is_empty() && t.sft_files.is_empty() {
+        return .Some("replay_file requires sft_files")
+    }
+    if !t.sft_files.is_empty() {
+        if sources != 0 || t.sft_files.len() != 2 || t.sft_files[0] == t.sft_files[1] {
+            return .Some("sft_files requires distinct [train, validation] JSONL files as the only data source")
+        }
+        if c.microbatches != 1 || c.linked_loss || c.balance != 0.0 {
+            return .Some("sft_files requires one microbatch, built-in cross-entropy and zero balance loss")
+        }
+    }
     if sources > 1 {
         return .Some("specify at most one of files, token_files, or manifest")
     }

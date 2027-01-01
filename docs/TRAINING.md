@@ -61,7 +61,7 @@ We checked the same MoE workload on one, two and eight H100s. The [results](http
 
 ### Multi-host training
 
-`train-cuda`, `compare-cuda`, and `pipeline-cuda` (as well as their CPU counterparts) run across multiple physical servers using OpenXLA's distributed PJRT client and Hemax's embedded TCP key-value coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)). Pass `--coordinator HOST:PORT --node-id N --num-nodes M` on each host (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID` and `HEMAX_NUM_NODES`) with `training.axes` set to the total global GPU mesh (1D DP, 1D FSDP, or 2D `(data, expert)` with or without FSDP):
+`train-cuda`, `compare-cuda`, and `pipeline-cuda` run across multiple physical servers using OpenXLA's distributed PJRT client and Hemax's embedded TCP key-value coordinator ([`pjrt/kv_store.c`](../pjrt/kv_store.c)). Pass `--coordinator HOST:PORT --node-id N --num-nodes M` on each host (or set `HEMAX_COORDINATOR`, `HEMAX_NODE_ID` and `HEMAX_NUM_NODES`) with `training.axes` set to the total global GPU mesh (1D DP, 1D FSDP, or 2D `(data, expert)` with or without FSDP):
 
 ```sh
 # On rank 0 (binds the embedded TCP coordinator on 0.0.0.0:29500)
@@ -79,7 +79,7 @@ We checked the same MoE workload on one, two and eight H100s. The [results](http
 - **Automatic checkpoint distribution**: rank 0 gathers sharded parameters and optimizer state and writes checkpoints and exported HF weights. On `resume`, peers load the checkpoint locally when it exists on shared storage; otherwise rank 0 streams the verified checkpoint bytes to peers in 16 MiB chunks over the KV coordinator and deletes the temporary keys after peer acknowledgment (no `scp` or shared filesystem required).
 - **Multi-host route tracing**: when `trace_routes: true` is set, peers gather their local batch slices onto rank 0 through the KV coordinator (deduplicating expert-parallel replicas) so rank 0 writes the same global-batch `step-XXXXXXXX.npz` archive as a single-host run.
 - On cloud VPC clusters without InfiniBand, set `NCCL_SOCKET_IFNAME` to the private interface (for example `eth0`) and tune multi-socket transfer (`NCCL_NSOCKS_PERTHREAD=4 NCCL_SOCKET_NTHREADS=4`).
-- `sample` remains single-host CPU only. See [multi-host pipelines](PIPELINE.md#multi-host-pipelines) for multi-node staged DeepSeek runs.
+- The pinned CPU PJRT plugin supports logical devices in one process and rejects distributed `num_nodes`. `sample` remains single-host CPU only. See [multi-host pipelines](PIPELINE.md#multi-host-pipelines) for multi-node staged DeepSeek runs.
 
 ## Measure GPU performance
 
@@ -148,6 +148,50 @@ Point a recipe at `manifest.json` (or `trial.token_files`) and enable `training.
 ```
 
 `generate` (and `generate-cuda`) loads either an exported Hugging Face directory (`--weights`, automatically reading `config.json` and `tokenizer.json`) or a Hemax checkpoint (`--recipe`, `--checkpoint`, `--tokenizer`). By default, generation traces a prefill program and a donated single-step KV-cache decode program covering GQA, RoPE offsets, causal and sliding-window masks, and DeepSeek MLA. Pass `--no-kv-cache` to recompute full-context logits at every step; short-convolution and key-offset MLA models fall back to full-context recomputation automatically. Use `./hemax tokenize path/to/tokenizer.json "sample text"` to inspect tokenization directly.
+
+## Extend context and fine-tune
+
+Use ordinary `train` or `train-cuda` recipes for each stage. [The delayed copy example](../examples/stages/prepare.py) puts a key at the beginning of each sequence and asks for it near the end. Pretraining uses 16 tokens per row. Long-context extension (LCE) uses 64 and cuts the batch from 32 to 8 to keep 512 input positions per update. Supervised fine-tuning (SFT) teaches a different response to a new instruction. A fourth recipe branches from the same LCE checkpoint and replaces one SFT row per batch with a base-task example.
+
+From the repository root with the CPU plugin installed, pick a new directory. The fixture generator uses Python and NumPy. The four training commands run in Blood.
+
+```sh
+python3 examples/stages/prepare.py /tmp/hemax-stages
+./hemax train .pjrt /tmp/hemax-stages/pre.json
+./hemax train .pjrt /tmp/hemax-stages/lce.json
+./hemax train .pjrt /tmp/hemax-stages/sft.json
+./hemax train .pjrt /tmp/hemax-stages/mixed.json
+python3 examples/stages/probe.py /tmp/hemax-stages
+```
+
+[The CPU probe](../examples/stages/probe.py) scores every possible key for each held-out distractor sequence. All checkpoints use the LCE graph and rotary base. Compare key recall before and after extension, then compare the two fine-tuning branches. The probe reads logits before the answer token.
+
+For partitioned runs, pass `--devices 2`, `4` or `8` to the generator. Use the same recipes and input files on every host and follow the [multi-host instructions](#multi-host-training). Keep the checkpoints on rank zero. All ranks must see identical data. The example tests training behavior on short synthetic sequences. It gives no estimate of hero-scale throughput or quality.
+
+### Transfer a checkpoint
+
+- Set `warm_start` to a native training checkpoint to load its model weights and start a fresh optimizer and schedule at step zero. Write the new `checkpoint` to a separate path. The parent must use the same architecture and checkpoint slot layout. You can change batch, length, label lookahead, Llama rotary base, query multiplier and learning rate. The trainer checks the parent metadata, slot names, shapes, values and checksum.
+- To extend context, increase `training.model.length`. Set `training.model.variants.rope_theta` explicitly in each Llama stage if you change the default rotary base of 10,000. The example uses 40,000 for both LCE and SFT. Hemax carries the base through Llama export and generation. DeepSeek uses its own YaRN settings. Test long-range retrieval and short-context retention for your data before choosing a base.
+- To continue an interrupted stage, keep `warm_start` and set `resume` to that stage’s checkpoint. Hemax checks the parent fingerprint and restores the child’s exact optimizer state and step. The parent file must remain available. Use `stop_after` for an interruption test so the planned schedule and data stay fixed.
+
+### Supervise selected tokens
+
+Set `trial.sft_files` to `["train.jsonl", "valid.jsonl"]`. Supply one tokenized conversation per line after applying your own chat template. These two records select the same targets.
+
+```json
+{"input_ids":[1,4,9,5,2,7],"loss_mask":[0,0,0,1,1,0]}
+{"input_ids":[1,4,9,5,2,7],"labels":[-100,-100,-100,5,2,-100]}
+```
+
+The prediction at token 9 scores 5 and the prediction at 5 scores the end marker 2. The prompt stays visible and the trailing 7 has no loss. Use exactly one token-aligned field. A mask takes booleans or binary integers. Each label is either its input ID or `-100`. Hemax shifts once. The first token has no prediction. Right padding uses ID zero and has zero loss weight.
+
+The trainer validates the first `steps × batch` training records and one held-out batch in file order. A record must fit `length` tokens (`length + 1` with lookahead) and have at least one predictable target. Overlong examples, repeated train/validation sequences and inconsistent labels fail before training. Use [audit-sft](VALIDATION.md#where-to-test-a-change) to check template-specific errors. SFT requires built-in cross-entropy, one microbatch, no segment packing and zero balance loss. Multiple devices can share this microbatch. The staged DeepSeek pipeline uses a separate training loop.
+
+### Read the result
+
+`plan.scored_targets_per_batch` is null for SFT. Compare each step’s `supervised_targets` with `runs[].supervised_validation_targets`. The loss divides by the number of selected targets across the batch. One fully supervised row can outweigh many short answers.
+
+For a retention check, point `trial.replay_file` at a held-out, flat, little-endian uint32 NPY token shard. Hemax scores its first full batch with ordinary next-token weights at the start and at validation steps. Compare `initial_replay_loss` and the steps’ `replay_loss` alongside `initial_loss` and `validation`. The replay file only measures retention. To train on a mix, interleave fully supervised records in the training JSONL as the example does. [The experiment record](https://github.com/hammer/hemax/issues/34) reports the tradeoff on this task.
 
 ## Compare two training recipes
 
