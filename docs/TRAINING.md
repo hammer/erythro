@@ -73,9 +73,11 @@ We checked the same MoE workload on one, two and eight H100s. The [results](http
   --coordinator 10.0.0.37:29500 --node-id 1 --num-nodes 4
 ```
 
+- Match GPU models, visible device counts and driver versions across hosts. XLA checks each host’s topology before training. For example, [one H100 and one H200 failed that check](https://github.com/hammer/hemax/issues/34#issuecomment-8287907755) even with the same driver. Run a short update on all hosts before scheduling the full sequence.
 - Use `--out PATH` to write the JSON report to disk so NCCL diagnostics on stdout do not mix with the report.
 - Prefix the coordinator address with `external://HOST:PORT` to connect all ranks to an already running KV coordinator instead of binding one on rank 0.
 - **Per-rank sharded host data loading**: each host reads, validates, and uploads only its unique local batch shard rows from `TokenStream`, byte, or synthetic sources rather than staging the full global batch on every node.
+- For SFT, each host indexes the scheduled JSONL rows and checks them against the validation set. Keep the same input files on each host. Each update reads its local training rows from that index. The `warm_start` checkpoint only needs to exist on rank 0.
 - **Automatic checkpoint distribution**: rank 0 gathers sharded parameters and optimizer state and writes checkpoints and exported HF weights. On `resume`, peers load the checkpoint locally when it exists on shared storage; otherwise rank 0 streams the verified checkpoint bytes to peers in 16 MiB chunks over the KV coordinator and deletes the temporary keys after peer acknowledgment (no `scp` or shared filesystem required).
 - **Multi-host route tracing**: when `trace_routes: true` is set, peers gather their local batch slices onto rank 0 through the KV coordinator (deduplicating expert-parallel replicas) so rank 0 writes the same global-batch `step-XXXXXXXX.npz` archive as a single-host run.
 - On cloud VPC clusters without InfiniBand, set `NCCL_SOCKET_IFNAME` to the private interface (for example `eth0`) and tune multi-socket transfer (`NCCL_NSOCKS_PERTHREAD=4 NCCL_SOCKET_NTHREADS=4`).
@@ -178,7 +180,7 @@ For partitioned runs, pass `--devices 2`, `4` or `8` to the generator. Use the s
 
 Set `trial.sft_files` to `["train.jsonl", "valid.jsonl"]`. Supply one tokenized conversation per line after applying your own chat template. These two records select the same targets.
 
-```json
+```jsonl
 {"input_ids":[1,4,9,5,2,7],"loss_mask":[0,0,0,1,1,0]}
 {"input_ids":[1,4,9,5,2,7],"labels":[-100,-100,-100,5,2,-100]}
 ```

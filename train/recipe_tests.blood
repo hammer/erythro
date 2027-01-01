@@ -44,9 +44,11 @@ test "streaming token trials validate dense Llama lookahead, shuffle, and segmen
 }
 
 test "standard HF Llama omits embed_norm, validates export_hf, and builds batch-1 inference logits" {
-    let r = std.json.decode<Recipe>(r#"{"training":{"compute":"fp32","model":{"batch":2,"length":8,"vocab":64,"width":16,"hidden":24,"layers":2,"heads":4,"kv_heads":2,"shifted_labels":true,"variants":{"qk_norm":false,"embed_norm":false}}},"export_hf":"out-hf"}"#)?
+    let r = std.json.decode<Recipe>(r#"{"training":{"compute":"fp32","model":{"batch":2,"length":8,"vocab":64,"width":16,"hidden":24,"layers":2,"heads":4,"kv_heads":2,"shifted_labels":true,"variants":{"qk_norm":false,"embed_norm":false,"rope_theta":40000}}},"export_hf":"out-hf"}"#)?
     assert r.training.model.is_hf_llama()
     assert r.validation_error() is .None
+    let exported = std.json.decode<hemax.LlamaHfConfig>(hemax.hf_config_json(r.training)?)?
+    assert exported.rope_theta == 40000.0 && exported.max_position_embeddings == 8
 
     let train_art = provide { hemax.Trace.Local } { r.training.compile() }
     let has_embed_norm = for port in train_art.inputs {
