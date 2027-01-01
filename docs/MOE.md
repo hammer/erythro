@@ -13,7 +13,7 @@ moe='{"compute":"fp32","audit":true,"model":{"hidden":8,"variants":{"moe_experts
 ./hemax compare .pjrt "{\"baseline\":$dense,\"candidate\":$moe,\"trial\":{\"steps\":8,\"seeds\":[31,17,37]}}"
 ```
 
-Inspect each pair’s `loss_delta` and update times. A negative delta favors the sparse model on the held-out batch. For a byte-level trial on local data, follow [the two-file example](PJRT.md#train-a-mixture-of-experts-on-two-files). To vary the balancing penalty alone, use [the paired routing experiment](../README.md#try-it-on-cpu).
+Inspect each pair’s `loss_delta` and update times. A negative delta favors the sparse model on the held-out batch. For a byte-level trial on local data, follow [the two-file example](PJRT.md#train-a-mixture-of-experts-on-two-files). To vary the balancing penalty alone, use [the paired routing experiment](../README.md#quickstart).
 
 ## Set the routing policy
 

@@ -1,70 +1,111 @@
 # Hemax
 
-**[Hemax](core/)** is a differentiable array compiler and language model trainer written in [Blood](https://blood-lang.org/) for dense and mixture-of-experts models on XLA.
+Hemax is an end-to-end differentiable array compiler, GPU kernel stack, and language model trainer written in [Blood](https://blood-lang.org/). It compiles dense and mixture-of-experts (MoE) models to [StableHLO](https://openxla.org/stablehlo/spec) and [Shardy](https://openxla.org/shardy), emits NVIDIA PTX directly from Blood, and executes natively on CPUs and NVIDIA GPUs through OpenXLA's [PJRT C API](docs/PJRT.md) with **no Python or JAX on the native path**.
 
-Our goal is to reduce the time and compute it takes to find out whether a change to a language model helps. We want researchers and coding agents to be able to understand the training code, implement an idea and check the math before committing GPUs to a long run.
+Hemax exists to shorten the loop between editing a model or kernel and knowing whether the math holds on hardware. A model can report the expected loss while applying the wrong weight update because of a gradient bug, a sharding mismatch, or broken checkpoint restoration. With Hemax, researchers and coding agents can inspect a complete training step from Blood source to XLA executable, isolate the first diverging tensor on CPU before renting GPUs, and run controlled single-node or multi-host GPU trials from a single `hemax` binary.
 
-## Why build a compiler and a trainer together?
+## Quickstart
 
-A model can produce the expected loss even when the next weight update is wrong. The problem might be in a generated gradient, the way work is split across devices or the optimizer state loaded from a checkpoint.
-
-With Hemax, you can follow one update from the model definition to the program XLA executes. You can find the first tensor where two implementations disagree, test a fix on small inputs and check that it holds across GPUs. Hemax then lets you compare designs on the same examples and random seeds.
-
-## What’s in the repository
-
-Hemax traces tensor operations in Blood, differentiates the graph, lowers it to [StableHLO](https://openxla.org/stablehlo/spec) and compiles both the training update and held-out scorer. It calls XLA through the [PJRT C API](docs/PJRT.md) directly from Blood. **The native training path runs on CPUs and NVIDIA GPUs without Python or JAX.**
-
-| Component | What you’ll find |
-| --- | --- |
-| [Hemax core](core/) | [Array operations and gradients](docs/ARRAYS.md), graph transformations, sharding and StableHLO lowering with no FFI capability. You can [use it without the decoder](docs/VALIDATION.md#use-hemax-without-the-decoder). |
-| [Hemax PTX & CUDA](ptx/) | [Pure-Blood PTX kernel emitters](docs/PTX.md) (`ptx/`, zero FFI) and lazy `dlopen("libcuda.so.1")` [CUDA Driver runtime](cuda/) (`cuda/`) with an in-process XLA FFI PTX bridge that needs no `nvcc` or external `.so` libraries. |
-| [Hemax PJRT](pjrt/) | [PJRT C API bindings and runtime](docs/PJRT.md), device groups, executable cache (`HEMAX_PJRT_CACHE_DIR`), live-buffer leak checks and FFI/PTX handler registration. |
-| [Hemax models](model/) | [Dense and mixture-of-experts decoders](docs/MOE.md), attention, routing, objectives, KV-cache prefill/decode graphs and optimizers with no FFI capability. [Follow one update through the source](docs/TRAINING.md#follow-an-update). |
-| [Hemax tokenizer](tokenizer/) | Standalone pure-Blood Hugging Face BPE and WordLevel tokenizer with Unicode General Category/NFC tables, normalizers, pre-tokenizers and bounded per-worker piece caches (no FFI). |
-| [Hemax corpus](corpus/) | Standalone pure-Blood streaming corpus packer and NPY token reader supporting `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz` and native `.parquet` with document deduplication, deterministic Feistel shuffling and document packing (no FFI). |
-| [Hemax trainer](train/) | [Training guide](docs/TRAINING.md): corpus preparation, run planning, [paired comparisons](docs/TRAINING.md#compare-two-training-recipes), [routing traces](docs/TRAINING.md#observe-expert-routing), [checkpoint recovery](docs/TRAINING.md#a-reproducible-edit), HF Llama export and KV-cached text generation. |
-| [Hemax CLI](cli/main.blood) | Single `hemax` binary combining training and data commands (`plan`, `resolve`, `tokenize`, `prepare`, `train`, `compare`, `pipeline`, `sample`, `generate`), `doctor` plugin diagnostics, `emit` graph/PTX commands and `probe` CPU/CUDA device checks. |
-| [Kernel examples](examples/kernels/README.md) | How to replace a training operation and its backward pass with StableHLO functions, [pure-Blood PTX kernels](docs/PTX.md) or [typed native handlers](docs/FFI.md), plus `ptxas` register-spill gating. |
-| [Validation tools](docs/VALIDATION.md) | Tools to [locate the first differing tensor](docs/TRAINING.md#locate-a-divergence-on-cpu) or [compare two builds across four updates and a restart](docs/TRAINING.md#compare-two-builds-across-four-updates). |
-| [Benchmarks](benchmarks/) | Experiments on [expert load balancing](benchmarks/balance/README.md) and [coding agent effort](benchmarks/ate/SUITE.md). |
-| [Marin comparisons](integrations/levanter/README.md) | Optional Python comparisons with NumPy, JAX, Levanter and Grug, including [Belay architecture experiments](integrations/levanter/BELAY.md). |
-
-Hemax supports two ways to train across devices. [Data parallelism](docs/TRAINING.md#local-data-parallelism) splits the batch across GPUs on one host or [multiple hosts](docs/TRAINING.md#multi-host-data-parallelism) and keeps a full copy of the model on each device. For models that exceed one GPU’s memory, the [DeepSeek pipeline](docs/PIPELINE.md) splits layers across stages on one host. Two GPUs in a stage can divide its routed experts between them. The last pair can also [split the output vocabulary](docs/PIPELINE.md#split-the-output-vocabulary).
-
-## What we’re investigating
-
-**Lower-precision training.** In [a Marin experiment](https://github.com/marin-community/marin/issues/13695#issuecomment-7892293451), the forward pass used four-bit activations and weights. The backward pass rounded the original values to eight bits. Hemax’s [NVFP4 and MXFP8 replay](integrations/levanter/NVFP4.md) checks which values produced each gradient and follows it through the first nonzero weight update. On a B200, all 90 matrix products in the [reduced optimizer test](integrations/levanter/NVFP4.md#measurements) matched the Blood reference. A separate test found a rounding difference of one FP32 unit in the last place. The optimizer ran on CPU. [The proposed GB200 experiment](https://github.com/marin-community/marin/issues/13695#issuecomment-8261833682) asks whether this check can catch an incorrect input to the backward pass with less GPU time than Marin’s trainer needs.
-
-**Training across GPUs.** Hemax ran [seven updates on eight H100s](https://github.com/hammer/hemax/issues/17#issuecomment-8261147170) starting from the released 15.7B-parameter [DeepSeek-V2-Lite](docs/DEEPSEEK.md) weights. Each update used 1,024 sequences of 2,048 tokens from DCLM. In a [separate four-update run](https://github.com/hammer/hemax/issues/17#issuecomment-8260385200), recording expert routes left the final weights, Adam state and step counters unchanged.
-
-**Zero-`nvcc` pure-Blood GPU kernels.** Hemax generates PTX directly in Blood ([`ptx/`](ptx/)), runs standalone kernels through a lazy `dlopen("libcuda.so.1")` CUDA Driver wrapper ([`cuda/`](cuda/)), and registers Blood-generated PTX directly with XLA/PJRT ([`docs/PTX.md`](docs/PTX.md)) with no `nvcc`, no C++ compiler, and no external `.so` libraries. On an H100 ([#28](https://github.com/hammer/hemax/issues/28#issuecomment-8268554238)), all ten emitted kernels assembled with zero register spills across `sm_80`–`sm_120a`, passed `compute-sanitizer --tool memcheck` with zero errors, matched FP32 and BF16 `embedding_vjp` training with zero loss delta, and preserved `HEMAX_PJRT_CACHE_DIR` executable caching across checkpoint restarts.
-
-**Coding agent productivity.** The [ATE-Bench study](benchmarks/ate/SUITE.md) asks whether agents can complete correct experiments faster with Hemax or [PithTrain](https://arxiv.org/abs/2605.31463). [Nine Hemax edits](https://github.com/hammer/hemax/issues/17#issuecomment-8261176869) passed independent CPU replay. The [full comparison](https://github.com/hammer/hemax/issues/17#issuecomment-8261286562) remains open.
-
-## Try it on CPU
-
-On Linux x86-64, install [Blood 0.0.28, Clang 18 and the build tools](docs/PJRT.md#build-and-run-on-linux-x86-64). You can inspect the full DeepSeek recipe without downloading weights or installing a device plugin.
+On Linux x86-64, install [Blood 0.0.28, Clang 18, and the native build tools](docs/PJRT.md#build-and-run-on-linux-x86-64). You can build `hemax`, inspect recipes, trace graphs, and emit PTX offline before installing any PJRT plugin:
 
 ```sh
 git clone https://github.com/hammer/hemax.git
 cd hemax
 blood build hemax.main --release -o hemax
+
+# Inspect the full 15.7B DeepSeek-V2-Lite graph offline (no weights or plugin needed)
 ./hemax plan examples/recipes/deepseek-v2-lite.json
-```
 
-The plan reports 15,706,484,224 parameters. The FP32 weights and Adam state alone need 175.5 GiB per replica.
-
-To try training, run the same small model with and without a penalty for uneven expert use. The first command downloads and verifies the CPU plugin. The second uses two source files from this repository as training and validation data.
-
-```sh
+# Install the SHA-256-verified CPU PJRT plugin and check the local setup
 ./scripts/pjrt/build_native.sh .pjrt
+./hemax doctor .pjrt
+
+# Run a paired MoE load-balancing comparison on repository source files
 ./hemax compare .pjrt benchmarks/balance/code.json
 ```
 
-The [walkthrough](benchmarks/balance/README.md) explains how to read the expert counts and held-out loss.
+`plan` traces the training graph without allocating device buffers (for DeepSeek-V2-Lite: 15,706,484,224 parameters and 175.5 GiB of resident FP32 weights and Adam state per replica). `compare` runs both arms across the same examples and seeds and reports held-out `loss_delta` and per-layer expert histograms (see [the routing walkthrough](benchmarks/balance/README.md)).
 
-[Standalone tensor program](scripts/checks/check_core.sh) · [Train on your own files](docs/PJRT.md#train-a-mixture-of-experts-on-two-files) · [Pure-Blood PTX kernels](docs/PTX.md) · [Run on NVIDIA GPUs](docs/PLUGINS.md#nvidia)
+## What Hemax Includes
+
+### Differentiable Array Compiler and Models (`core/`, `model/`)
+- **Pure-Blood autodiff and transforms**: reverse-mode automatic differentiation, `vmap`, differentiable scans and recurrences, activation checkpointing (`remat`), Shardy SPMD sharding, and StableHLO lowering with no FFI capability ([arrays guide](docs/ARRAYS.md)).
+- **Dense and MoE decoders**: Llama and [DeepSeek-V2-Lite](docs/DEEPSEEK.md) architectures, routed top-k MoE with shared experts, auxiliary load balancing, per-step route tracing, GQA, MLA with YaRN, sliding-window local/global attention, half-RoPE/NoPE, QK-norm, gated norms, short convolutions, Block AttnRes, cuDNN FlashAttention, AdamW, Hyperball/Muon optimizers, and KV-cache prefill/decode graphs ([MoE guide](docs/MOE.md)).
+- **Pluggable kernels**: replace forward and backward operations with StableHLO functions, built-in or custom PTX kernels, or typed C++/CUDA XLA FFI libraries ([kernel examples](examples/kernels/README.md)).
+
+### Zero-`nvcc` Pure-Blood PTX Kernels and CUDA Runtime (`ptx/`, `cuda/`)
+- **Direct PTX emission**: `hemax_ptx` generates NVIDIA PTX for `sm_80` through `sm_121a` in pure Blood with zero FFI, including built-in FP32/BF16 `embedding_vjp`, `gate`, and `norm2` kernels ([PTX guide](docs/PTX.md)).
+- **Dynamic CUDA Driver wrapper**: `hemax_cuda` loads `libcuda.so.1` lazily via `dlopen` with linear `Context`, `Module`, and `Buffer` handles; CPU-only builds link no CUDA library.
+- **In-process XLA FFI PTX bridge**: `pjrt/ptx_ffi.c` registers Blood-emitted PTX directly on XLA's `CUstream` with no `nvcc`, no C++ compiler, and no external `.so` libraries, while keeping `HEMAX_PJRT_CACHE_DIR` executable caching active.
+
+### Single-Host and Multi-Host Execution (`pjrt/`, `train/`)
+- **Direct PJRT C API runtime**: runs on CPU (`pjrt_cpu.so`), NVIDIA CUDA 13 (`pjrt_cuda.so`, with optional self-contained bundled runtime), and experimental ROCm and TPU plugins ([backend guide](docs/PLUGINS.md)). Includes executable caching, live-buffer leak checks, and non-preallocating `hemax doctor`.
+- **Single-node and multi-host data parallelism**: splits batches across local GPUs or multiple physical servers using Hemax's embedded POSIX C11 TCP key-value coordinator (`pjrt/kv_store.c`), two-phase shutdown barrier, `--coordinator`/`--node-id`/`--num-nodes`/`--out` flags, and optional `training.autotune` ([multi-host guide](docs/TRAINING.md#multi-host-data-parallelism)).
+- **Staged expert-parallel pipelines**: `hemax pipeline` splits layers across stages on one host, divides routed experts across two owners per stage, and optionally shards the output vocabulary (`shard_head`) ([pipeline guide](docs/PIPELINE.md)).
+
+### Pure-Blood Data, Checkpoints, Export, and Generation (`tokenizer/`, `corpus/`, `train/`)
+- **Tokenization and corpus packing**: standalone Hugging Face BPE and WordLevel tokenizer (`tokenizer/`) and streaming corpus packer (`hemax prepare`) supporting `.txt`, `.jsonl`, `.jsonl.zst`, `.jsonl.gz`, and native `.parquet` (with row-group statistics pruning, exact document deduplication, deterministic Feistel shuffling, and document packing).
+- **Checkpoints, HF export, and KV-cached generation**: CRC-verified atomic checkpoints with graph-fingerprint validation, standard Hugging Face `LlamaForCausalLM` safetensors export, and autoregressive KV-cached generation (`hemax generate` / `generate-cuda`) from either exported weights or Hemax checkpoints ([training guide](docs/TRAINING.md#train-on-a-real-text-corpus)).
+
+### Verification and Differential Debugging (`cli/`, `tools/`, `integrations/levanter/`)
+- **Exact divergence localization**: `hemax sample` and `tools/diagnose.py` pinpoint the first differing tensor and coordinate across builds or edits; `scripts/train/check_regression.py` checks four updates and restart parity ([validation guide](docs/VALIDATION.md)).
+- **Runtime and kernel gates**: `check_finite` graph instrumentation, `ptxas -v` zero-spill checks (`scripts/checks/check_kernels.sh --check-spills`), `Pjrt.live_buffers()` leak checks, and optional Python reference suites comparing against NumPy, JAX, Levanter, and Grug ([Marin comparisons](integrations/levanter/README.md)).
+
+## CLI Overview
+
+The unified `hemax` binary (`cli/main.blood`) exposes training, data, inspection, and hardware diagnostic subcommands:
+
+| Command | Purpose |
+| --- | --- |
+| `hemax resolve` / `hemax plan` | Validate a recipe, print defaults, count parameters/memory, and explain per-device tensor placements (`--explain`). |
+| `hemax tokenize` / `hemax prepare` | Inspect tokenization or pack raw `.txt`/`.jsonl`/`.parquet` corpora into NPY token shards and `manifest.json`. |
+| `hemax train` / `train-cuda` | Run single-device, local data-parallel, or multi-host (`--coordinator`, `--node-id`, `--num-nodes`) training with checkpoints and HF export. |
+| `hemax compare` / `compare-cuda` | Run paired baseline-vs-candidate trials over identical data and seeds. |
+| `hemax pipeline` / `pipeline-cuda` | Run staged DeepSeek layer and expert-parallel training on one host. |
+| `hemax generate` / `generate-cuda` | Run KV-cached text generation from an HF weights directory or a Hemax checkpoint. |
+| `hemax sample` | Execute one instrumented CPU step and dump named observations, gradients, and restored state. |
+| `hemax doctor` | Check PJRT plugins, ABI/FFI/DMA capabilities, cache permissions, and transfer settings (`--json`) without reserving GPU VRAM. |
+| `hemax emit <target>` | Emit StableHLO MLIR graphs (`train`, `score`, `stage`, `prefill`, `decode-step`, `kernels`) or PTX (`ptx <arch> <kernel>`). |
+| `hemax probe <target>` | Run device checks (`native-check`, `fmha-check-cuda`, `expert-bench-cuda`, `native-ffi-cuda`, `ptx-cuda`, `native-ptx-cuda`). |
+
+## Workspace Layout
+
+The [Blood workspace](workspace.blood) contains nine packages arranged by capability boundary (pure packages have zero FFI):
+
+| Path | Package / Role | FFI |
+| --- | --- | --- |
+| [core/](core/) | `hemax_core`: traced tensors, autodiff, transforms, Shardy sharding, StableHLO lowering, kernel linker. | None |
+| [ptx/](ptx/) | `hemax_ptx`: pure-Blood NVIDIA PTX emitters (`sm_80`..`sm_121a`) and built-in XLA kernels. | None |
+| [cuda/](cuda/) | `hemax_cuda`: lazy `dlopen("libcuda.so.1")` CUDA Driver API runtime with linear resource handles. | `libdl` |
+| [pjrt/](pjrt/) | `hemax_pjrt`: generated PJRT C API bindings, multi-host TCP KV coordinator (`kv_store.c`), in-process PTX FFI bridge (`ptx_ffi.c`), executable cache, `doctor`. | `libdl`, C11 |
+| [model/](model/) | `hemax_model`: Llama and DeepSeek decoders, MoE routing, KV-cache graphs, optimizers, contract checks. | None |
+| [tokenizer/](tokenizer/) | `tokenizer`: standalone Hugging Face BPE and WordLevel tokenizer with Unicode NFC/category tables. | None |
+| [corpus/](corpus/) | `corpus`: standalone streaming corpus packer and NPY/Parquet token reader. | None |
+| [train/](train/) | `hemax_train`: training engine, paired comparisons, staged pipelines, checkpoints, HF export, generation. | Via `pjrt` |
+| [cli/](cli/) | `hemax`: unified CLI binary combining training, data, diagnostics, emitters, and probes. | Via `pjrt`/`cuda` |
+| [examples/](examples/) | Training recipes and StableHLO, CUDA (`experts.cu`), and FFI kernel examples. | - |
+| [benchmarks/](benchmarks/) | MoE load-balancing, expert kernel throughput, and [ATE-Bench](benchmarks/ate/SUITE.md) coding-agent studies. | - |
+| [tools/](tools/) | Standalone PJRT binding generator (`generate_pjrt.py`), graph queries (`query.py`), and divergence diagnosis (`diagnose.py`). | - |
+| [integrations/levanter/](integrations/levanter/) | Optional Python parity tests against NumPy, JAX, Levanter, Grug, NVFP4/MXFP8 replay, and Belay experiments. | - |
+
+## Verified Hardware Results
+
+- **Multi-server and 8xH100 NVLink MoE training ([#27](https://github.com/hammer/hemax/issues/27))**: Trained 64M and 212M BF16 MoE models across 1, 2, and 4 physical H100 SXM servers (VPC TCP Ethernet) and an 8xH100 SXM NVLink node. Reached **5.21M tok/s** on 8xH100 NVLink (6.46x over 1xH100), **4.30M tok/s** on both single-process 8xH100 and 2-process x 4xH100 multi-host PJRT (0% multi-host runtime overhead at 60.94 ms/step), and **1.53M tok/s** across 4 physical servers over TCP Ethernet. Verified bitwise-exact 4-server checkpoint restart, end-to-end 4-server real-corpus training (`hemax prepare` -> `train-cuda` -> KV-cached `generate-cuda`), and 8xH100 expert-parallel `pipeline-cuda`.
+- **15.7B DeepSeek-V2-Lite on 8xH100 ([#17](https://github.com/hammer/hemax/issues/17#issuecomment-8261147170))**: Ran 7 updates from released DeepSeek-V2-Lite weights (1,024 sequences x 2,048 tokens per step from DCLM) using 4 stages x 2 expert owners, and confirmed that recording per-step route traces leaves weights, Adam moments, and step counters unchanged.
+- **Zero-`nvcc` pure-Blood PTX kernels on H100 ([#28](https://github.com/hammer/hemax/issues/28#issuecomment-8268554238))**: All 10 Blood-emitted kernels assembled with 0B register spills across `sm_80` through `sm_120a`, passed `compute-sanitizer --tool memcheck` with zero errors, matched FP32 and BF16 `embedding_vjp` training with zero loss delta, and preserved `HEMAX_PJRT_CACHE_DIR` executable caching across checkpoint restarts.
+- **NVFP4 and MXFP8 replay on B200 ([NVFP4 guide](integrations/levanter/NVFP4.md))**: Matched all 90 matrix products in the reduced optimizer replay against the Blood reference on B200.
+
+## Documentation
+
+- [Training guide](docs/TRAINING.md): first run, NVIDIA GPUs, local and multi-host data parallelism, real text corpora, checkpoints, HF export, generation, and divergence diagnosis.
+- [PJRT runtime](docs/PJRT.md): Linux build setup, executable caching, binding generation, and embedding PJRT in Blood programs.
+- [Backends and plugins](docs/PLUGINS.md): CPU, NVIDIA CUDA 13 (system or bundled runtime), experimental ROCm/TPU setup, and offline verification.
+- [Mixture of experts](docs/MOE.md): routing policy, load balancing, `experts.cu` / Hopper grouped GEMM, and expert-parallel benchmarks.
+- [Pure-Blood PTX kernels](docs/PTX.md): offline PTX emission, `ptxas` spill checks, standalone CUDA Driver probes, and XLA FFI PTX bindings.
+- [Custom FFI kernels](docs/FFI.md): writing and registering typed C++/CUDA XLA FFI handlers.
+- [DeepSeek-V2-Lite](docs/DEEPSEEK.md) and [staged pipelines](docs/PIPELINE.md): full 15.7B recipe, DCLM packing, layer/expert pipelining, and `shard_head`.
+- [Arrays and autodiff](docs/ARRAYS.md) and [native validation](docs/VALIDATION.md): core tensor primitives, `remat`, scans, standalone `hemax_core` usage, and testing workflow.
 
 ## Origins
 
-The project grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired Hemax’s compiler design, [blood-kernels](https://github.com/atbender/blood-kernels) inspired its pure-Blood PTX emitter and dynamic CUDA Driver runtime, and PithTrain inspired its focus on the effort it takes to change a trainer.
+Hemax grew out of [Marin's Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). [blax](https://github.com/esshka/blax) inspired its compiler design, [blood-kernels](https://github.com/atbender/blood-kernels) inspired its pure-Blood PTX emitter and dynamic CUDA Driver runtime, and [PithTrain](https://arxiv.org/abs/2605.31463) inspired its focus on the effort required to modify and verify a trainer.
