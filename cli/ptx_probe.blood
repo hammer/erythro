@@ -1,19 +1,6 @@
 namespace hemax
 
-priv fn emit_ptx_main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage } {
-    let arch = std.sys.Env.arg(2) ?? "sm_80"
-    let kind = std.sys.Env.arg(3) ?? "demo"
-    if std.sys.Env.arg(4) is .Some(_) {
-        std.sys.Stdio.eprintln("usage: hemax emit ptx [sm_80|sm_89|sm_90|sm_90a|sm_100a|sm_120a|sm_121a] [demo|gate|embedding|embedding-bf16|all]")
-        fail Usage.InvalidTraining
-    }
-    let target = match ptx.parse_target(arch) {
-        .Ok(t) => t
-        .Err(e) => {
-            std.sys.Stdio.eprintln(e.reason)
-            fail Usage.InvalidTraining
-        }
-    }
+priv fn build_ptx_suite(target: ptx.Target, kind: str) -> Result<str, str> {
     let text: Result<str, ptx.Invalid> = match kind {
         "demo" => try ptx.demo_module(target)
         "gate" => try ptx.gate_module(target)
@@ -40,25 +27,69 @@ priv fn emit_ptx_main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoE
             ] {
                 match item {
                     .Ok(entry) => entries.push(entry.clone())
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln(e.reason)
-                        fail Usage.InvalidTraining
-                    }
+                    .Err(e) => return .Err(e.reason.clone())
                 }
             }
             Result.Ok(ptx.program(target, entries))
         }
-        _ => {
-            std.sys.Stdio.eprintln("unknown PTX suite '$kind' (expected demo, gate, embedding, embedding-bf16, or all)")
-            fail Usage.InvalidTraining
-        }
+        _ => return .Err("unknown PTX suite '$kind' (expected demo, gate, embedding, embedding-bf16, or all)")
     }
     match text {
-        .Ok(src) => std.sys.Stdio.write_out(src)?
+        .Ok(src) => .Ok(src)
+        .Err(e) => .Err(e.reason)
+    }
+}
+
+priv fn emit_ptx_main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage } {
+    let arch = std.sys.Env.arg(2) ?? "sm_80"
+    let kind = std.sys.Env.arg(3) ?? "demo"
+    if std.sys.Env.arg(4) is .Some(_) {
+        std.sys.Stdio.eprintln("usage: hemax emit ptx [sm_80|sm_89|sm_90|sm_90a|sm_100a|sm_120a|sm_121a] [demo|gate|embedding|embedding-bf16|all]")
+        fail Usage.InvalidTraining
+    }
+    let target = match ptx.parse_target(arch) {
+        .Ok(t) => t
         .Err(e) => {
             std.sys.Stdio.eprintln(e.reason)
             fail Usage.InvalidTraining
         }
+    }
+    match build_ptx_suite(target, kind) {
+        .Ok(src) => std.sys.Stdio.write_out(src)?
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail Usage.InvalidTraining
+        }
+    }
+}
+
+priv fn probe_audit_ptx() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, PjrtError } {
+    let arch = std.sys.Env.arg(2) ?? "sm_90"
+    let kind = std.sys.Env.arg(3) ?? "all"
+    if std.sys.Env.arg(4) is .Some(_) {
+        std.sys.Stdio.eprintln("usage: hemax probe audit-ptx [sm_80|sm_89|sm_90|sm_90a|sm_100a|sm_120a|sm_121a] [demo|gate|embedding|embedding-bf16|all]")
+        fail Usage.InvalidTraining
+    }
+    let target = match ptx.parse_target(arch) {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.reason)
+            fail Usage.InvalidTraining
+        }
+    }
+    let src = match build_ptx_suite(target, kind) {
+        .Ok(s) => move s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            fail Usage.InvalidTraining
+        }
+    }
+    let report = ptx.audit_module(src)
+    let out = std.json.encode(report)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    if !report.passed {
+        fail PjrtError.InvalidTrial
     }
 }
 

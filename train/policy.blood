@@ -435,6 +435,7 @@ priv fn next_policy_batch(p: hemax.Pjrt, mut actor: RolloutActor, state: Map<str
 }
 
 priv fn train_policy(e: Engine, actor_prog: hemax.PjrtProgram, p: hemax.Pjrt, r: Recipe, rl: Reinforcement, mut first: u64) -> Run needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.Malformed, std.json.Bad, StorageError, std.sys.IoError } {
+    defer { let _ = try p.keep(Map.new()) }
     let m = e.training.model
     let raw = std.sys.Fs.read_text(rl.tasks)?
     let data = std.json.decode<PolicyData>(raw)?

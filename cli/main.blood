@@ -24,6 +24,7 @@ Compiler artifacts, diagnostics, and low-level probes:
   emit <target> [JSON...]
   emit ptx [ARCH] [demo|gate|embedding|embedding-bf16|all]
   probe <target> [args...]
+  probe audit-ptx [ARCH] [demo|gate|embedding|embedding-bf16|all]
   probe ptx-cuda | native-ptx-cuda PJRT_DIR
 "#
 }
@@ -121,6 +122,10 @@ priv fn probe_main(name: str) needs { std.Unsafe, PjrtLib, PtxFfiLib, cuda.Drive
             defer close_pjrt(move p)
             native_ffi(p, library, if name == "native-ffi" { "cpu" } else { "cuda" })?
         }
+        return
+    }
+    if name == "audit-ptx" {
+        probe_audit_ptx()?
         return
     }
     if name == "ptx-cuda" {

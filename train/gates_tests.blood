@@ -43,3 +43,22 @@ test "step_metric_record populates core and aux fields" {
     assert rec.metrics.lookup("aux.kl") == .Some(0.02f32.to_f64())
     assert rec.metrics.lookup("aux.grad_norm") == .Some(1.2f32.to_f64())
 }
+
+test "evaluate_gates obeys min/max/delta inequalities across random trials" (_seed: u64, mut random: std.Tape) {
+    let base_v = (random.pick(200).to_f64() - 100.0) * 0.1
+    let cand_v = (random.pick(200).to_f64() - 100.0) * 0.1
+    let thresh = (random.pick(100).to_f64()) * 0.1
+    let cand: Map<str, f64> = Map.new()
+    cand.insert("m", cand_v)
+    let base: Map<str, f64> = Map.new()
+    base.insert("m", base_v)
+
+    let r_min = evaluate_gates([GateRule { metric: "m", mode: "min", threshold: thresh }], cand, base)
+    assert r_min.passed == (cand_v >= thresh)
+    let r_max = evaluate_gates([GateRule { metric: "m", mode: "max", threshold: thresh }], cand, base)
+    assert r_max.passed == (cand_v <= thresh)
+    let r_drop = evaluate_gates([GateRule { metric: "m", mode: "max_drop", threshold: thresh }], cand, base)
+    assert r_drop.passed == (base_v - cand_v <= thresh)
+    let r_inc = evaluate_gates([GateRule { metric: "m", mode: "max_increase", threshold: thresh }], cand, base)
+    assert r_inc.passed == (cand_v - base_v <= thresh)
+}

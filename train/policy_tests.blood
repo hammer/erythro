@@ -102,3 +102,30 @@ test "policy settings allow MoE, FSDP, KL, inner_epochs, and DPO" {
     bad_dpo.training.model.batch = 3
     assert bad_dpo.validation_error() is .Some(_)
 }
+
+test "group_advantages_stable satisfies zero-mean, finite, and clip invariants" (_seed: u64, mut random: std.Tape) {
+    let n = 2 + random.pick(12)
+    let offset = (random.pick(5).to_f64() - 2.0) * 1.0e8
+    let rewards: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        rewards.push(offset + (random.pick(41).to_f64() - 20.0) * 0.25)
+    }
+    let (unclipped, mixed) = group_advantages_stable(rewards, 1.0e-8, 0.0)
+    assert unclipped.len() == n
+    let sum = 0.0f64
+    for a in unclipped {
+        assert std.f32.is_finite(a)
+        sum += a.to_f64()
+    }
+    if !mixed {
+        for a in unclipped { assert a == 0.0f32 }
+    } else {
+        assert std.f64.abs(sum / n.to_f64()) < 1.0e-4
+    }
+    let clip = 1.0 + random.pick(4).to_f64() * 0.5
+    let (clipped, _) = group_advantages_stable(rewards, 1.0e-8, clip)
+    for a in clipped {
+        assert std.f32.is_finite(a)
+        assert std.f64.abs(a.to_f64()) <= clip + 1.0e-5
+    }
+}

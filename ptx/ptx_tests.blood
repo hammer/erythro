@@ -93,3 +93,37 @@ test "gate and embedding PTX modules declare all expected entry points" {
         assert demo.contains(".visible .entry $entry(")
     }
 }
+
+test "audit_module validates all built-in PTX modules and catches ABI or portability defects" {
+    for src in [demo_module(.Sm80)?, gate_module(.Sm90)?, embedding_module(.Sm89)?] {
+        let rep = audit_module(src)
+        assert rep.passed && rep.issues.is_empty() && !rep.entries.is_empty()
+        for e in rep.entries {
+            assert e.passed && e.param_count == e.loaded_params && e.has_ret
+        }
+    }
+    let broken_param = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry bad(.param .u64 a, .param .u64 unused) {\n    .reg .b64 %p;\n    ld.param.u64 %p, [a];\n    ret;\n}\n"
+    let rep1 = audit_module(broken_param)
+    assert !rep1.passed && rep1.entries.len() == 1 && !rep1.entries[0].passed
+
+    let broken_bf16 = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry bad_bf(.param .u64 a) {\n    .reg .b64 %p;\n    ld.param.u64 %p, [a];\n    cvt.f32.bf16 %f0, %bf;\n    ret;\n}\n"
+    let rep2 = audit_module(broken_bf16)
+    assert !rep2.passed && rep2.entries[0].has_forbidden_cvt_f32_bf16
+}
+
+test "audit_module passes for random valid Map PTX specs" (seed: u64, mut random: std.Tape) {
+    let inputs = 1 + random.pick(4)
+    let scalars = random.pick(3)
+    let bf16 = random.pick(2) == 1
+    let name = "k_$seed"
+    let entry = if bf16 {
+        map_bf16(Map { name, inputs, scalars, body: "mov.f32 %y, %x0;" })?
+    } else {
+        map_f32(Map { name, inputs, scalars, body: "mov.f32 %y, %x0;" })?
+    }
+    let rep = audit_module(program(.Sm90, [entry]))
+    assert rep.passed && rep.entries.len() == 1
+    assert rep.entries[0].param_count == inputs + 1 + scalars + 1
+    assert rep.entries[0].loaded_params == rep.entries[0].param_count
+    assert rep.entries[0].has_bounds_guard
+}

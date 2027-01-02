@@ -299,6 +299,7 @@ priv fn generate_kv_cached(
     compile_start: u64,
     mut rng: std.rand.Rng,
 ) -> GenerateReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, StorageError, std.Malformed, std.sys.IoError } {
+    defer { let _ = try p.keep(Map.new()) }
     let ctx_len = training.model.length
     let vocab = training.model.vocab
     let context = prompt_ids.clone()
@@ -416,6 +417,7 @@ priv fn generate_full_context(
     compile_start: u64,
     mut rng: std.rand.Rng,
 ) -> GenerateReport needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, StorageError, std.Malformed, std.sys.IoError } {
+    defer { let _ = try p.keep(Map.new()) }
     let ctx_len = training.model.length
     let vocab = training.model.vocab
     let context = prompt_ids.clone()

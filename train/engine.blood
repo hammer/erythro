@@ -423,6 +423,7 @@ priv fn start_state(e: Engine, p: hemax.Pjrt, r: Recipe, data_fp: str, seed: u64
 }
 
 priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, held: corpus.TokenBatch, data_fp: str, seed: u64, mut first: u64) -> Run needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, hemax.DataError, corpus.CorpusError, tokenizer.LoadError, std.json.Bad, StorageError, std.sys.IoError } {
+    defer { let _ = try p.keep(Map.new()) }
     let (key, start, state) = start_state(e, p, r, data_fp, seed)?
     let replay = open_replay(r.trial.replay_file, r.training.model)?
     let initial_replay_loss = e.replay_loss(p, state, replay)?
