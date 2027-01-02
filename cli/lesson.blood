@@ -1,0 +1,96 @@
+namespace hemax
+
+// Small graphs for docs/learn. Each has one FP32 input.
+priv fn lesson_step() -> Program needs { Trace } {
+    let w = input("weight", [], .F32)
+    let prediction = w.scale(2.0)
+    let error = prediction.shift(-6.0)
+    let loss = error.mul(error).scale(0.5)
+    let slope = grad(loss, [w])[0]
+    let next = w.sub(slope.scale(0.125))
+    let large = w.sub(slope.scale(0.75))
+    freeze([prediction.named("prediction"), loss.named("loss"), slope.named("gradient"),
+            next.named("next_weight"), large.named("large_step_weight")])
+}
+
+priv fn lesson_gate() -> Program needs { Trace } {
+    let x = input("x", [3, 1], .F32)
+    let hidden = x.concat(x.neg(), 1)
+    let down = scalar(1.0).expand([1, 2], [])
+    let plain = linear(hidden, down)
+    let curved = linear(hidden.silu(), down)
+    let gated = hidden.silu().mul(x.concat(x, 1))
+    freeze([hidden.named("hidden"), plain.named("plain"), curved.named("curved"),
+            linear(gated, down).named("gated")])
+}
+
+priv fn lesson_word() -> Program needs { Trace } {
+    let scores = input("scores", [1, 6], .F32)
+    let red = scalar(1.0).cast(.I32).reshape([1])
+    let loss = cross_entropy(scores, red, scalar(1.0).reshape([1]), 0.0)
+    freeze([scores.softmax().named("probabilities"), loss.named("loss"),
+            grad(loss, [scores])[0].named("gradient")])
+}
+
+priv fn lesson_head() -> Program needs { Trace } {
+    let v = input("values", [1, 5, 1, 1], .F32)
+    let segment = scalar(0.0).cast(.I32).expand([1, 5], [])
+    let prefix = causal_mask(segment, 0)
+    let recent = causal_mask(segment, 2)
+    let q = v.fill(1.0)
+    let k = v.fill(0.0)
+    freeze([attention(q, k, v, prefix, .F32).named("prefix"),
+            attention(q, k, v, recent, .F32).named("recent"),
+            attention(q, v, v, prefix, .F32).named("content")])
+}
+
+priv fn lesson_route() -> Program needs { Trace } {
+    let scores = input("scores", [1, 4], .F32)
+    let (ids, weights) = decoder_routes(scores, 2)
+    let (_, single) = decoder_routes(scores, 1)
+    // Give the four experts scalar outputs 10, 20, 30, 40 and the shared branch 1.
+    let values = ids.cast(.F32).shift(1.0).scale(10.0)
+    let mix = weights.mul(values).total().shift(1.0)
+    freeze([ids.cast(.F32).named("experts"), weights.named("weights"), mix.named("output"),
+            grad(mix, [scores])[0].named("gradient"), single.named("top_one_weight")])
+}
+
+fn lesson() needs { std.sys.Env, std.sys.Stdio, std.Unsafe, PjrtLib } fails { Usage, std.sys.IoError, std.json.Bad, PjrtError, std.Malformed } {
+    let name = std.sys.Env.arg(3) ?? ""
+    if std.sys.Env.arg(5) is .Some(_) {
+        std.sys.Stdio.eprintln("Pass the input as one quoted JSON array.")
+        fail Usage.InvalidTraining
+    }
+    let graph = provide { Trace.Local } {
+        let program = match name {
+            "step" => lesson_step()
+            "gate" => lesson_gate()
+            "word" => lesson_word()
+            "head" => lesson_head()
+            "route" => lesson_route()
+            _ => {
+                std.sys.Stdio.eprintln("usage: hemax probe lesson PJRT_DIR step|gate|word|head|route '[numbers]'")
+                fail Usage.UnknownProgram
+            }
+        }
+        program.lower()
+    }
+    let port = graph.inputs[0]
+    let values = std.json.decode<Vec<f32>>(std.sys.Env.arg(4) ?? "[]")?
+    if values.len() != volume(port.shape) {
+        std.sys.Stdio.eprintln("$name expected an array of length ${volume(port.shape)} for ${port.name}, received ${values.len()}")
+        fail Usage.InvalidTraining
+    }
+    provide { std.mem.Arena } {
+        let client = open_pjrt(std.sys.Env.arg(2) ?? "")?
+        defer close_pjrt(move client)
+        let program = client.prepare(graph)?
+        let feed: Map<str, u64> = Map.new()
+        feed.insert(port.name.clone(), client.put_f32(port.shape, values)?)
+        let result = client.execute(program, feed)?
+        for out in program.outputs {
+            let data = client.read_f32(get_buffer(result, out.name)?, out.shape)?
+            std.sys.Stdio.write_out("${out.name} = ${std.json.encode(data)}\n")?
+        }
+    }
+}

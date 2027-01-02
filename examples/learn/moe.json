@@ -1,0 +1,18 @@
+{
+  "training": {
+    "model": {
+      "batch": 2, "length": 5, "vocab": 6,
+      "width": 16, "layers": 1, "heads": 4, "kv_heads": 2,
+      "hidden": 8,
+      "variants": {"moe_experts": 4, "moe_top_k": 2, "moe_shared_hidden": 8}
+    },
+    "compute": "fp32", "audit": true, "z_loss": 0,
+    "optimizer": {"lr": 0.02, "warmup": 0, "min_ratio": 1, "decay": 0}
+  },
+  "trial": {
+    "steps": 24, "seeds": [17],
+    "sft_files": ["out/learn/train.jsonl", "out/learn/valid.jsonl"]
+  },
+  "validate_every": 6,
+  "checkpoint": "out/learn/moe.bin"
+}

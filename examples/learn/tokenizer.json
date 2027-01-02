@@ -1,0 +1,9 @@
+{
+  "version": "1.0",
+  "pre_tokenizer": {"type": "Whitespace"},
+  "model": {
+    "type": "WordLevel",
+    "vocab": {"<unk>": 0, "red": 1, "blue": 2, "dot": 3, "dash": 4, "?": 5},
+    "unk_token": "<unk>"
+  }
+}

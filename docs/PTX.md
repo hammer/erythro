@@ -12,6 +12,10 @@ CPU-only builds link no CUDA library and need no CUDA toolkit installed.
 | [`cuda/`](../cuda/) (`hemax_cuda`) | Lazy `dlopen("libcuda.so.1")` CUDA Driver API wrapper with linear `Context`, `Module`, `Buffer` handles, `cuModuleLoadDataEx` JIT error log capture, `cuFuncGetParamInfo` width validation, and `CU_LAUNCH_PARAM_BUFFER_POINTER` launches. | `cuda.DriverLib` (`libdl` only) |
 | [`pjrt/ptx_ffi.c`](../pjrt/ptx_ffi.c) & [`pjrt/ptx_ffi.blood`](../pjrt/ptx_ffi.blood) | In-process C11 XLA FFI trampoline (`0.4` ABI) that dispatches registered Blood-PTX kernels on XLA's `CUstream` with per-`CUcontext` `CUmodule` caching and runtime shape/dtype/alias checks. | `hemax.PtxFfiLib` (lazy `dlopen`) |
 
+## Audit generated PTX
+
+Run `./hemax probe audit-ptx sm_80 all` on CPU to inspect the built-in kernels. The [static audit](../ptx/audit.blood) checks parameter loads, returns, bounds checks or thread-count contracts and BF16 instruction portability. Inspect `passed` and each entry's `issues`. [The course exercise](learn/scale.md#inspect-a-gpu-kernel-from-your-cpu) shows how to read the report. Check numerical results and performance separately on hardware.
+
 ## Emit PTX offline (CPU or GPU)
 
 ```sh

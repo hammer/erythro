@@ -1,10 +1,12 @@
 # Hemax
 
-Hemax is a language model trainer and differentiable array compiler written in [Blood](https://blood-lang.org/). Train dense and mixture-of-experts (MoE) models through pretraining, long-context extension (LCE) and supervised fine-tuning (SFT). On small dense models, you can continue with **reinforcement learning (RL)** and replay the same sampled answers across GPU hosts.
+Hemax is a language model trainer and differentiable array compiler written in [Blood](https://blood-lang.org/). Train dense and mixture-of-experts (MoE) models through pretraining, long-context extension (LCE) and supervised fine-tuning (SFT). Continue with **reinforcement learning (RL)** from sampled answers or train on preference pairs. Both paths support dense and routed Llama decoders with optional fully sharded data parallelism (FSDP).
 
 Hemax grew out of [Marin’s Levanter experiments](https://github.com/marin-community/marin-logbooks/issues/230). The goal is to catch mistakes before a large training run. A lower loss on assistant responses can hide a drop in recall. An RL run can generate thousands of answers yet learn little if every answer to each prompt gets the same reward.
 
 With Hemax you can inspect the labels, gradients and optimizer state for one update, compare two recipes on the same data, and repeat the check across GPU hosts. The native trainer runs on CPUs and NVIDIA GPUs through [OpenXLA’s PJRT C API](docs/PJRT.md) without Python or JAX.
+
+**[Learn model training with Hemax](docs/learn/README.md)** · Start with one weight, then teach a transformer and a mixture of experts to remember the first word in a prompt. Eight hands-on chapters and an optional lesson on rewards and preferences run on CPU.
 
 ## What’s in the repository
 
@@ -24,7 +26,7 @@ Use a separate [training recipe](docs/TRAINING.md#extend-context-and-fine-tune) 
 1. **Pretrain** on a token stream and save a native checkpoint. Track held-out loss and, for MoE models, [expert assignments](docs/TRAINING.md#observe-expert-routing).
 2. **Extend context** by loading the pretrained weights with `warm_start`, increasing sequence length and adjusting the Llama rotary base if needed. Reduce the batch size to keep input tokens per update fixed. Check recall at both the original and extended lengths.
 3. **Fine-tune** on [tokenized conversations](docs/TRAINING.md#supervise-selected-tokens). Select targets with a binary `loss_mask` or supply `labels` with `-100` for ignored tokens. Prompts stay visible to attention. Hemax reports target counts and divides the loss by the total number of selected targets across devices.
-4. **Learn from rewards** with [group relative policy optimization (GRPO)](docs/TRAINING.md#learn-from-rewards). Sample several answers per prompt, score them and track how many actions carry a learning signal. Replay scored groups with their original log probabilities to test how policy lag affects the update.
+4. **Learn from rewards** with [group relative policy optimization (GRPO)](docs/TRAINING.md#learn-from-rewards). Sample several answers per prompt, score them and track how many actions carry a learning signal. Replay scored groups with their original log probabilities to test how policy lag affects the update. With labeled answer pairs, use [direct preference optimization (DPO)](docs/learn/preferences.md#supply-a-preference-pair).
 
 [`warm_start`](docs/TRAINING.md#transfer-a-checkpoint) transfers weights and starts a fresh optimizer and schedule. Use `resume` to recover the optimizer state and step after an interruption. On [multiple hosts](docs/TRAINING.md#multi-host-training), rank 0 can distribute checkpoints to peers without a shared filesystem.
 
@@ -71,6 +73,8 @@ curl -fsSL https://raw.githubusercontent.com/hammer/hemax/main/scripts/install_h
 | --- | --- |
 | What will the trainer execute? | `resolve` expands recipe defaults. [`plan RECIPE --explain`](docs/TRAINING.md#inspect-a-recipe-before-renting-a-gpu) shows tensor placements. `emit` exposes [compiler output](docs/VALIDATION.md#check-the-graph). |
 | Which tokens contribute to loss? | `audit-sft` detects duplicate special tokens, supervision after end-of-turn markers and fully masked rows. Inspect `supervised_targets` in the [training report](docs/TRAINING.md#read-the-result). |
+| Does the candidate meet a quality threshold? | [Set a gate on a paired comparison](docs/learn/scale.md#check-a-paired-comparison) or [stream step metrics](docs/learn/training.md#watch-the-run-and-set-a-pass-condition) during training. |
+| Does decoding agree with and without caching? | [Compare generated IDs](docs/learn/routing.md#can-the-decoder-reuse-its-work) for a list of prompts with `generate --same-output`. |
 | Where did two runs diverge? | `sample` captures an [instrumented CPU step](docs/TRAINING.md#locate-a-divergence-on-cpu). `diff` finds the first differing tensor and largest error in safetensors or NumPy files. |
 | Does the export preserve the chat format? | `export-check` audits weights, rotary settings, chat templates and stop IDs. Use `generate` for KV-cached decoding from a checkpoint or Hugging Face export. |
 

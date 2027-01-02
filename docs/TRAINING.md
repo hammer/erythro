@@ -151,6 +151,8 @@ Point a recipe at `manifest.json` (or `trial.token_files`) and enable `training.
 
 `generate` (and `generate-cuda`) loads either an exported Hugging Face directory (`--weights`, automatically reading `config.json` and `tokenizer.json`) or a Hemax checkpoint (`--recipe`, `--checkpoint`, `--tokenizer`). By default, generation traces a prefill program and a donated single-step KV-cache decode program covering GQA, RoPE offsets, causal and sliding-window masks, and DeepSeek MLA. Pass `--no-kv-cache` to recompute full-context logits at every step; short-convolution and key-offset MLA models fall back to full-context recomputation automatically. Use `./hemax tokenize path/to/tokenizer.json "sample text"` to inspect tokenization directly.
 
+Use [`--prompt-list` with a JSON array of strings](learn/routing.md#can-the-decoder-reuse-its-work) or pass `--check-parity` for one prompt to compare cached and full-context continuation IDs. `--same-output` fails on divergence. Use a cache-compatible model with caching enabled to exercise both paths.
+
 ## Extend context and fine-tune
 
 Use ordinary `train` or `train-cuda` recipes for each stage. [The delayed copy example](../examples/stages/prepare.py) puts a key at the beginning of each sequence and asks for it near the end. Pretraining uses 16 tokens per row. Long-context extension (LCE) uses 64 and cuts the batch from 32 to 8 to keep 512 input positions per update. Supervised fine-tuning (SFT) teaches a different response to a new instruction. Reinforcement learning (RL) rewards exact answers sampled from the fine-tuned policy. The optional `mixed` control branches from the LCE checkpoint and replaces one SFT row per batch with a base-task example.
@@ -212,13 +214,19 @@ Add this field to a training recipe with `warm_start` set to the SFT checkpoint.
 
 The tasks JSON has a `train` array and exactly one batch of `validation` records. Each record contains a nonempty tokenized prompt and its answer, for example `{"prompt":[5,21,0],"answer":[13,2]}`. Leave room for `max_tokens` after every prompt. Responses end at the first EOS, including EOS, or at the token limit. Omit `eos` for fixed-length responses. Training cycles through prompts in file order. Group draws use the full categorical distribution at temperature one. The seed, data seed, learner update and attempt determine the draw.
 
-Use one seed and one microbatch, with a dense unrolled decoder and built-in kernels. Set `training.z_loss` to zero. Leave prefetch, finite tracing, FSDP, expert parallelism, auxiliary loss and cuDNN attention off. Data parallelism can span hosts. Give every host the same tasks file. Rank zero samples and shares complete groups before the learner partitions rows. The sampler runs a full forward pass per generated position. Use it for small checks.
+Use one seed, one microbatch and an unrolled Llama decoder with built-in kernels. Both dense and routed models support data parallelism and FSDP. Set `training.z_loss` and `training.balance` to zero. Leave prefetch, finite tracing and expert parallelism off. Give every host the same tasks file. Rank zero samples and shares complete groups before the learner partitions rows. By default, [the sampler](../train/rollout.blood) reuses the prompt's key/value cache across the group when supported. Set `rl.kv_cache` to false to recompute full contexts.
 
-**Read the update.** Hemax uses a token-level GRPO objective. Center each reward and divide by the group’s population standard deviation. A constant-reward group has zero advantage. For each sampled action with advantage `A`, let `r = exp(learner_logp − behavior_logp)`. Minimize the negative sum of `min(r A, clip(r, 1 − clip_low, 1 + clip_high) A)` divided by the global count of generated actions. Defaults are 0.20 and 0.28. Prompt and padding positions carry zero weight. The objective uses the behavior policy directly, without a critic or reference-policy KL penalty.
+Choose `rl.reward` from `exact` (the default) and `token_share` (aligned matches divided by the longer length). The reported `greedy_accuracy` averages the chosen reward on greedy validation responses. Implement the [`Reward` trait](../train/reward.blood) in Blood for other scoring rules.
+
+**Read the update.** Hemax uses a token-level GRPO objective. Center each reward and divide by the group’s population standard deviation. A constant-reward group has zero advantage. For each sampled action with advantage `A`, let `r = exp(learner_logp − behavior_logp)`. Minimize the negative sum of `min(r A, clip(r, 1 − clip_low, 1 + clip_high) A)` divided by the global count of generated actions. Defaults are 0.20 and 0.28. Prompt and padding positions carry zero weight. Set `rl.adv_eps` for the minimum group standard deviation and `rl.adv_clip` for a symmetric bound on advantages (zero disables clipping). Positive `rl.kl_coef` adds a KL penalty against weights frozen at the start of the invocation. The default is zero. With `rl.inner_epochs` greater than one, each collected group batch feeds several optimizer updates. The report records the last update of each batch.
 
 - Track `rl.informative_actions / rl.sampled_actions` to include wasted draws. `rl.actions` counts the accepted batch including tied groups. `rl.reward` averages its completion rewards. `clip_fraction` counts the fraction of accepted actions whose surrogate was clipped.
 - `max_attempts` defaults to one. A larger value redraws the same prompts only when the entire online batch has zero advantage. This conditions the update on observing some reward variation. Exhaustion fails before Adam advances. `rl.attempts` and `rl.collection_ns` include retries. Collection time is separate from `update_ns`.
 - Keep the original tasks, RL settings and parent for `resume`. Restart uses the saved learner step to regenerate the next draw. See [the numerical and distributed checks](https://github.com/hammer/hemax/issues/35).
+
+#### Train on preference pairs
+
+Choose `rl.algorithm` as `dpo` for direct preference optimization. The [worked example](learn/preferences.md#supply-a-preference-pair) uses the same starting MoE as the GRPO lab. Supply a `preferences` array of tokenized `prompt`, `chosen` and `rejected` fields plus one disjoint validation batch in the tasks file. Leave `train` and `batches` out. Use an even batch size so chosen and rejected responses occupy adjacent rows. `rl.dpo_beta` scales the reference-relative margin. Check `dpo_margin` with `dpo_accuracy` because ties count as wins.
 
 #### Replay delayed groups
 
@@ -259,6 +267,8 @@ jq --arg tasks "$d/late.json" '.trial.steps=2 | .training.optimizer.warmup=0 |
 ```sh
 ./hemax compare .pjrt examples/recipes/compare.json
 ```
+
+[Acceptance gates](learn/scale.md#check-a-paired-comparison) apply `min`, `max`, `max_drop` or `max_increase` rules to metrics. `compare` checks paired means for loss and update time. `train` checks the last run, using its starting measurements as baselines where available. Set `fail_on_gate` to false to inspect failed checks in `gate_report` without failing the command. To stream training metrics, set [`metrics_file`](learn/training.md#watch-the-run-and-set-a-pass-condition) to a fresh JSONL path.
 
 Use `compare-cuda` for the CUDA backend. In the [example](../examples/recipes/compare.json), the candidate adds a load-balancing penalty. Give [compare](../train/compare.blood) two training configurations and a single trial. It validates both configurations before reading the data once, compiles both programs, then alternates which runs first for each seed. Only one training state is live at a time. Keep the batch size, sequence length and vocabulary identical. Different architectures may initialize parameters differently with the same seed.
 
