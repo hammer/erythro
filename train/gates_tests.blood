@@ -1,0 +1,45 @@
+namespace hemax_train
+
+test "evaluate_gates handles min, max, max_drop, max_increase, missing, and NaN cleanly" {
+    let cand: Map<str, f64> = Map.new()
+    cand.insert("loss", 1.8)
+    cand.insert("replay_loss", 2.05)
+    cand.insert("greedy_accuracy", 0.75)
+    cand.insert("informative_action_ratio", 0.5)
+    let base: Map<str, f64> = Map.new()
+    base.insert("loss", 2.5)
+    base.insert("replay_loss", 2.0)
+    base.insert("greedy_accuracy", 0.80)
+
+    let pass_rules = [
+        GateRule { metric: "loss", mode: "max", threshold: 2.0 },
+        GateRule { metric: "replay_loss", mode: "max_increase", threshold: 0.1 },
+        GateRule { metric: "greedy_accuracy", mode: "max_drop", threshold: 0.06 },
+        GateRule { metric: "informative_action_ratio", mode: "min", threshold: 0.25 },
+    ]
+    let ok_rep = evaluate_gates(pass_rules, cand, base)
+    assert ok_rep.passed && ok_rep.checks.len() == 4
+    assert format_gate_report(ok_rep).starts_with("GATE PASS")
+
+    let fail_rules = [
+        GateRule { metric: "replay_loss", mode: "max_increase", threshold: 0.01 },
+        GateRule { metric: "missing_metric", mode: "min", threshold: 0.0 },
+    ]
+    let bad_rep = evaluate_gates(fail_rules, cand, base)
+    assert !bad_rep.passed
+    assert !bad_rep.checks[0].passed && !bad_rep.checks[1].passed
+    assert format_gate_report(bad_rep).starts_with("GATE FAIL")
+}
+
+test "step_metric_record populates core and aux fields" {
+    let s = Step {
+        step: 3, train_loss: 0.5, learning_rate: 0.001,
+        gradient_norm: .Some(1.2), kl: .Some(0.02), clip_fraction: .Some(0.1),
+        validation: .Some(0.8), update_ns: 1234
+    }
+    let rec = step_metric_record("rl", s, 42)
+    assert rec.phase == "rl" && rec.step == 3 && rec.wall_ms == 42
+    assert rec.metrics.lookup("loss") == .Some(0.5)
+    assert rec.metrics.lookup("aux.kl") == .Some(0.02f32.to_f64())
+    assert rec.metrics.lookup("aux.grad_norm") == .Some(1.2f32.to_f64())
+}

@@ -492,6 +492,10 @@ priv fn train_policy(e: Engine, actor_prog: hemax.PjrtProgram, p: hemax.Pjrt, r:
                 item.validation = .Some(loss)
             }
             item.rl = .Some(PolicyStats { actions, informative_actions: actions })
+            if p.is_primary() && !r.metrics_file.is_empty() {
+                let wall_ms = (std.sys.Clock.now() - first) / 1000000
+                append_metric_jsonl(r.metrics_file, step_metric_record("dpo", item, wall_ms))?
+            }
             if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
                 save_state(r.checkpoint, key, i, p, e.update, state)?
             }
@@ -528,6 +532,10 @@ priv fn train_policy(e: Engine, actor_prog: hemax.PjrtProgram, p: hemax.Pjrt, r:
             b.stats.greedy_accuracy = .Some(greedy_accuracy(p, mut actor, state, pinned, m, rl, data.validation)?)
         }
         last_item.rl = .Some(b.stats.clone())
+        if p.is_primary() && !r.metrics_file.is_empty() {
+            let wall_ms = (std.sys.Clock.now() - first) / 1000000
+            append_metric_jsonl(r.metrics_file, step_metric_record("rl", last_item, wall_ms))?
+        }
         if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
             save_state(r.checkpoint, key, i, p, e.update, state)?
         }

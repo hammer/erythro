@@ -7,6 +7,9 @@ pub struct Comparison {
     baseline: hemax.Training
     candidate: hemax.Training
     trial: hemax.NativeTrial
+    @std.Json(omit_empty)
+    gates: Vec<GateRule> = []
+    fail_on_gate: bool = true
 }
 
 pub fn Comparison.validation_error(c: Comparison) -> Option<str> {
@@ -24,7 +27,8 @@ pub fn Comparison.validation_error(c: Comparison) -> Option<str> {
     let baseline = Recipe { training: c.baseline.clone(), trial: c.trial.clone() }
     if baseline.validation_error() is .Some(reason) { return .Some(reason.clone()) }
     let candidate = Recipe { training: c.candidate.clone(), trial: c.trial.clone() }
-    candidate.validation_error()
+    if candidate.validation_error() is .Some(reason) { return .Some(reason.clone()) }
+    gate_rules_error(c.gates)
 }
 
 @derive(std.Json)
@@ -52,6 +56,8 @@ pub struct ComparisonReport {
     mean_loss_delta: f64
     candidate_wins: u64
     ties: u64
+    @std.Json(omit_empty)
+    gate_report: Option<GateReport> = .None
     total_ns: u64
 }
 
@@ -100,8 +106,35 @@ pub fn compare(p: hemax.Pjrt, c: Comparison) -> ComparisonReport needs { std.Uns
         pairs.push(Pair { seed, candidate_first, baseline, candidate, loss_delta })
     }
     let mean_loss_delta = total / pairs.len().to_f64()
+    let gate_report: Option<GateReport> = if !c.gates.is_empty() && !pairs.is_empty() {
+        let base_map: Map<str, f64> = Map.new()
+        let cand_map: Map<str, f64> = Map.new()
+        let b_loss = 0.0f64
+        let c_loss = 0.0f64
+        let b_ns = 0.0f64
+        let c_ns = 0.0f64
+        for pair in pairs {
+            b_loss += pair.baseline.loss.to_f64()
+            c_loss += pair.candidate.loss.to_f64()
+            b_ns += pair.baseline.updates_ns.to_f64()
+            c_ns += pair.candidate.updates_ns.to_f64()
+        }
+        let n = pairs.len().to_f64()
+        base_map.insert("loss", b_loss / n)
+        cand_map.insert("loss", c_loss / n)
+        base_map.insert("updates_ns", b_ns / n)
+        cand_map.insert("updates_ns", c_ns / n)
+        cand_map.insert("mean_loss_delta", mean_loss_delta)
+        cand_map.insert("candidate_wins", candidate_wins.to_f64())
+        let gr = evaluate_gates(c.gates, cand_map, base_map)
+        if p.is_primary() && !gr.passed {
+            std.sys.Stdio.eprintln(format_gate_report(gr))
+            if c.fail_on_gate { fail hemax.PjrtError.InvalidTrial }
+        }
+        .Some(move gr)
+    } else { .None }
     ComparisonReport {
         baseline: base.plan, candidate: edit.plan, pairs, mean_loss_delta,
-        candidate_wins, ties, total_ns: std.sys.Clock.now() - begin
+        candidate_wins, ties, gate_report, total_ns: std.sys.Clock.now() - begin
     }
 }

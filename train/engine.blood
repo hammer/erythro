@@ -61,6 +61,8 @@ pub struct Run {
 pub struct Report {
     plan: Plan
     runs: Vec<Run>
+    @std.Json(omit_empty)
+    gate_report: Option<GateReport> = .None
     peak_bytes: Vec<u64>
     link_ns: u64
     prepare_ns: u64
@@ -479,6 +481,10 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
             item.validation = .Some(loss)
             item.replay_loss = e.replay_loss(p, state, replay)?
         }
+        if p.is_primary() && !r.metrics_file.is_empty() {
+            let wall_ms = (std.sys.Clock.now() - first) / 1000000
+            append_metric_jsonl(r.metrics_file, step_metric_record("train", item, wall_ms))?
+        }
         if !r.checkpoint.is_empty() && (i == r.end() || (r.save_every > 0 && i % r.save_every == 0)) {
             save_state(r.checkpoint, key, i, p, e.update, state)?
         }
@@ -519,6 +525,15 @@ pub fn train(p: hemax.Pjrt, r: Recipe, opened_at: u64) -> Report needs { std.Uns
         let .Some(actor) = engine.actor else { fail hemax.PjrtError.InvalidTrial }
         runs.push(train_policy(engine, actor, p, r, rl, mut first)?)
     }
+    let gate_report: Option<GateReport> = if !r.gates.is_empty() && !runs.is_empty() {
+        let (cand, base) = run_metric_maps(runs[runs.len() - 1])
+        let gr = evaluate_gates(r.gates, cand, base)
+        if p.is_primary() && !gr.passed {
+            std.sys.Stdio.eprintln(format_gate_report(gr))
+            if r.fail_on_gate { fail hemax.PjrtError.InvalidTrial }
+        }
+        .Some(move gr)
+    } else { .None }
     let peak_bytes = if r.profile_memory { p.peak_bytes(p.local_devices())? } else { [] }
-    Report { plan: engine.plan, runs, peak_bytes, link_ns: engine.link_ns, prepare_ns: engine.prepare_ns, first_update_ns: first - opened_at, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
+    Report { plan: engine.plan, runs, gate_report, peak_bytes, link_ns: engine.link_ns, prepare_ns: engine.prepare_ns, first_update_ns: first - opened_at, trace_compile_ns, total_ns: std.sys.Clock.now() - begin }
 }

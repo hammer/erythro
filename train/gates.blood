@@ -1,0 +1,265 @@
+namespace hemax_train
+
+/// Declarative acceptance gate checked against run or comparison metrics.
+/// `mode` must be `"min"`, `"max"`, `"max_drop"`, or `"max_increase"`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GateRule {
+    pub metric: str
+    pub mode: str
+    pub threshold: f64
+}
+
+@derive(std.Json)
+pub struct GateCheckResult {
+    pub metric: str
+    pub mode: str
+    pub passed: bool
+    pub candidate: f64
+    pub reference: f64
+    pub delta: f64
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct GateReport {
+    pub passed: bool
+    pub checks: Vec<GateCheckResult>
+}
+
+/// Streaming per-step JSONL metric record with core and `aux.*` scalars.
+@derive(std.Json)
+pub struct MetricRecord {
+    pub phase: str
+    pub step: u64
+    pub wall_ms: u64
+    pub metrics: Map<str, f64>
+}
+
+pub fn gate_rules_error(rules: [GateRule]) -> Option<str> {
+    for rule in rules {
+        if rule.metric.is_empty() { return .Some("gate rule metric must be non-empty") }
+        if !(rule.mode is "min" | "max" | "max_drop" | "max_increase") {
+            return .Some("gate rule mode '${rule.mode}' must be 'min', 'max', 'max_drop', or 'max_increase'")
+        }
+        if !std.f64.is_finite(rule.threshold) {
+            return .Some("gate rule threshold for '${rule.metric}' must be finite")
+        }
+    }
+    .None
+}
+
+/// Evaluate every `GateRule` against `candidate` and `baseline` metric maps.
+/// Missing metrics or non-finite values fail cleanly without trapping.
+pub fn evaluate_gates(rules: [GateRule], candidate: Map<str, f64>, baseline: Map<str, f64>) -> GateReport {
+    let checks: Vec<GateCheckResult> = Vec.with_capacity(rules.len())
+    let all_passed = true
+    for rule in rules {
+        if !std.f64.is_finite(rule.threshold) {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                candidate: 0.0, reference: 0.0, delta: 0.0, message: "gate threshold is not finite"
+            })
+            continue
+        }
+        let .Some(cand_v) = candidate.lookup(rule.metric) else {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                candidate: 0.0, reference: rule.threshold, delta: 0.0, message: "missing candidate metric"
+            })
+            continue
+        }
+        if !std.f64.is_finite(cand_v) {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                candidate: 0.0, reference: rule.threshold, delta: 0.0, message: "candidate metric is not finite"
+            })
+            continue
+        }
+        if rule.mode == "min" {
+            let delta = cand_v - rule.threshold
+            let ok = cand_v >= rule.threshold
+            if !ok { all_passed = false }
+            let op = if ok { ">=" } else { "<" }
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: ok,
+                candidate: cand_v, reference: rule.threshold, delta,
+                message: "candidate=$cand_v $op min=${rule.threshold} (delta=$delta)"
+            })
+        } else if rule.mode == "max" {
+            let delta = cand_v - rule.threshold
+            let ok = cand_v <= rule.threshold
+            if !ok { all_passed = false }
+            let op = if ok { "<=" } else { ">" }
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: ok,
+                candidate: cand_v, reference: rule.threshold, delta,
+                message: "candidate=$cand_v $op max=${rule.threshold} (delta=$delta)"
+            })
+        } else if rule.mode == "max_drop" {
+            let .Some(base_v) = baseline.lookup(rule.metric) else {
+                all_passed = false
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                    candidate: cand_v, reference: 0.0, delta: 0.0, message: "missing baseline metric"
+                })
+                continue
+            }
+            if !std.f64.is_finite(base_v) {
+                all_passed = false
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                    candidate: cand_v, reference: 0.0, delta: 0.0, message: "baseline metric is not finite"
+                })
+                continue
+            }
+            let drop = base_v - cand_v
+            let ok = drop <= rule.threshold
+            if !ok { all_passed = false }
+            let op = if ok { "<=" } else { ">" }
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: ok,
+                candidate: cand_v, reference: base_v, delta: cand_v - base_v,
+                message: "drop=$drop $op max_drop=${rule.threshold} (cand=$cand_v, base=$base_v)"
+            })
+        } else if rule.mode == "max_increase" {
+            let .Some(base_v) = baseline.lookup(rule.metric) else {
+                all_passed = false
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                    candidate: cand_v, reference: 0.0, delta: 0.0, message: "missing baseline metric"
+                })
+                continue
+            }
+            if !std.f64.is_finite(base_v) {
+                all_passed = false
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                    candidate: cand_v, reference: 0.0, delta: 0.0, message: "baseline metric is not finite"
+                })
+                continue
+            }
+            let inc = cand_v - base_v
+            let ok = inc <= rule.threshold
+            if !ok { all_passed = false }
+            let op = if ok { "<=" } else { ">" }
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: ok,
+                candidate: cand_v, reference: base_v, delta: inc,
+                message: "increase=$inc $op max_increase=${rule.threshold} (cand=$cand_v, base=$base_v)"
+            })
+        } else {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone(), mode: rule.mode.clone(), passed: false,
+                candidate: cand_v, reference: rule.threshold, delta: 0.0, message: "unknown gate mode '${rule.mode}'"
+            })
+        }
+    }
+    GateReport { passed: all_passed, checks }
+}
+
+pub fn format_gate_report(r: GateReport) -> str {
+    let out = if r.passed { "GATE PASS" } else { "GATE FAIL" }
+    for c in r.checks {
+        let tag = if c.passed { "PASS" } else { "FAIL" }
+        out.push("\n  [$tag] ${c.metric}: ${c.message}")
+    }
+    out
+}
+
+/// Extract candidate and initial/baseline metric maps from a completed `Run`.
+pub fn run_metric_maps(run: Run) -> (Map<str, f64>, Map<str, f64>) {
+    let cand: Map<str, f64> = Map.new()
+    let base: Map<str, f64> = Map.new()
+    cand.insert("loss", run.loss.to_f64())
+    base.insert("loss", run.initial_loss.to_f64())
+    cand.insert("initial_loss", run.initial_loss.to_f64())
+    cand.insert("loss_delta", (run.loss - run.initial_loss).to_f64())
+    if run.initial_replay_loss is .Some(init_r) {
+        base.insert("replay_loss", init_r.to_f64())
+        cand.insert("initial_replay_loss", init_r.to_f64())
+    }
+    if run.initial_greedy_accuracy is .Some(init_acc) {
+        base.insert("greedy_accuracy", init_acc.to_f64())
+        cand.insert("initial_greedy_accuracy", init_acc.to_f64())
+    }
+    let skipped = 0u64
+    let max_grad = 0.0f64
+    let has_grad = false
+    let sum_ns = 0u64
+    let max_ns = 0u64
+    let total_inf = 0u64
+    let total_sampled = 0u64
+    for s in run.steps {
+        sum_ns += s.update_ns
+        if s.update_ns > max_ns { max_ns = s.update_ns }
+        if s.skipped_nonfinite == .Some(true) { skipped += 1 }
+        if s.gradient_norm is .Some(gn) {
+            let v = gn.to_f64()
+            if !has_grad || v > max_grad { max_grad = v; has_grad = true }
+        }
+        if s.replay_loss is .Some(rl) { cand.insert("replay_loss", rl.to_f64()) }
+        if s.kl is .Some(kl) { cand.insert("kl", kl.to_f64()) }
+        if s.clip_fraction is .Some(cf) { cand.insert("clip_fraction", cf.to_f64()) }
+        if s.dpo_accuracy is .Some(da) { cand.insert("dpo_accuracy", da.to_f64()) }
+        if s.dpo_margin is .Some(dm) { cand.insert("dpo_margin", dm.to_f64()) }
+        if s.rl is .Some(ps) {
+            cand.insert("rl_reward", ps.reward.to_f64())
+            total_inf += ps.informative_actions
+            let denom = if ps.sampled_actions > 0 { ps.sampled_actions } else { ps.actions }
+            total_sampled += denom
+            if ps.greedy_accuracy is .Some(ga) { cand.insert("greedy_accuracy", ga.to_f64()) }
+        }
+    }
+    if !run.steps.is_empty() {
+        let last = run.steps[run.steps.len() - 1]
+        cand.insert("train_loss", last.train_loss.to_f64())
+        cand.insert("mean_update_ns", sum_ns.to_f64() / run.steps.len().to_f64())
+        cand.insert("max_update_ns", max_ns.to_f64())
+    }
+    if has_grad { cand.insert("max_grad_norm", max_grad) }
+    cand.insert("skipped_nonfinite_steps", skipped.to_f64())
+    if total_sampled > 0 {
+        cand.insert("informative_action_ratio", total_inf.to_f64() / total_sampled.to_f64())
+    }
+    (move cand, move base)
+}
+
+/// Convert a single `Step` into a streaming JSONL `MetricRecord` with `aux.*` scalars.
+pub fn step_metric_record(phase: str, s: Step, wall_ms: u64) -> MetricRecord {
+    let m: Map<str, f64> = Map.new()
+    m.insert("loss", s.train_loss.to_f64())
+    m.insert("lr", s.learning_rate.to_f64())
+    m.insert("update_ns", s.update_ns.to_f64())
+    if s.skipped_nonfinite == .Some(true) { m.insert("aux.skipped_nonfinite", 1.0) }
+    if s.gradient_norm is .Some(gn) { m.insert("aux.grad_norm", gn.to_f64()) }
+    if s.clip_scale is .Some(cs) { m.insert("aux.clip_scale", cs.to_f64()) }
+    if s.clip_fraction is .Some(cf) { m.insert("aux.clip_fraction", cf.to_f64()) }
+    if s.kl is .Some(kl) { m.insert("aux.kl", kl.to_f64()) }
+    if s.dpo_accuracy is .Some(da) { m.insert("aux.dpo_accuracy", da.to_f64()) }
+    if s.dpo_margin is .Some(dm) { m.insert("aux.dpo_margin", dm.to_f64()) }
+    if s.validation is .Some(v) { m.insert("aux.validation", v.to_f64()) }
+    if s.replay_loss is .Some(rl) { m.insert("aux.replay_loss", rl.to_f64()) }
+    if s.rl is .Some(ps) {
+        m.insert("aux.rl_reward", ps.reward.to_f64())
+        let denom = if ps.sampled_actions > 0 { ps.sampled_actions } else { ps.actions }
+        if denom > 0 {
+            m.insert("aux.informative_action_ratio", ps.informative_actions.to_f64() / denom.to_f64())
+        }
+        if ps.greedy_accuracy is .Some(ga) { m.insert("aux.greedy_accuracy", ga.to_f64()) }
+    }
+    MetricRecord { phase: phase.clone(), step: s.step, wall_ms, metrics: move m }
+}
+
+priv fn append_metric_jsonl(path: str, rec: MetricRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let line = std.json.encode(rec)
+    line.push("\n")
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}

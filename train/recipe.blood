@@ -24,6 +24,11 @@ pub struct Recipe {
     rl: Option<Reinforcement> = .None
     profile_memory: bool = false
     routes: str = ""
+    @std.Json(omit_empty)
+    metrics_file: str = ""
+    @std.Json(omit_empty)
+    gates: Vec<GateRule> = []
+    fail_on_gate: bool = true
 }
 
 pub fn Recipe.end(r: Recipe) -> u64 {
@@ -47,6 +52,7 @@ pub fn Recipe.validation_error(r: Recipe) -> Option<str> {
     if r.skip_nonfinite && r.training.donate {
         return .Some("skip_nonfinite requires training.donate=false so pre-update state remains live")
     }
+    if gate_rules_error(r.gates) is .Some(reason) { return .Some(reason) }
     if !r.export_hf.is_empty() {
         let exportable = r.training.model.deepseek is .Some(_) || r.training.model.is_hf_llama()
         if r.trial.seeds.len() != 1 || !exportable || r.training.scan_layers {

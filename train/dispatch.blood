@@ -130,7 +130,18 @@ priv fn dispatch_command(command: str) needs { std.Unsafe, hemax.PjrtLib, hemax.
                 hemax.open_cpu_mesh(dir, 1)?
             }
             defer hemax.close_pjrt(move p)
-            let output = std.json.encode(generate(p, req)?)
+            let output = if !req.prompt_list.is_empty() || req.check_parity {
+                let rep = generate_batch_parity(p, req)?
+                let encoded = std.json.encode(rep)
+                if req.same_output && !rep.all_exact {
+                    std.sys.Stdio.write_out(encoded)?
+                    std.sys.Stdio.eprintln("generate: KV-cached continuation diverged from full-context decoding")
+                    fail hemax.PjrtError.InvalidTrial
+                }
+                move encoded
+            } else {
+                std.json.encode(generate(p, req)?)
+            }
             std.sys.Stdio.write_out(output)?
         }
         return
