@@ -7,6 +7,7 @@ pub struct Engine {
     update: hemax.PjrtProgram
     scorer: hemax.PjrtProgram
     priv actor: Option<hemax.PjrtProgram> = .None
+    priv ref_scorer: Option<hemax.PjrtProgram> = .None
     link_ns: u64
     prepare_ns: u64
     priv update_sites: Vec<str>
@@ -22,6 +23,14 @@ pub struct Step {
     rl: Option<PolicyStats> = .None
     @std.Json(omit_empty)
     clip_fraction: Option<f32> = .None
+    @std.Json(omit_empty)
+    kl: Option<f32> = .None
+    @std.Json(omit_empty)
+    dpo_accuracy: Option<f32> = .None
+    @std.Json(omit_empty)
+    dpo_margin: Option<f32> = .None
+    @std.Json(omit_empty)
+    skipped_nonfinite: Option<bool> = .None
     train_loss: f32
     learning_rate: f32
     gradient_norm: Option<f32> = .None
@@ -68,7 +77,10 @@ pub fn check_recipe(r: Recipe) needs { std.sys.Stdio } fails { hemax.PjrtError }
 }
 
 priv fn update_graph(r: Recipe) -> (hemax.Artifact, Vec<str>) needs { hemax.Trace } {
-    if r.rl is .Some(rl) { return (r.training.policy_update(rl.clip_low, rl.clip_high), []) }
+    if r.rl is .Some(rl) {
+        if rl.algorithm == "dpo" { return (r.training.dpo_update(rl.dpo_beta), []) }
+        return (r.training.policy_update(rl.clip_low, rl.clip_high, rl.kl_coef), [])
+    }
     if r.check_finite { return r.training.checked_update() }
     (r.training.compile(), [])
 }
@@ -95,13 +107,20 @@ pub fn prepare(p: hemax.Pjrt, r: Recipe) -> Engine needs { std.sys.Clock, std.Un
     let scorer = p.prepare_with(evaluation, r.training.autotune)?
     let prepare_ns = update_ns + (std.sys.Clock.now() - score_start)
     let actor: Option<hemax.PjrtProgram> = .None
-    if r.rl is .Some(_) {
+    let ref_scorer: Option<hemax.PjrtProgram> = .None
+    if r.rl is .Some(rl) {
         let graph = provide { hemax.Trace.Local } { r.training.rollout_logits() }
         let start_actor = std.sys.Clock.now()
         actor = .Some(p.prepare_with(graph, r.training.autotune)?)
         prepare_ns += std.sys.Clock.now() - start_actor
+        if rl.kl_coef > 0.0 || rl.algorithm == "dpo" {
+            let ref_graph = provide { hemax.Trace.Local } { r.training.sequence_logprobs() }
+            let start_ref = std.sys.Clock.now()
+            ref_scorer = .Some(p.prepare_with(ref_graph, r.training.autotune)?)
+            prepare_ns += std.sys.Clock.now() - start_ref
+        }
     }
-    Engine { training: r.training.clone(), plan, update, scorer, actor, update_sites, score_sites, link_ns, prepare_ns }
+    Engine { training: r.training.clone(), plan, update, scorer, actor, ref_scorer, update_sites, score_sites, link_ns, prepare_ns }
 }
 
 priv fn scalar(p: hemax.Pjrt, result: Map<str, u64>, name: str) -> f32 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
@@ -267,12 +286,16 @@ priv struct LocalShardPlan {
 pub fn Engine.advance(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let staged: Map<str, u64> = Map.new()
     let plan = LocalShardPlan { expected_rows: e.training.model.batch }
-    advance_staged(e, p, mut state, batch, step, routes, mut staged, .None, plan)?
+    advance_staged_keeping(e, p, mut state, batch, step, routes, mut staged, .None, plan, [], false)?
+}
+
+priv fn advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>, shard: LocalShardPlan) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+    advance_staged_keeping(e, p, mut state, batch, step, routes, mut staged, following, shard, [], false)?
 }
 
 // At most one update is in flight. The next batch may upload while it runs,
 // but no donated state can be inspected until the completion event is ready.
-priv fn advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>, shard: LocalShardPlan) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
+priv fn advance_staged_keeping(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch: corpus.TokenBatch, step: u64, routes: str, mut staged: Map<str, u64>, following: Option<corpus.TokenBatch>, shard: LocalShardPlan, pinned: [u64], skip_nonfinite: bool) -> Step needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { hemax.PjrtError, StorageError, std.sys.IoError } {
     let m = e.training.model
     if batch.tokens.len() != shard.expected_rows * m.input_length() || e.training.trace_routes != !routes.is_empty() {
         fail hemax.PjrtError.InvalidFeed
@@ -312,11 +335,33 @@ priv fn advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch
     }
     let result = p.finish(move pending)?
     if !e.update_sites.is_empty() { hemax.check_numerics(p, result, e.update_sites, "step $step")? }
-    let train_loss = checked_loss(p, result)?
+    let raw_loss = p.read_f32(hemax.get_buffer(result, "loss")?, [])?[0]
+    let raw_grad_norm: Option<f32> = if result.lookup("grad_norm") is .Some(gb) {
+        .Some(p.read_f32(gb, [])?[0])
+    } else { .None }
+    let bad_loss = !std.f32.is_finite(raw_loss)
+    let bad_grad = match raw_grad_norm { .Some(g) => !std.f32.is_finite(g), .None => false }
+    if bad_loss || bad_grad {
+        if skip_nonfinite && !e.training.donate {
+            let lr_val = p.read_f32(hemax.get_buffer(result, "lr")?, [])?[0]
+            let update_ns = std.sys.Clock.now() - begin
+            keep_map_and_pinned(p, state, pinned)?
+            return Step {
+                step, train_loss: 0.0, learning_rate: if std.f32.is_finite(lr_val) { lr_val } else { 0.0 },
+                skipped_nonfinite: .Some(true), update_ns
+            }
+        }
+        std.sys.Stdio.eprintln(if bad_loss { "nonfinite loss" } else { "nonfinite grad_norm" })
+        fail hemax.PjrtError.InvalidTrial
+    }
+    let train_loss = raw_loss
     if scalar(p, result, "step")? != step.to_f32() { fail StorageError.InvalidState }
     let learning_rate = scalar(p, result, "lr")?
-    let gradient_norm: Option<f32> = if result.lookup("grad_norm") is .Some(_) { .Some(scalar(p, result, "grad_norm")?) } else { .None }
+    let gradient_norm = raw_grad_norm
     let clip_fraction: Option<f32> = if result.lookup("clip_fraction") is .Some(_) { .Some(scalar(p, result, "clip_fraction")?) } else { .None }
+    let kl: Option<f32> = if result.lookup("kl") is .Some(_) { .Some(scalar(p, result, "kl")?) } else { .None }
+    let dpo_accuracy: Option<f32> = if result.lookup("dpo_accuracy") is .Some(_) { .Some(scalar(p, result, "dpo_accuracy")?) } else { .None }
+    let dpo_margin: Option<f32> = if result.lookup("dpo_margin") is .Some(_) { .Some(scalar(p, result, "dpo_margin")?) } else { .None }
     let update_ns = std.sys.Clock.now() - begin
     // Reuse the scalar already read for reporting. No extra device transfer.
     let clip_scale: Option<f32> = .None
@@ -325,8 +370,8 @@ priv fn advance_staged(e: Engine, p: hemax.Pjrt, mut state: Map<str, u64>, batch
         clip_scale = .Some(if norm > limit { limit / norm } else { 1.0 })
     }
     if e.training.trace_routes { dump_routes_step(p, m, e.training.microbatches, result, trace_path(routes, step), step)? }
-    advance_with_batch(p, mut state, result, staged)?
-    Step { step, train_loss, learning_rate, gradient_norm, clip_scale, clip_fraction, update_ns }
+    advance_with_batch_keeping(p, mut state, result, staged, pinned)?
+    Step { step, train_loss, learning_rate, gradient_norm, clip_scale, clip_fraction, kl, dpo_accuracy, dpo_margin, update_ns }
 }
 
 pub fn Engine.evaluate(e: Engine, p: hemax.Pjrt, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
@@ -424,7 +469,7 @@ priv fn train_seed(e: Engine, p: hemax.Pjrt, r: Recipe, source: BatchSource, hel
         } else {
             .None
         }
-        let item = advance_staged(e, p, mut state, current, i, r.routes, mut staged, following, shard_plan)?
+        let item = advance_staged_keeping(e, p, mut state, current, i, r.routes, mut staged, following, shard_plan, [], r.skip_nonfinite)?
         if source is .Supervised(train, _) {
             item.supervised_targets = .Some(train.targets(i - 1))
         }

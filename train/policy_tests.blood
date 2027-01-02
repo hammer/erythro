@@ -46,3 +46,59 @@ test "a learner refuses stale, future, partial and misaligned groups" {
         assert bad is .None
     }
 }
+
+test "shift_scale_stats preserves precision under large reward offsets and adv_clip" {
+    let offset = [1000000000.0f64, 1000000002.0f64]
+    let (advs, mixed) = group_advantages_stable(offset, 1.0e-8, 0.0)
+    assert mixed
+    assert std.f32.abs(advs[0] + 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(advs[1] - 1.0f32) < 1.0e-5f32
+
+    let skewed = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]
+    let (clipped, mixed2) = group_advantages_stable(skewed, 1.0e-8, 1.5)
+    assert mixed2
+    assert clipped[7] == 1.5f32
+
+    let flat = [5.0f64, 5.0, 5.0, 5.0]
+    let (zeros, mixed3) = group_advantages_stable(flat, 1.0e-8, 2.0)
+    assert !mixed3
+    for a in zeros { assert a == 0.0f32 }
+}
+
+test "Reward trait implementations and LengthPenalized wrapper" {
+    assert score_with(ExactAnswer {}, [1, 2], [3, 4], [3, 4]) == 1.0f32
+    assert score_with(ExactAnswer {}, [1, 2], [3, 4], [3, 5]) == 0.0f32
+    assert score_with(TokenShare {}, [1, 2], [3, 4], [3, 5]) == 0.5f32
+    let wrapped = LengthPenalized { inner: ExactAnswer {}, target_len: 2, penalty_per_token: 0.25 }
+    assert score_with(wrapped, [1], [3, 4], [3, 4]) == 1.0f32
+    let over = LengthPenalized { inner: TokenShare {}, target_len: 1, penalty_per_token: 0.1 }
+    assert std.f32.abs(score_with(over, [1], [3, 4], [3, 4]) - 0.9f32) < 1.0e-6f32
+}
+
+test "policy settings allow MoE, FSDP, KL, inner_epochs, and DPO" {
+    let r = Recipe {}
+    r.training.z_loss = 0.0
+    r.training.model.batch = 4
+    r.training.model.length = 8
+    r.training.model.variants.moe_experts = 4
+    r.training.model.variants.moe_top_k = 2
+    r.training.trace_routes = true
+    r.routes = "routes"
+    r.training.fsdp = true
+    r.training.axes = [hemax.Axis { name: "data", size: 2 }]
+    r.rl = .Some(Reinforcement {
+        tasks: "tasks.json", group_size: 2, max_tokens: 3, kl_coef: 0.05, inner_epochs: 2, adv_clip: 3.0, reward: "token_share"
+    })
+    assert r.validation_error() is .None
+
+    let dpo_r = Recipe {}
+    dpo_r.training.z_loss = 0.0
+    dpo_r.training.model.batch = 4
+    dpo_r.training.model.length = 8
+    dpo_r.rl = .Some(Reinforcement { tasks: "prefs.json", algorithm: "dpo", dpo_beta: 0.2 })
+    assert dpo_r.validation_error() is .None
+
+    let bad_dpo = dpo_r.clone()
+    bad_dpo.training.model.batch = 3
+    assert bad_dpo.validation_error() is .Some(_)
+}

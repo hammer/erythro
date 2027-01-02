@@ -39,7 +39,7 @@ pub struct Training {
 }
 
 pub fn batch_input(name: str) -> bool {
-    name is "tokens" | "weights" | "segments" | "behavior" | "advantage"
+    name is "tokens" | "weights" | "segments" | "behavior" | "advantage" | "reference" | "positions"
 }
 
 fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
@@ -52,6 +52,10 @@ fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
         return [c.batch_axis.clone(), "", ""]
     }
     if name is "hidden" | "dx" { return [c.batch_axis.clone(), "", ""] }
+    if name is "logits" | "logprobs" {
+        if rank == 2 { return [c.batch_axis.clone(), ""] }
+        return [c.batch_axis.clone(), "", ""]
+    }
     if name.contains(".mlp.experts.") {
         let dims: Vec<str> = Vec.filled(rank, "")
         let exp_dim = if c.scan_layers && rank == 4 { 1u64 } else { 0u64 }
@@ -62,6 +66,8 @@ fn Training.placement(c: Training, name: str, rank: u64) -> Vec<str> {
         }
         return dims
     }
+    if name.starts_with("cache.layers.") { return Vec.filled(rank, "") }
+    if name == "pos" && rank == 0 { return [] }
     if rank == 4 { return [c.batch_axis.clone(), "", "", ""] }
     if rank == 0 { return [] }
     if rank == 1 { return [""] }
@@ -135,8 +141,12 @@ pub fn Training.compile(c: Training) -> Artifact needs { Trace } {
     lower_training(c, training_program(c, .Update))
 }
 
-pub fn Training.policy_update(c: Training, low: f32, high: f32) -> Artifact needs { Trace } {
-    lower_training(c, training_program(c, .Policy(low, high)))
+pub fn Training.policy_update(c: Training, low: f32, high: f32, kl_coef: f32) -> Artifact needs { Trace } {
+    lower_training(c, training_program(c, .Policy(low, high, kl_coef)))
+}
+
+pub fn Training.dpo_update(c: Training, beta: f32) -> Artifact needs { Trace } {
+    lower_training(c, training_program(c, .Dpo(beta)))
 }
 
 fn Training.batch_axis_spec(c: Training) -> Option<Axis> {

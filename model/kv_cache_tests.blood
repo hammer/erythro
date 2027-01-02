@@ -41,3 +41,29 @@ test "kv cache supports DeepSeek MLA and rejects short-conv or key-offset varian
     let key_off = Training { model: Llama { variants: Variants { mla_key_offset: true } } }
     assert !key_off.supports_kv_cache()
 }
+
+test "batched rollout KV cache, sequence_logprobs, KL policy, and DPO trace with MoE and FSDP" {
+    let m = Llama {
+        batch: 4, length: 8, vocab: 32, width: 16, hidden: 16, layers: 2, heads: 2, kv_heads: 2,
+        variants: Variants { moe_experts: 4, moe_top_k: 2 }
+    }
+    let c = Training { compute: "fp32", z_loss: 0.0, fsdp: true, axes: [Axis { name: "data", size: 2 }], model: m }
+    let pre = provide { Trace.Local } { c.rollout_prefill(3) }
+    let dec = provide { Trace.Local } { c.rollout_decode_step(2) }
+    assert pre.outputs[0].shape == [1, 1, 32]
+    assert dec.outputs[0].shape == [2, 1, 32]
+    assert dec.outputs[1].shape == [2, 8, 2, 8]
+
+    let seq_lp = provide { Trace.Local } { c.sequence_logprobs() }
+    assert seq_lp.outputs.len() == 1 && seq_lp.outputs[0].name == "logprobs" && seq_lp.outputs[0].shape == [4, 8]
+
+    let kl_art = provide { Trace.Local } { c.policy_update(0.2, 0.28, 0.05) }
+    let has_ref = for p in kl_art.inputs { if p.name == "reference" { break true } } else { false }
+    let has_kl = for p in kl_art.outputs { if p.name == "kl" { break true } } else { false }
+    assert has_ref && has_kl
+
+    let dpo_art = provide { Trace.Local } { c.dpo_update(0.1) }
+    let has_dpo_acc = for p in dpo_art.outputs { if p.name == "dpo_accuracy" { break true } } else { false }
+    let has_dpo_margin = for p in dpo_art.outputs { if p.name == "dpo_margin" { break true } } else { false }
+    assert has_dpo_acc && has_dpo_margin
+}

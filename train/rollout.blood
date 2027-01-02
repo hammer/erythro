@@ -3,22 +3,177 @@ namespace hemax_train
 @derive(Copy)
 priv enum Sampling { Greedy, Group(u64) }
 
-// Keep prompts and the verifier on the host. Only the selected position's
-// logits cross the device boundary on each decode step.
-priv fn collect_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
-    questions: Vec<Question>, version: u64, mode: Sampling) -> Vec<RolloutGroup> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+/// Holds compiled rollout actors for both full-context fallback and shared-prefix KV decoding.
+priv struct RolloutActor {
+    full: hemax.PjrtProgram
+    training: hemax.Training
+    use_kv: bool
+    decode_group: Option<hemax.PjrtProgram> = .None
+    decode_single: Option<hemax.PjrtProgram> = .None
+    prefills: Map<u64, hemax.PjrtProgram> = Map.new()
+}
+
+priv fn make_rollout_actor(p: hemax.Pjrt, full: hemax.PjrtProgram, training: hemax.Training, rl: Reinforcement) -> RolloutActor needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed } {
+    let use_kv = rl.kv_cache && training.supports_kv_cache() && rl.algorithm == "grpo"
+    let decode_group: Option<hemax.PjrtProgram> = .None
+    let decode_single: Option<hemax.PjrtProgram> = .None
+    if use_kv && rl.max_tokens > 1 {
+        let dg = provide { hemax.Trace.Local } { training.rollout_decode_step(rl.group_size) }
+        decode_group = .Some(p.prepare_with(dg, training.autotune)?)
+        let ds = provide { hemax.Trace.Local } { training.rollout_decode_step(1) }
+        decode_single = .Some(p.prepare_with(ds, training.autotune)?)
+    }
+    RolloutActor { full: full.clone(), training: training.clone(), use_kv, decode_group, decode_single, prefills: Map.new() }
+}
+
+priv fn RolloutActor.prefill_for(mut a: RolloutActor, p: hemax.Pjrt, prompt_len: u64) -> hemax.PjrtProgram needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed } {
+    if a.prefills.lookup(prompt_len) is .Some(prog) { return prog.clone() }
+    let art = provide { hemax.Trace.Local } { a.training.rollout_prefill(prompt_len) }
+    let prog = p.prepare_with(art, a.training.autotune)?
+    a.prefills.insert(prompt_len, prog.clone())
+    prog
+}
+
+priv fn keep_rollout_live(p: hemax.Pjrt, state: Map<str, u64>, pinned: [u64], cache_state: Map<str, u64>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let ids = Vec.with_capacity<u64>(state.len() + pinned.len() + cache_state.len())
+    for key in state.keys_view() { ids.push(hemax.get_buffer(state, key)?) }
+    for id in pinned { ids.push(id) }
+    for key in cache_state.keys_view() { ids.push(hemax.get_buffer(cache_state, key)?) }
+    p.keep_ids(ids)?
+}
+
+priv fn extract_weight_feed(prog: hemax.PjrtProgram, state: Map<str, u64>) -> Map<str, u64> {
+    let weights: Map<str, u64> = Map.new()
+    for port in prog.inputs {
+        if state.lookup(port.name) is .Some(id) { weights.insert(port.name.clone(), id) }
+    }
+    weights
+}
+
+priv fn tile_kv_cache(p: hemax.Pjrt, prefill_prog: hemax.PjrtProgram, prefill_out: Map<str, u64>, repeat: u64) -> Map<str, u64> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let tiled: Map<str, u64> = Map.new()
+    let rep_layout = hemax.BufferLayout.replicated()
+    for port in prefill_prog.outputs {
+        if !port.name.starts_with("cache.") { continue }
+        let buf = hemax.get_buffer(prefill_out, port.name)?
+        if repeat == 1 {
+            tiled.insert(port.name.clone(), buf)
+            continue
+        }
+        let raw = p.read_bytes(buf, port.shape, port.dtype)?
+        let out_bytes = Vec.with_capacity<u8>(raw.len() * repeat)
+        for _ in 0..repeat {
+            for b in raw { out_bytes.push(b) }
+        }
+        let shape = port.shape.clone()
+        shape[0] = repeat
+        tiled.insert(port.name.clone(), p.put_bytes_layout(shape, out_bytes, rep_layout, port.dtype)?)
+    }
+    tiled
+}
+
+/// Shared-prompt KV-cached rollout collection: prefills each unique prompt once
+/// (`batch=1`), draws `size` initial tokens, tiles the KV cache to `[size, ...]`,
+/// and steps with a single donated batched decode executable.
+priv fn collect_groups_kv(p: hemax.Pjrt, mut actor: RolloutActor, state: Map<str, u64>, pinned: [u64], m: hemax.Llama, rl: Reinforcement,
+    questions: [Question], version: u64, mode: Sampling) -> Vec<RolloutGroup> needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed } {
     let (size, temp, seed) = match mode {
         .Greedy => (1u64, 0.0f64, 0u64)
-        .Group(seed) => (rl.group_size, 1.0f64, seed)
+        .Group(s) => (rl.group_size, 1.0f64, s)
+    }
+    let rng = std.rand.seeded(seed)
+    let count = m.batch / size
+    let start = version * count
+    let groups: Vec<RolloutGroup> = Vec.with_capacity(count)
+    let dec_opt = if size == 1 { actor.decode_single } else { actor.decode_group }
+
+    for g in 0..count {
+        let q = questions[(start + g) % questions.len()]
+        let prompt = q.prompt
+        let prompt_len = prompt.len()
+        let prefill_prog = actor.prefill_for(p, prompt_len)?
+        let weights = extract_weight_feed(prefill_prog, state)
+        let prefill_feed = weights.clone()
+        prefill_feed.insert("tokens", p.put_i32([1u64, prompt_len], prompt)?)
+        let prefill_out = p.execute(prefill_prog, prefill_feed)?
+        let first_logits = p.read_f32(hemax.get_buffer(prefill_out, "logits")?, [1u64, 1u64, m.vocab])?
+        for v in first_logits { if !std.f32.is_finite(v) { fail hemax.PjrtError.InvalidTrial } }
+
+        let samples: Vec<Completion> = Vec.with_capacity(size)
+        let active = Vec.filled<bool>(size, false)
+        let step_tokens = Vec.filled<i32>(size, 0)
+        let any_active = false
+        for j in 0..size {
+            let (id, logp) = draw_token(first_logits, temp, 0, mut rng)?
+            let tok = id.to_i32()
+            samples.push(Completion { tokens: [tok], logprobs: [logp], reward: 0.0 })
+            step_tokens[j] = tok
+            let alive = rl.eos != .Some(tok)
+            active[j] = alive
+            if alive { any_active = true }
+        }
+
+        if rl.max_tokens > 1 && any_active {
+            let .Some(dec_prog) = dec_opt else { fail hemax.PjrtError.InvalidTrial }
+            let cache_state = tile_kv_cache(p, prefill_prog, prefill_out, size)?
+            keep_rollout_live(p, state, pinned, cache_state)?
+            let dec_weights = extract_weight_feed(dec_prog, state)
+            for i in 1..rl.max_tokens {
+                let feed = dec_weights.clone()
+                for key in cache_state.keys_view() {
+                    feed.insert(key.clone(), hemax.get_buffer(cache_state, key)?)
+                }
+                feed.insert("tokens", p.put_i32([size, 1u64], step_tokens)?)
+                feed.insert("pos", p.put_i32([], [(prompt_len + i - 1).to_i32()])?)
+                let result = p.execute(dec_prog, feed)?
+                let scores = p.read_f32(hemax.get_buffer(result, "logits")?, [size, 1u64, m.vocab])?
+                let next_cache: Map<str, u64> = Map.new()
+                for key in cache_state.keys_view() {
+                    next_cache.insert(key.clone(), hemax.get_buffer(result, key)?)
+                }
+                cache_state = move next_cache
+                keep_rollout_live(p, state, pinned, cache_state)?
+                any_active = false
+                for j in 0..size {
+                    if !active[j] { continue }
+                    let logits = scores[(j * m.vocab)..((j + 1) * m.vocab)]
+                    for v in logits { if !std.f32.is_finite(v) { fail hemax.PjrtError.InvalidTrial } }
+                    let (id, logp) = draw_token(logits, temp, 0, mut rng)?
+                    let tok = id.to_i32()
+                    samples[j].tokens.push(tok)
+                    samples[j].logprobs.push(logp)
+                    step_tokens[j] = tok
+                    let alive = rl.eos != .Some(tok)
+                    active[j] = alive
+                    if alive { any_active = true }
+                }
+                if !any_active { break }
+            }
+        }
+        keep_map_and_pinned(p, state, pinned)?
+        for j in 0..size {
+            samples[j].reward = score_completion(rl.reward, prompt, q.answer, samples[j].tokens)
+        }
+        groups.push(RolloutGroup { version, prompt: prompt.clone(), samples })
+    }
+    groups
+}
+
+// Fallback full-context sampler (for non-KV-cache models or explicit `kv_cache: false`).
+priv fn collect_groups_full(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, pinned: [u64], m: hemax.Llama, rl: Reinforcement,
+    questions: [Question], version: u64, mode: Sampling) -> Vec<RolloutGroup> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    let (size, temp, seed) = match mode {
+        .Greedy => (1u64, 0.0f64, 0u64)
+        .Group(s) => (rl.group_size, 1.0f64, s)
     }
     let rng = std.rand.seeded(seed)
     let count = m.batch / size
     let start = version * count
     let tokens = Vec.filled<i32>(m.batch * m.length, 0)
-    let groups: Vec<RolloutGroup> = []
+    let groups: Vec<RolloutGroup> = Vec.with_capacity(count)
     for g in 0..count {
         let prompt = questions[(start + g) % questions.len()].prompt
-        let samples: Vec<Completion> = []
+        let samples: Vec<Completion> = Vec.with_capacity(size)
         for i in 0..size {
             let base = (g * size + i) * m.length
             for j in 0..prompt.len() { tokens[base + j] = prompt[j] }
@@ -26,13 +181,13 @@ priv fn collect_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u
         }
         groups.push(RolloutGroup { version, prompt: prompt.clone(), samples })
     }
-    let weights: Map<str, u64> = Map.new()
-    for port in prog.inputs {
-        if state.lookup(port.name) is .Some(id) { weights.insert(port.name.clone(), id) }
-    }
+    let weights = extract_weight_feed(prog, state)
+    let tok_layout = prog.port_layout("tokens")?
+    let pos_layout = prog.port_layout("positions")?
     let active = Vec.filled<bool>(m.batch, true)
+    let positions = Vec.filled<f32>(tokens.len(), 0.0)
     for i in 0..rl.max_tokens {
-        let positions = Vec.filled<f32>(tokens.len(), 0.0)
+        for idx in 0..positions.len() { positions[idx] = 0.0 }
         let any = false
         for row in 0..m.batch {
             if !active[row] { continue }
@@ -41,11 +196,11 @@ priv fn collect_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u
         }
         if !any { break }
         let feed = weights.clone()
-        feed.insert("tokens", p.put_i32([m.batch, m.length], tokens)?)
-        feed.insert("positions", p.put_f32([m.batch, m.length], positions)?)
+        feed.insert("tokens", p.put_i32_layout([m.batch, m.length], tokens, tok_layout)?)
+        feed.insert("positions", p.put_f32_layout([m.batch, m.length], positions, pos_layout)?)
         let result = p.execute(prog, feed)?
         let scores = p.read_f32(hemax.get_buffer(result, "logits")?, [m.batch, m.vocab])?
-        p.keep(state)?
+        keep_map_and_pinned(p, state, pinned)?
         for row in 0..m.batch {
             if !active[row] { continue }
             let g = row / size
@@ -61,17 +216,25 @@ priv fn collect_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u
         }
     }
     for g in 0..count {
-        let answer = questions[(start + g) % questions.len()].answer
+        let q = questions[(start + g) % questions.len()]
         for j in 0..size {
-            if groups[g].samples[j].tokens == answer { groups[g].samples[j].reward = 1.0 }
+            groups[g].samples[j].reward = score_completion(rl.reward, q.prompt, q.answer, groups[g].samples[j].tokens)
         }
     }
     groups
 }
 
-priv fn greedy_accuracy(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
-    questions: Vec<Question>) -> f32 needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
-    let groups = collect_groups(p, prog, state, m, rl, questions, 0, .Greedy)?
+priv fn collect_groups(p: hemax.Pjrt, mut actor: RolloutActor, state: Map<str, u64>, pinned: [u64], m: hemax.Llama, rl: Reinforcement,
+    questions: [Question], version: u64, mode: Sampling) -> Vec<RolloutGroup> needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed } {
+    if actor.use_kv {
+        return collect_groups_kv(p, mut actor, state, pinned, m, rl, questions, version, mode)?
+    }
+    collect_groups_full(p, actor.full, state, pinned, m, rl, questions, version, mode)?
+}
+
+priv fn greedy_accuracy(p: hemax.Pjrt, mut actor: RolloutActor, state: Map<str, u64>, pinned: [u64], m: hemax.Llama, rl: Reinforcement,
+    questions: [Question]) -> f32 needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed } {
+    let groups = collect_groups(p, mut actor, state, pinned, m, rl, questions, 0, .Greedy)?
     let correct = 0.0f32
     for g in groups { correct += g.samples[0].reward }
     correct / m.batch.to_f32()
@@ -79,10 +242,8 @@ priv fn greedy_accuracy(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, 
 
 // A single producer owns each draw. Every host receives exactly the same
 // group, even when a group straddles two data-parallel shards.
-priv fn online_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u64>, m: hemax.Llama, rl: Reinforcement,
-    questions: Vec<Question>, version: u64, seed: u64) -> Vec<RolloutGroup> needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.json.Bad } {
-    // Redraws reuse the policy version. Never let a late acknowledgement
-    // release the next draw, or retain a barrier key per step indefinitely.
+priv fn online_groups(p: hemax.Pjrt, mut actor: RolloutActor, state: Map<str, u64>, pinned: [u64], m: hemax.Llama, rl: Reinforcement,
+    questions: [Question], version: u64, seed: u64) -> Vec<RolloutGroup> needs { std.Unsafe, std.mem.Arena, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError, std.Malformed, std.json.Bad } {
     let key = "hemax/rl/$version/$seed"
     if !p.is_primary() {
         let (raw, _) = p.kv_get_blob(key, 300000)?
@@ -90,7 +251,7 @@ priv fn online_groups(p: hemax.Pjrt, prog: hemax.PjrtProgram, state: Map<str, u6
         p.kv_put("$key/ack/${p.node_id()}", std.bytes.of_str("1"))?
         return std.json.decode_bytes<Vec<RolloutGroup>>(raw)?
     }
-    let groups = collect_groups(p, prog, state, m, rl, questions, version, .Group(seed)) catch {
+    let groups = collect_groups(p, mut actor, state, pinned, m, rl, questions, version, .Group(seed)) catch {
         err => {
             if p.num_nodes() > 1 { let _ = p.kv_put_blob(key, [])? }
             fail err

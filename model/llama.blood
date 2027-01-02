@@ -39,7 +39,7 @@ pub fn Llama.is_hf_llama(m: Llama) -> bool {
 pub enum Precision { Full, Mixed, MixedUpcast }
 
 @derive(Copy)
-priv enum OutputMode { Update, Sample, Policy(f32, f32) }
+priv enum OutputMode { Update, Sample, Policy(f32, f32, f32), Dpo(f32) }
 
 priv struct Vanilla {
     mult: Tensor
@@ -380,7 +380,7 @@ priv fn embed_tokens(mut bank: Parameters, c: Llama, tokens: Tensor) -> Tensor n
 
 // Only the side that would improve the surrogate is clipped. The denominator
 // spans all sampled actions, including those from groups with tied rewards.
-priv fn policy_loss(mut bank: Parameters, scores: Tensor, labels: Tensor, mask: Tensor, low: f32, high: f32) -> Tensor needs { Trace } {
+priv fn policy_loss(mut bank: Parameters, scores: Tensor, labels: Tensor, mask: Tensor, low: f32, high: f32, kl_coef: f32) -> Tensor needs { Trace } {
     let behavior = input("behavior", mask.shape(), .F32)
     let advantage = input("advantage", mask.shape(), .F32)
     let logp = token_nll(scores, labels, 0.0).neg()
@@ -391,7 +391,38 @@ priv fn policy_loss(mut bank: Parameters, scores: Tensor, labels: Tensor, mask: 
     let clipped = limit.lt(actual)
     let actions = mask.total()
     bank.trace_outputs.push(clipped.choose(mask, mask.fill(0.0)).total().div(actions).named("clip_fraction"))
-    clipped.choose(limit, actual).mul(mask).total().neg().div(actions)
+    let surrogate = clipped.choose(limit, actual).mul(mask).total().neg().div(actions)
+    if kl_coef <= 0.0 { return surrogate }
+    // Schulman unbiased KL estimator: exp(ref - logp) - (ref - logp) - 1.
+    let reference = input("reference", mask.shape(), .F32)
+    let delta = reference.sub(logp).mul(mask)
+    let kl_tok = delta.exp().sub(delta).sub(mask.fill(1.0)).mul(mask)
+    let kl = kl_tok.total().div(actions)
+    bank.trace_outputs.push(kl.named("kl"))
+    surrogate.add(kl.scale(kl_coef))
+}
+
+// Direct Preference Optimization over contiguous (chosen, rejected) row pairs.
+priv fn dpo_loss(mut bank: Parameters, scores: Tensor, labels: Tensor, mask: Tensor, beta: f32) -> Tensor needs { Trace } {
+    let pairs = mask.shape()[0] / 2
+    let reference = input("reference", mask.shape(), .F32)
+    let logp = token_nll(scores, labels, 0.0).neg()
+    let seq_diff = logp.sub(reference).mul(mask).sum(1).reshape([pairs, 2])
+    let chosen = seq_diff.slice(1, 0, 1, 1).reshape([pairs])
+    let rejected = seq_diff.slice(1, 1, 2, 1).reshape([pairs])
+    let margin = chosen.sub(rejected)
+    let scaled = margin.scale(beta)
+    let neg_scaled = scaled.neg()
+    let zero = margin.fill(0.0)
+    // Numerically stable softplus(-beta * margin) = max(z, 0) + log(1 + exp(-|z|)).
+    let pos_part = neg_scaled.lt(zero).choose(zero, neg_scaled)
+    let abs_z = neg_scaled.lt(zero).choose(scaled, neg_scaled)
+    let loss_vec = pos_part.add(abs_z.neg().exp().shift(1.0).log())
+    let count = scalar(pairs.to_f32())
+    let acc = margin.lt(zero).choose(zero, margin.fill(1.0)).total().div(count)
+    bank.trace_outputs.push(acc.named("dpo_accuracy"))
+    bank.trace_outputs.push(margin.total().div(count).named("dpo_margin"))
+    loss_vec.total().div(count)
 }
 
 priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, tokens: Tensor, weights: Tensor, z_loss: f32) -> (Option<Tensor>, Tensor) needs { Trace } {
@@ -420,8 +451,11 @@ priv fn head_loss(c: Llama, mut bank: Parameters, x: Tensor, data: Tensor, token
             bank.trace_outputs.push(labels.named("labels"))
             bank.trace_outputs.push(scores.named("logits"))
         }
-        if recipe is .Vanilla(cfg) && cfg.output is .Policy(low, high) {
-            return (logits, policy_loss(mut bank, scores, labels, weights, low, high))
+        if recipe is .Vanilla(cfg) && cfg.output is .Policy(low, high, kl_coef) {
+            return (logits, policy_loss(mut bank, scores, labels, weights, low, high, kl_coef))
+        }
+        if recipe is .Vanilla(cfg) && cfg.output is .Dpo(beta) {
+            return (logits, dpo_loss(mut bank, scores, labels, weights, beta))
         }
         let dp_reduce = match recipe { .Vanilla(cfg) => cfg.dp_size > 1, .Llama => false }
         cross_entropy_dp(scores, labels, weights, z_loss, dp_reduce)
@@ -545,7 +579,93 @@ pub fn Training.inference_logits(c: Training) -> Artifact needs { Trace } {
 
 /// Return just the current position of each rollout to the host.
 pub fn Training.rollout_logits(c: Training) -> Artifact needs { Trace } {
-    inference(c, c.model.batch, true)
+    inference_with_mesh(c, c.model.batch, true)
+}
+
+/// Frozen reference forward pass returning per-position `[batch, length]` log-probabilities
+/// for reference-policy KL penalties and DPO. Shares the training mesh/FSDP weight layout.
+pub fn Training.sequence_logprobs(c: Training) -> Artifact needs { Trace } {
+    assert c.validation_error() is .None
+    let m = c.model.clone()
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let ep = if c.fsdp || c.axes.len() > 1 { c.expert_axis_size() } else { 1u64 }
+    let ep_dp = if ep > 1 { c.batch_axis.clone() } else { "" }
+    let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
+        linked: false, cudnn: c.cudnn_attention, ragged_experts: c.ragged_experts,
+        expert_parallel: ep, ep_batch_axis: ep_dp,
+        linked_loss: false, linked_embedding: false, audit: false }
+    let shape: Vec<u64> = [m.batch, m.length]
+    let data = input("tokens", [m.batch, m.input_length()], .I32)
+    let tokens = data.slice(1, 0, m.length, 1)
+    let segments = if c.cudnn_attention { tokens.fill(0.0) } else { input("segments", shape, .I32) }
+    let allowed = if c.cudnn_attention { segments } else { causal_mask(segments, 0) }
+    let pos = iota(shape, 1)
+    let compute_dt: DType = if compute is .Full { .F32 } else { .BF16 }
+    let scores_dt: DType = if compute is .Mixed { .BF16 } else { .F32 }
+    let bank = Parameters { recipe: .Vanilla(v), compute: compute_dt, scores: scores_dt, names: [], values: [] }
+    let x = embed_tokens(mut bank, m, tokens)
+    if m.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
+    if m.variants.attn_res_blocks > 0 { x = bank.start_history(m, x) }
+    for i in 0..m.layers {
+        x = block(m, mut bank, i, x, allowed, pos, segments)
+    }
+    let final_gain = bank.weight("model.norm", [m.width])
+    let head = bank.weight("lm_head", [m.vocab, m.width])
+    let final = if m.deepseek is .Some(_) { rms_norm(x, final_gain, 1.0e-6) } else { bank.norm(x, final_gain) }
+    if m.variants.final_gated_norm { final = gated_norm(mut bank, "model.final_gated_norm", final) }
+    let left = Dimensions { batch: [], reduce: [2] }
+    let right = Dimensions { batch: [], reduce: [1] }
+    let scores = contract_to(final, head, left, right, .F32, .F32)
+    let labels = if m.has_lookahead() { data.slice(1, 1, m.length + 1, 1) } else { next_position(tokens) }
+    let logp = token_nll(scores, labels, 0.0).neg()
+    let p = freeze([logp.named("logprobs")])
+    p.precision = c.precision.clone()
+    p.ragged_experts = c.ragged_experts
+    lower_training(c, move p)
+}
+
+priv fn inference_with_mesh(c: Training, batch: u64, select_position: bool) -> Artifact needs { Trace } {
+    assert c.validation_error() is .None
+    let m = c.model.clone()
+    m.batch = batch
+    m.shifted_labels = false
+    let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
+    let ep = if c.fsdp || c.axes.len() > 1 { c.expert_axis_size() } else { 1u64 }
+    let ep_dp = if ep > 1 { c.batch_axis.clone() } else { "" }
+    let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
+        linked: false, cudnn: false, ragged_experts: c.ragged_experts,
+        expert_parallel: ep, ep_batch_axis: ep_dp,
+        linked_loss: false, linked_embedding: false, audit: false }
+    let shape: Vec<u64> = [batch, m.length]
+    let tokens = input("tokens", shape, .I32)
+    let segments = tokens.fill(0.0)
+    let allowed = causal_mask(segments, 0)
+    let pos = iota(shape, 1)
+    let compute_dt: DType = if compute is .Full { .F32 } else { .BF16 }
+    let scores_dt: DType = if compute is .Mixed { .BF16 } else { .F32 }
+    let bank = Parameters { recipe: .Vanilla(v), compute: compute_dt, scores: scores_dt, names: [], values: [] }
+    let x = embed_tokens(mut bank, m, tokens)
+    if m.variants.embed_gated_norm { x = gated_norm(mut bank, "model.embed_gated_norm", x) }
+    if m.variants.attn_res_blocks > 0 { x = bank.start_history(m, x) }
+    for i in 0..m.layers {
+        x = block(m, mut bank, i, x, allowed, pos, segments)
+    }
+    let final_gain = bank.weight("model.norm", [m.width])
+    let head = bank.weight("lm_head", [m.vocab, m.width])
+    let final = if m.deepseek is .Some(_) { rms_norm(x, final_gain, 1.0e-6) } else { bank.norm(x, final_gain) }
+    if m.variants.final_gated_norm { final = gated_norm(mut bank, "model.final_gated_norm", final) }
+    let left = Dimensions { batch: [], reduce: [2] }
+    let right = Dimensions { batch: [], reduce: [1] }
+    let logits = contract_to(final, head, left, right, .F32, .F32)
+    if select_position {
+        let pick = input("positions", shape, .F32)
+        logits = logits.mul(pick.expand(logits.shape(), [0, 1])).sum(1)
+    }
+    let p = freeze([logits.named("logits")])
+    p.precision = c.precision.clone()
+    p.ragged_experts = c.ragged_experts
+    if c.fsdp { return lower_training(c, move p) }
+    p.lower()
 }
 
 priv fn inference(c: Training, batch: u64, select_position: bool) -> Artifact needs { Trace } {

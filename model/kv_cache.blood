@@ -7,8 +7,8 @@ pub fn Training.supports_kv_cache(c: Training) -> bool {
     !v.sconv_k && !v.sconv_attn && !v.sconv_mlp && !v.mla_key_offset
 }
 
-priv fn decode_mask(slot: Tensor, max_len: u64, window: u64) -> Tensor needs { Trace } {
-    let shape: Vec<u64> = [1, 1, max_len]
+priv fn decode_mask(batch: u64, slot: Tensor, max_len: u64, window: u64) -> Tensor needs { Trace } {
+    let shape: Vec<u64> = [batch, 1, max_len]
     let keys = iota(shape, 2)
     let query = slot.expand(shape, [])
     let allowed = keys.le(query)
@@ -21,6 +21,7 @@ priv fn kv_deepseek_block(
     pos: Tensor, allowed: Tensor, max_len: u64, step_pos: Option<Tensor>,
 ) -> (Tensor, Tensor, Tensor) needs { Trace } {
     let path = "model.layers.$index"
+    let b = m.batch
     let cur_len = m.length
     let before = param_weight(mut bank, "$path.input_layernorm", [m.width])
     let z = rms_norm(x, before, 1.0e-6)
@@ -33,11 +34,11 @@ priv fn kv_deepseek_block(
     let gain = param_weight(mut bank, "$attn.kv_a_layernorm", [rank])
     let wb = param_weight(mut bank, "$attn.kv_b_proj", [m.heads * kdim, rank])
     let wo = param_weight(mut bank, "$attn.o_proj", [m.width, m.heads * d.value])
-    let q = linear(z, wq).reshape([1, cur_len, m.heads, qdim])
+    let q = linear(z, wq).reshape([b, cur_len, m.heads, qdim])
     let source = linear(z, wa)
     let latent = rms_norm(source.slice(2, 0, rank, 1), gain, 1.0e-6)
-    let kv = linear(latent, wb).reshape([1, cur_len, m.heads, kdim])
-    let shared = source.slice(2, rank, rank + d.qk_rope, 1).reshape([1, cur_len, 1, d.qk_rope])
+    let kv = linear(latent, wb).reshape([b, cur_len, m.heads, kdim])
+    let shared = source.slice(2, rank, rank + d.qk_rope, 1).reshape([b, cur_len, 1, d.qk_rope])
     let angle = yarn_angles(pos, d.qk_rope)
     let rq = yarn_rotate(q.slice(3, d.qk_nope, qdim, 1), angle)
     let rk = yarn_rotate(shared, angle).expand(rq.shape(), [0, 1, 2, 3])
@@ -52,15 +53,15 @@ priv fn kv_deepseek_block(
             (c_out, k_pad, v_pad)
         }
         .Some(slot) => {
-            let k_in = input("cache.layers.$index.k", [1, max_len, m.heads, qdim], key.dtype())
-            let v_in = input("cache.layers.$index.v", [1, max_len, m.heads, d.value], value.dtype())
+            let k_in = input("cache.layers.$index.k", [b, max_len, m.heads, qdim], key.dtype())
+            let v_in = input("cache.layers.$index.v", [b, max_len, m.heads, d.value], value.dtype())
             let k_upd = k_in.update_slice(key, slot, 1)
             let v_upd = v_in.update_slice(value, slot, 1)
             let c_out = attention(query, k_upd, v_upd, allowed, .F32)
             (c_out, k_upd, v_upd)
         }
     }
-    let residual = x.add(linear(ctx.reshape([1, cur_len, m.heads * d.value]), wo))
+    let residual = x.add(linear(ctx.reshape([b, cur_len, m.heads * d.value]), wo))
     let mid = param_weight(mut bank, "$path.post_attention_layernorm", [m.width])
     let h = rms_norm(residual, mid, 1.0e-6)
     let mlp = if index < m.variants.moe_dense_layers {
@@ -79,6 +80,7 @@ priv fn kv_block(
         return kv_deepseek_block(d, m, mut bank, index, x, pos, allowed, max_len, step_pos)
     }
     let path = "model.layers.$index"
+    let b = m.batch
     let cur_len = m.length
     let dim = m.width / m.heads
     let kv_width = dim * m.kv_heads
@@ -104,8 +106,8 @@ priv fn kv_block(
     let wk = param_weight(mut bank, key_path, [kv_width, source.shape()[2]])
     let wv = param_weight(mut bank, value_path, [kv_width, source.shape()[2]])
     let wo = param_weight(mut bank, "$attn.o_proj", [m.width, m.width])
-    let q = linear(z, wq).reshape([1, cur_len, m.heads, dim])
-    let k = linear(source, wk).reshape([1, cur_len, m.kv_heads, dim])
+    let q = linear(z, wq).reshape([b, cur_len, m.heads, dim])
+    let k = linear(source, wk).reshape([b, cur_len, m.kv_heads, dim])
     let v = linear(source, wv).reshape(k.shape())
     let eff_kv = if local && edits.local_kv_heads > 0 && edits.local_kv_heads < m.kv_heads {
         edits.local_kv_heads
@@ -128,11 +130,11 @@ priv fn kv_block(
             (c_out, k_pad, v_pad)
         }
         .Some(slot) => {
-            let k_in = input("cache.layers.$index.k", [1, max_len, eff_kv, dim], rk.dtype())
-            let v_in = input("cache.layers.$index.v", [1, max_len, eff_kv, dim], v.dtype())
+            let k_in = input("cache.layers.$index.k", [b, max_len, eff_kv, dim], rk.dtype())
+            let v_in = input("cache.layers.$index.v", [b, max_len, eff_kv, dim], v.dtype())
             let k_upd = k_in.update_slice(rk, slot, 1)
             let v_upd = v_in.update_slice(v, slot, 1)
-            let mask = if local { decode_mask(slot, max_len, edits.sliding_window) } else { allowed }
+            let mask = if local { decode_mask(b, slot, max_len, edits.sliding_window) } else { allowed }
             let c_out = attention(rq, k_upd, v_upd, mask, .F32)
             (c_out, k_upd, v_upd)
         }
@@ -150,22 +152,22 @@ priv fn kv_block(
     (param_residual(mut bank, residual, mlp), k_out, v_out)
 }
 
-priv fn kv_program(c: Training, cur_len: u64, max_len: u64, decode: bool) -> Artifact needs { Trace } {
+priv fn kv_program_batched(c: Training, batch: u64, cur_len: u64, max_len: u64, decode: bool, use_mesh: bool) -> Artifact needs { Trace } {
     assert c.validation_error() is .None && c.supports_kv_cache()
-    assert cur_len >= 1 && cur_len <= max_len
+    assert batch >= 1 && cur_len >= 1 && cur_len <= max_len
     let m = c.model.clone()
-    m.batch = 1
+    m.batch = batch
     m.length = cur_len
     m.shifted_labels = false
     let compute: Precision = if c.compute is "bf16" { .Mixed } else { .Full }
     let v = Vanilla { mult: scalar(c.qk_mult), backward: .F32, scan: false, remat: false,
         linked: false, cudnn: false, linked_loss: false, linked_embedding: false, audit: false }
-    let shape: Vec<u64> = [1, cur_len]
+    let shape: Vec<u64> = [batch, cur_len]
     let tokens = input("tokens", shape, .I32)
     let segments = tokens.fill(0.0)
     let (pos, allowed, step_pos) = if decode {
         let slot = input("pos", [], .I32)
-        (slot.expand(shape, []), decode_mask(slot, max_len, 0), Option.Some<Tensor>(slot))
+        (slot.expand(shape, []), decode_mask(batch, slot, max_len, 0), Option.Some<Tensor>(slot))
     } else {
         (iota(shape, 1), causal_mask(segments, 0), Option.None<Tensor>)
     }
@@ -195,16 +197,42 @@ priv fn kv_program(c: Training, cur_len: u64, max_len: u64, decode: bool) -> Art
     let p = freeze(all_outputs)
     p.precision = c.precision.clone()
     p.donate = decode
+    if use_mesh && !c.axes.is_empty() {
+        let inputs: Map<str, Vec<str>> = Map.new()
+        let out_map: Map<str, Vec<str>> = Map.new()
+        let (args, results) = p.ports()
+        for a in args {
+            if a.name == "tokens" || a.name == "pos" || a.name.starts_with("cache.layers.") {
+                inputs.insert(a.name.clone(), Vec.filled(a.shape.len(), ""))
+            } else {
+                inputs.insert(a.name.clone(), c.placement(a.name, a.shape.len()))
+            }
+        }
+        for r in results {
+            out_map.insert(r.name.clone(), Vec.filled(r.shape.len(), ""))
+        }
+        return p.partition(Mesh { axes: c.axes.clone(), inputs, outputs: out_map })
+    }
     p.lower()
 }
 
 /// Build an unrolled batch-1 prefill program for `prompt_len` tokens returning
 /// the last prompt token's `[1, 1, vocab]` FP32 logits and padded KV caches of length `c.model.length`.
 pub fn Training.inference_prefill(c: Training, prompt_len: u64) -> Artifact needs { Trace } {
-    kv_program(c, prompt_len, c.model.length, false)
+    kv_program_batched(c, 1, prompt_len, c.model.length, false, false)
 }
 
 /// Build a donated single-step KV-cache decode program for `[1, 1]` token at scalar `pos`.
 pub fn Training.inference_decode_step(c: Training) -> Artifact needs { Trace } {
-    kv_program(c, 1, c.model.length, true)
+    kv_program_batched(c, 1, 1, c.model.length, true, false)
+}
+
+/// Build a prefill program for RL rollouts (batch-1 shared prompt, mesh-compatible weights).
+pub fn Training.rollout_prefill(c: Training, prompt_len: u64) -> Artifact needs { Trace } {
+    kv_program_batched(c, 1, prompt_len, c.model.length, false, true)
+}
+
+/// Build a donated batched single-step KV-cache decode program for RL group rollouts.
+pub fn Training.rollout_decode_step(c: Training, batch: u64) -> Artifact needs { Trace } {
+    kv_program_batched(c, batch, 1, c.model.length, true, true)
 }

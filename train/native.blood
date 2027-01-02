@@ -97,7 +97,7 @@ pub fn checked_loss(p: hemax.Pjrt, results: Map<str, u64>) -> f32 needs { std.Un
 
 // The score graph always names layers individually. Unstack only at the
 // validation boundary, leaving all optimizer steps resident on the device.
-priv fn evaluate_chunk(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.PjrtProgram, sites: Vec<str>, c: hemax.Training, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+priv fn evaluate_chunk(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.PjrtProgram, sites: Vec<str>, c: hemax.Training, state: Map<str, u64>, held: corpus.TokenBatch, pinned: [u64]) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let feed: Map<str, u64> = Map.new()
     for port in score.inputs {
         if state.lookup(port.name) is .Some(id) { feed.insert(port.name.clone(), id) }
@@ -159,18 +159,33 @@ priv fn evaluate_chunk(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.Pjr
             counts.insert(port.name.clone(), p.read_i32(hemax.get_buffer(results, port.name)?, port.shape)?)
         }
     }
-    p.keep(state)?
+    keep_map_and_pinned(p, state, pinned)?
     (loss, move counts)
+}
+
+pub fn keep_map_and_pinned(p: hemax.Pjrt, state: Map<str, u64>, pinned: [u64]) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    if pinned.is_empty() {
+        p.keep(state)?
+        return
+    }
+    let ids = Vec.with_capacity<u64>(state.len() + pinned.len())
+    for key in state.keys_view() { ids.push(hemax.get_buffer(state, key)?) }
+    for id in pinned { ids.push(id) }
+    p.keep_ids(ids)?
 }
 
 /// Aggregate equal-size rows by their count, or by active target weight when packed.
 pub fn evaluate_native(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.PjrtProgram, sites: Vec<str>, c: hemax.Training, state: Map<str, u64>, held: corpus.TokenBatch) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    evaluate_native_keeping(p, train, score, sites, c, state, held, [])?
+}
+
+pub fn evaluate_native_keeping(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.PjrtProgram, sites: Vec<str>, c: hemax.Training, state: Map<str, u64>, held: corpus.TokenBatch, pinned: [u64]) -> (f32, Map<str, Vec<i32>>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let sample = c.validation_batch()
     let chunk = sample.model.batch * c.model.input_length()
     let seg_chunk = sample.model.batch * c.model.length
     let parts = c.model.batch / sample.model.batch
     if held.tokens.len() != chunk * parts { fail hemax.PjrtError.InvalidFeed }
-    if parts == 1 { return evaluate_chunk(p, train, score, sites, sample, state, held)? }
+    if parts == 1 { return evaluate_chunk(p, train, score, sites, sample, state, held, pinned)? }
     let total = 0.0f64
     let weight_sum = 0.0f64
     let weighted = held.weights is .Some(_)
@@ -191,7 +206,7 @@ pub fn evaluate_native(p: hemax.Pjrt, train: hemax.PjrtProgram, score: hemax.Pjr
             for v in w { chunk_weight += v.to_f64() }
         }
         let sub = corpus.TokenBatch { tokens: move rows, segments: move segs, weights: move wts }
-        let (loss, local) = evaluate_chunk(p, train, score, sites, sample, state, sub)?
+        let (loss, local) = evaluate_chunk(p, train, score, sites, sample, state, sub, pinned)?
         total += loss.to_f64() * chunk_weight
         weight_sum += chunk_weight
         for name in local.keys_view() {
@@ -225,14 +240,20 @@ pub fn advance_state(p: hemax.Pjrt, mut state: Map<str, u64>, result: Map<str, u
 
 /// Drop all completed temporaries while retaining one staged batch.
 pub fn advance_with_batch(p: hemax.Pjrt, mut state: Map<str, u64>, result: Map<str, u64>, staged: Map<str, u64>) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
+    advance_with_batch_keeping(p, mut state, result, staged, [])?
+}
+
+pub fn advance_with_batch_keeping(p: hemax.Pjrt, mut state: Map<str, u64>, result: Map<str, u64>, staged: Map<str, u64>, pinned: [u64]) needs { std.Unsafe, hemax.PjrtLib, std.sys.Stdio } fails { hemax.PjrtError } {
     let next: Map<str, u64> = Map.new()
     for key in state.keys_view() { next.insert(key.clone(), hemax.get_buffer(result, key)?) }
     if staged.is_empty() {
-        p.keep(next)?
+        keep_map_and_pinned(p, next, pinned)?
     } else {
-        let live = next.clone()
-        for key in staged.keys_view() { live.insert(key.clone(), hemax.get_buffer(staged, key)?) }
-        p.keep(live)?
+        let ids = Vec.with_capacity<u64>(next.len() + staged.len() + pinned.len())
+        for key in next.keys_view() { ids.push(hemax.get_buffer(next, key)?) }
+        for key in staged.keys_view() { ids.push(hemax.get_buffer(staged, key)?) }
+        for id in pinned { ids.push(id) }
+        p.keep_ids(ids)?
     }
     state = move next
 }

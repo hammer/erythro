@@ -1,0 +1,65 @@
+namespace hemax_train
+
+/// Pluggable reward scorer for policy rollouts.
+/// Implement `Reward` to score a tokenized completion against a prompt and reference answer.
+pub trait Reward {
+    fn score(r: Self, prompt: [i32], answer: [i32], completion: [i32]) -> f32
+}
+
+/// Returns `1.0` when `completion` matches `answer` token-for-token and `0.0` otherwise.
+@derive(Copy)
+pub struct ExactAnswer {}
+
+impl Reward for ExactAnswer {
+    fn score(_r: ExactAnswer, _prompt: [i32], answer: [i32], completion: [i32]) -> f32 {
+        if completion.len() != answer.len() { return 0.0f32 }
+        for i in 0..answer.len() {
+            if completion[i] != answer[i] { return 0.0f32 }
+        }
+        1.0f32
+    }
+}
+
+/// Returns the fraction of aligned positions matching `answer` over `max(answer.len(), completion.len())`.
+@derive(Copy)
+pub struct TokenShare {}
+
+impl Reward for TokenShare {
+    fn score(_r: TokenShare, _prompt: [i32], answer: [i32], completion: [i32]) -> f32 {
+        let denom = if answer.len() > completion.len() { answer.len() } else { completion.len() }
+        if denom == 0 { return 1.0f32 }
+        let limit = if answer.len() < completion.len() { answer.len() } else { completion.len() }
+        let hits = 0u64
+        for i in 0..limit {
+            if completion[i] == answer[i] { hits += 1 }
+        }
+        (hits.to_f64() / denom.to_f64()).to_f32()
+    }
+}
+
+/// Wraps any `Reward` with a per-token length penalty beyond `target_len`.
+pub struct LengthPenalized<R: Reward> {
+    pub inner: R
+    pub target_len: u64
+    pub penalty_per_token: f32
+}
+
+impl<R: Reward> Reward for LengthPenalized<R> {
+    fn score(r: LengthPenalized<R>, prompt: [i32], answer: [i32], completion: [i32]) -> f32 {
+        let base = r.inner.score(prompt, answer, completion)
+        if completion.len() <= r.target_len { return base }
+        let excess = (completion.len() - r.target_len).to_f32()
+        base - excess * r.penalty_per_token
+    }
+}
+
+pub fn score_with<R: Reward>(scorer: R, prompt: [i32], answer: [i32], completion: [i32]) -> f32 {
+    scorer.score(prompt, answer, completion)
+}
+
+priv fn score_completion(kind: str, prompt: [i32], answer: [i32], completion: [i32]) -> f32 {
+    if kind == "token_share" {
+        return score_with(TokenShare {}, prompt, answer, completion)
+    }
+    score_with(ExactAnswer {}, prompt, answer, completion)
+}
